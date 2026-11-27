@@ -10,10 +10,12 @@ Run `cargo test --locked` for unit, integration and rustdoc tests.
 | Admission and native snapshots | [txn/tests.rs](../src/txn/tests.rs) checks FIFO, cancellation, timeout, fault wakeup and durable snapshot visibility. |
 | Native failures and encoded formats | [storage tests](../src/storage/tests.rs) inject native write and sync failures. [codec tests](../src/storage/codec.rs) check key order and row boundaries. |
 | SQL results and access paths | [queries.rs](queries.rs) covers prepared statements, rebinds, coverage, ordering, types, joins and grouping. |
+| Optimizer reference | [access_paths.rs](access_paths.rs) compares seeded indexed execution with an unindexed table that must scan and sort, including bounded ranges, residuals, NULL ordering, grouping and writes. |
 | Constraints and SQL transactions | [constraints.rs](constraints.rs) and [transactions.rs](transactions.rs) cover unique and foreign keys, write targets, savepoints, RETURNING, rollback, and concurrent increments. |
 | Savepoint model | [savepoint_sequences.rs](savepoint_sequences.rs) replays seeded transaction sequences against a complete reference snapshot model and verifies row and index results. |
 | MMDB prototype | [mmdb_prototype.rs](mmdb_prototype.rs) exercises overlapping writers, conflicts, range overlays, schema and foreign-key races, snapshots, reopen and directory backup. |
 | Recovery and backup | [recovery.rs](recovery.rs) reconciles external receipts after terminating the writer. [backup.rs](backup.rs) verifies cold copy, work-copy verification, publication and source availability. |
+| Format compatibility | [format_compatibility.rs](format_compatibility.rs) opens a checked, [archived physical redb image](fixtures/README.md) from a previous revision, verifies typed results, restores a backup, and commits new data. |
 | API borrowing | [borrow_contracts.md](borrow_contracts.md) includes a compiling example and three deliberate borrow-check failures. |
 
 To compare with PostgreSQL 18, install or build PostgreSQL 18 including `initdb`, `pg_ctl` and `psql`. The test creates an isolated cluster with C collation and a Unix socket:
