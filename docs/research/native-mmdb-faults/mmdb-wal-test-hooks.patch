@@ -1,0 +1,33 @@
+--- a/src/wal/writer.rs
++++ b/src/wal/writer.rs
+@@ -26,0 +27,10 @@
++}
++
++// Test-only cross-thread fault injection used by the downstream SQL probe.
++#[cfg(feature = "test-utils")]
++pub(crate) static SQL_PROBE_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++#[cfg(feature = "test-utils")]
++fn sql_probe_fault(kind: u8) -> bool {
++    use std::sync::atomic::Ordering;
++    SQL_PROBE_FAULT.compare_exchange(kind, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+@@ -129,0 +140,2 @@
++        #[cfg(feature = "test-utils")]
++        if sql_probe_fault(2) { return Err(std::io::Error::from(std::io::ErrorKind::StorageFull)).ctx(); }
+@@ -194,0 +207,2 @@
++        #[cfg(feature = "test-utils")]
++        if sql_probe_fault(1) { return Err(std::io::Error::other("injected downstream WAL sync failure")).ctx(); }
+@@ -205,0 +220,2 @@
++        #[cfg(feature = "test-utils")]
++        if sql_probe_fault(1) { return Err(std::io::Error::other("injected downstream WAL sync failure")).ctx(); }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -100,0 +101,8 @@
++
++/// Used only by a downstream test process to inject the next native WAL failure.
++#[cfg(feature = "test-utils")]
++#[doc(hidden)]
++pub fn sql_probe_inject_wal_fault(kind: u8) {
++    assert!((1..=2).contains(&kind));
++    wal::writer::SQL_PROBE_FAULT.store(kind, std::sync::atomic::Ordering::Release);
++}

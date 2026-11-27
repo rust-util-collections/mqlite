@@ -26,7 +26,7 @@ These counts include unit, integration and rustdoc tests. Backend-specific nativ
 | Read snapshots overlapping confirmed writers, fresh reads after acknowledgment | Actual concurrent tests | Actual concurrent tests plus stale cache insertion interleaving |
 | Concurrent unique and foreign-key operations | Serialized native writer tests | Serializable dependency and group-conflict tests |
 | Conflict on missing point, empty range, stale read-modify-write and write skew | Native serializable writer model plus SQL tests | Deterministic conflicting histories rejected with SQLSTATE 40001 |
-| Native commit synchronization error and disk-full write error | Actual injected redb StorageBackend errors, CommitUnknown, admission fault latch and reopen reconciliation | Native I/O failure injection is not yet established for MMDB |
+| Native commit synchronization error and disk-full write error | Actual injected redb StorageBackend errors, CommitUnknown, admission fault latch and reopen reconciliation | [Actual test-only native WAL injection](native-mmdb-faults/README.md) through public SQL with one and eight writers; eight pinned upstream native fault/recovery tests also passed |
 | Failure before a grouped native write | Native redb failure tests cover unknown commit outcomes | Deterministic coordinator injection; no group rows or indexes become durable |
 | Failure after an actual successful WalSync and before publication/acknowledgment | Not a separate native hook | Deterministic coordinator injection; all disjoint accepted rows and indexes are recovered, callers see CommitUnknown, subsequent admission requires reopen |
 | Commit worker panic with a pending request | No separate coordinator thread | Deterministic poisoned-queue test; all callers complete and close attempts native cleanup |
@@ -34,7 +34,7 @@ These counts include unit, integration and rustdoc tests. Backend-specific nativ
 | Verified cold backup, corrupt backup rejection, restore and continued writing | Actual tests, including archived physical format | Actual directory backup and restore tests |
 | Physical power loss or device write-cache failure | Not tested on physical hardware | Not tested on physical hardware |
 
-The coordinator injections prove the classification and publication boundaries, not an actual device failure. Process termination is not physical power loss. The platform still needs storage-fault validation appropriate to the deployment filesystem/device, and the MMDB candidate needs native fault coverage before adoption. See the [implementation review](implementation-review.md) for independent source review dispositions.
+The coordinator injections and native I/O hooks prove their respective classification and publication boundaries, not an actual device failure. Process termination is not physical power loss. The platform still needs target-device validation appropriate to the deployment filesystem and hardware. See the [implementation review](implementation-review.md) for independent source review dispositions.
 
 ## Performance status
 
