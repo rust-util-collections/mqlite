@@ -4,7 +4,7 @@ mod admission;
 mod savepoint;
 
 pub(crate) use admission::{Admission, ConnectionPermit};
-pub use admission::{CancellationToken, DatabaseStats, WriteWait};
+pub use admission::{CancellationToken, DatabaseStats, DurationHistogram, WriteWait};
 
 use std::{ops::Bound, time::Instant};
 

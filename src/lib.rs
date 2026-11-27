@@ -24,5 +24,5 @@ pub use logical::LogicalExportReport;
 pub use session::{Completion, Connection, Input, PreparedStatement, Rows, Transaction};
 pub use storage::backup::{BackupError, Publication as BackupPublication};
 pub use storage::{Backend, DatabaseOptions, StorageStats};
-pub use txn::{CancellationToken, DatabaseStats, Mode, WriteWait};
+pub use txn::{CancellationToken, DatabaseStats, DurationHistogram, Mode, WriteWait};
 pub use types::{OwnedRow, Params, RowRef, Value, ValueRef};
