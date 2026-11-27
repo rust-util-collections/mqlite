@@ -149,6 +149,62 @@ fn logical_migration_between_native_formats_in_both_directions()
     migration(mmdb, DatabaseOptions::default())
 }
 
+#[cfg(feature = "mmdb-prototype")]
+#[test]
+fn logical_import_spans_bounded_private_batches_and_preserves_indexes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = Database::create_new(&dir.path().join("source"), DatabaseOptions::default())?;
+    let mut c = source.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,bucket INTEGER,title TEXT UNIQUE)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX bucket_idx ON t(bucket)", &[])?;
+    let insert = c.prepare("INSERT INTO t VALUES($1,$2,$3)")?;
+    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    for id in 1..=1024 {
+        let title = format!("row-{id}-{}", "payload".repeat(15));
+        tx.execute(
+            &insert,
+            &[
+                ValueRef::Integer(id),
+                ValueRef::Integer(id % 13),
+                ValueRef::Text(&title),
+            ],
+        )?;
+    }
+    tx.commit()?;
+    drop(c);
+    let artifact = dir.path().join("export");
+    let report = source.export_logical(&artifact)?;
+    assert_eq!(report.rows, 1024);
+    let mut options = DatabaseOptions::default();
+    options.backend = mqldb::Backend::MmdbPrototype;
+    options.mmdb_transaction_memory_limit = 64 * 1024;
+    let dest = Database::import_logical(&artifact, &dir.path().join("target"), options.clone())?;
+    assert_eq!(dest.export_logical(&dir.path().join("roundtrip"))?, report);
+    let mut c = dest.connect()?;
+    assert_eq!(
+        c.query_optional("SELECT COUNT(*) FROM t WHERE bucket=0", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::BigInt(78))
+    );
+    drop(c);
+    dest.close()?;
+    options.mmdb_transaction_memory_limit = 128;
+    let rejected = dir.path().join("limited");
+    assert_eq!(
+        Database::import_logical(&artifact, &rejected, options)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert!(!rejected.exists());
+    Ok(())
+}
+
 #[test]
 fn export_is_a_committed_snapshot_even_while_writer_has_private_changes()
 -> Result<(), Box<dyn std::error::Error>> {
