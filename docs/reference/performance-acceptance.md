@@ -1,6 +1,6 @@
 # M3 overall performance acceptance
 
-Author: `ktmlm <hui.fan@mail.ru>`. Scope: local embedded OLTP. **Release measurements are pending.**
+Author: `ktmlm <hui.fan@mail.ru>`. Scope: local embedded OLTP. **Formal release measurements are pending and follow functional implementation review. The acceptance criteria remain unchanged.**
 
 On each platform proposed for release, mqldb's end-to-end SQL performance must beat upstream SQLite and local Turso Database independently. A tie, a win against only one baseline, an advantage within measurement noise, or a missing valid baseline fails to establish a pass. A simpler implementation or lower development cost cannot waive the requirement. A small number of individual metrics may regress within the limits below. Correctness, isolation, and durability remain separate requirements.
 

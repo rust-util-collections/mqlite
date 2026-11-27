@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document version | 0.2 |
-| Status | Design draft. The storage engine for the first release is redb. |
+| Status | Functional subset implemented and verified; comparative release performance remains pending. Redb is the default backend. |
 | Author | `ktmlm <hui.fan@mail.ru>` |
 | Date | 2026-11-27 |
 | Scope | An embedded Rust library with multiple threads and connections in one application process |
@@ -176,7 +176,7 @@ PostgreSQL 18 is the reference for the subset below. The first application-ready
 | Types and parameters | BOOLEAN, signed 32-bit INTEGER, signed 64-bit BIGINT, TEXT, BYTEA, and NULL. Positional parameters use `$1`. Explicit `::` casts work for supported types. Report type mismatches and numeric overflow. |
 | Names and ordering | Unquoted ASCII identifiers fold to lowercase. Double-quoted identifiers preserve case. ORDER BY selects an order. The default is NULLS LAST ascending and NULLS FIRST descending. Honor explicit NULL placement. Without ORDER BY the result order is unspecified. |
 | DDL and constraints | Transactional CREATE TABLE, DROP TABLE, and CREATE [UNIQUE] INDEX. Require an explicit single-column or composite primary key. Support NOT NULL, UNIQUE, deterministic row-local CHECK, and immediate foreign keys referencing another table's primary key with RESTRICT. |
-| Reads | SELECT, WHERE, projection, INNER JOIN, ORDER BY, LIMIT, basic GROUP BY, COUNT, SUM(INTEGER), and EXPLAIN. COUNT and SUM(INTEGER) return BIGINT. On an empty input COUNT yields 0 and SUM yields NULL. |
+| Reads | SELECT, WHERE, projection, INNER JOIN, ORDER BY, LIMIT, basic GROUP BY (including output positions and aliases), COUNT, SUM(INTEGER), and EXPLAIN. COUNT and SUM(INTEGER) return BIGINT. On an empty input COUNT yields 0 and SUM yields NULL. |
 | Writes | INSERT, UPDATE, DELETE, RETURNING, and `ON CONFLICT (columns...) DO NOTHING`. The conflict target must match a primary key or the column set of a unique index, including one created by a UNIQUE constraint. A violation solely of another unique constraint returns `23505`. |
 | Transactions | Autocommit, BEGIN, READ ONLY / READ WRITE, COMMIT, ROLLBACK, and SQL savepoints. Accept explicit SERIALIZABLE. Other requested isolation levels return `0A000`. |
 
@@ -259,4 +259,4 @@ After the first writer commits, the queued second writer starts a native transac
 
 The version 0.2 investigation also measured explicit batching with four writers and compared the optimized savepoint algorithm with a full-snapshot reference. [Independent reviews, decisions, and experiments](research/design-review.md).
 
-**Current implementation evidence.** The M0-M2 SQL, transaction, and lifecycle implementation and shared acceptance tests are now present, alongside the optional serializable MMDB comparison path. See the [actual verification record](research/release-verification.md), including the PostgreSQL 18 differential, fault injection, format transfer and serial-history evidence. The full M3 performance decision remains pending; the short diagnostic results do not waive any release criterion.
+**Current implementation evidence.** The M0-M2 SQL, transaction, and lifecycle implementation and shared acceptance tests are complete within the defined functional subset, alongside the optional serializable MMDB comparison path. See the [functional acceptance checklist](research/functional-completion.md) and [actual verification record](research/release-verification.md), including the PostgreSQL 18 differential, fault injection, format transfer and serial-history evidence. Comparative tuning and formal M3 performance measurement follow functional review; the short diagnostic results do not waive any release criterion.

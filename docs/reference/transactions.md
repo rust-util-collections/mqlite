@@ -77,6 +77,8 @@ stateDiagram-v2
 
 Failed retains the transaction, its mode, and valid savepoint frames. A failed explicit write transaction still owns its permit. A successful ROLLBACK TO resumes that transaction with the permit. Full rollback or COMMIT in Failed clears the frames and releases the permit after the native abort completes. Ordinary statements and RELEASE in Failed return `25P02`. COMMIT in Failed reports a rollback. An autocommit statement error ends its native transaction.
 
+The same explicit-transaction failure policy applies to rejected statement entry methods, parameter shape and result-cardinality errors. No mutation occurs from an execute/query mismatch. For a successfully classified ordinary statement in Failed, the failure-state check precedes parameter and entry-point validation. Parsing or prepared-owner errors that prevent classification retain their own error kind. A rejected Rust transaction admission does not invoke its closure or leave a stale completion tag.
+
 | Event | Known outcome | Result |
 |---|---|---|
 | Timeout or cancellation before admission | No transaction, no changes | Busy `55P03` or Cancelled `57014` |
