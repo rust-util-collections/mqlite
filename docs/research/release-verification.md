@@ -8,15 +8,15 @@ On the Linux x86_64 development host with redb 5.0.0, optional MMDB 6.0.5, and t
 
 | Command or configuration | Result |
 |---|---:|
-| `cargo test --locked --offline` | 62 passed, one PostgreSQL test excluded by its explicit external-process flag |
-| `cargo test --locked --offline --all-features` | 76 passed, one external-process test excluded |
-| `MQLDB_TEST_BACKEND=mmdb cargo test --locked --offline --all-features` | 76 passed, one external-process test excluded |
+| `cargo test --locked --offline` plus the seeded history regression | 71 passed, one PostgreSQL test excluded by its explicit external-process flag |
+| `cargo test --locked --offline --all-features` plus the seeded history regression | 93 passed, one external-process test excluded |
+| `MQLDB_TEST_BACKEND=mmdb cargo test --locked --offline --all-features` plus the seeded history regression | 93 passed, one external-process test excluded |
 | PostgreSQL 18.1 differential test, explicitly run with redb | Passed |
 | PostgreSQL 18.1 differential test, explicitly run with MMDB | Passed |
 | `cargo clippy --locked --offline --all-targets --all-features -- -D warnings` | Passed |
-| Benchmark workload and scoring tests | Three Rust and ten Python tests passed |
+| Benchmark workload, round journal and scoring tests | Nine Rust and eighteen Python tests passed |
 
-These counts include unit, integration and rustdoc tests. Backend-specific native tests retain the appropriate backend. The [test guide](../../tests/README.md) documents how to repeat each configuration. The [format fixture](../../tests/fixtures/README.md) comes from an actual previous revision and has a checked physical image and logical SQL inputs.
+These counts include unit, integration and rustdoc tests. Backend-specific native tests retain the appropriate backend. The [test guide](../../tests/README.md) documents how to repeat each configuration. The [format fixture](../../tests/fixtures/README.md) comes from an actual previous revision and has a checked physical image and logical SQL inputs. The separate local native experiment at `70e11de` passed 477 native library tests and the matching downstream candidate completed 93 shared/feature tests, PostgreSQL 18.1 differential, and a separate public-API serial-history test without altering its frozen source tree.
 
 ## Recovery and consistency evidence
 
@@ -25,6 +25,7 @@ These counts include unit, integration and rustdoc tests. Backend-specific nativ
 | SQL rollback, failed explicit transaction, savepoint replay, DDL and secondary index consistency | Actual tests, including seeded full-snapshot reference | Same shared tests |
 | Read snapshots overlapping confirmed writers, fresh reads after acknowledgment | Actual concurrent tests | Actual concurrent tests plus stale cache insertion interleaving |
 | Concurrent unique and foreign-key operations | Serialized native writer tests | Serializable dependency and group-conflict tests |
+| Actual concurrent SQL history against a serial model | 32 seeds, four concurrent writers, eight operations each; all committed read/affected outcomes and final rows match a real-time-compatible serial order | Same history test on the published MMDB adapter and the isolated tuned native candidate, with primary/secondary ranges, writes, inserts and deletes |
 | Conflict on missing point, empty range, stale read-modify-write and write skew | Native serializable writer model plus SQL tests | Deterministic conflicting histories rejected with SQLSTATE 40001 |
 | Native commit synchronization error and disk-full write error | Actual injected redb StorageBackend errors, CommitUnknown, admission fault latch and reopen reconciliation | [Actual test-only native WAL injection](native-mmdb-faults/README.md) through public SQL with one and eight writers; eight pinned upstream native fault/recovery tests also passed |
 | Failure before a grouped native write | Native redb failure tests cover unknown commit outcomes | Deterministic coordinator injection; no group rows or indexes become durable |
@@ -32,6 +33,7 @@ These counts include unit, integration and rustdoc tests. Backend-specific nativ
 | Commit worker panic with a pending request | No separate coordinator thread | Deterministic poisoned-queue test; all callers complete and close attempts native cleanup |
 | Process terminated before commit or after commit before receipt | Actual child termination with an external confirmed receipt, repeated reopen | Same recovery test with MMDB selected |
 | Verified cold backup, corrupt backup rejection, restore and continued writing | Actual tests, including archived physical format | Actual directory backup and restore tests |
+| Versioned logical format and cross-engine migration | Real archived redb image, verified logical export and import | Bidirectional migration with byte-identical re-export, bounded offline batches and reconstructed indexes |
 | Physical power loss or device write-cache failure | Not tested on physical hardware | Not tested on physical hardware |
 
 The coordinator injections and native I/O hooks prove their respective classification and publication boundaries, not an actual device failure. Process termination is not physical power loss. The platform still needs target-device validation appropriate to the deployment filesystem and hardware. See the [implementation review](implementation-review.md) for independent source review dispositions.
