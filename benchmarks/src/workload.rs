@@ -84,7 +84,7 @@ pub enum Workset {
     Large,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {
     pub family: Family,
     pub connections: usize,
@@ -165,9 +165,11 @@ fn default_sst_block_bytes() -> usize {
 
 impl Manifest {
     pub fn validate_release(&self) -> std::result::Result<(), String> {
-        if self.sst_mapping_bytes != 0 || self.sst_index_bytes != 0 || self.sst_block_bytes != 8192
-        {
-            return Err("mapped native branch is diagnostic only".into());
+        if !self.mmdb_candidate {
+            return Err(
+                "the isolated native experiment is a comparison candidate, not a default release"
+                    .into(),
+            );
         }
         if self.rounds < 2 || self.scenarios.len() != 60 {
             return Err("release requires the complete 60-scenario paired matrix".into());

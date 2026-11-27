@@ -6,12 +6,17 @@ import shutil
 import tempfile
 import unittest
 
-from verify_calibration import audit
+from verify_calibration import audit, engine_configuration
 
 FIXTURE = pathlib.Path(__file__).resolve().parent.parent / "docs" / "research" / "results" / "calibration-smoke"
 
 
 class CalibrationTest(unittest.TestCase):
+    def test_native_candidate_configuration_is_part_of_the_pair_identity(self):
+        manifest={"mmdb_candidate":True,"baseline_fair_writes":True,"sst_index_bytes":12*1024*1024,"sst_block_bytes":2048,"sst_mapping_bytes":64*1024*1024}
+        self.assertEqual(engine_configuration(manifest,"mqldb"),"experimental MMDB WalSync; serializable validation and grouped commits; bounded native SST mapping allowance 67108864 bytes; retained SST index budget 12582912 bytes (inside common engine-cache budget); block size 2048 bytes")
+        self.assertEqual(engine_configuration(manifest,"sqlite"),"WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission; verified mmap_size=67108864 bytes per connection")
+        self.assertEqual(engine_configuration(manifest,"turso"),"local WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission; no configurable file-mapping option in pinned SDK")
     def test_real_recorded_calibration(self):
         report = audit(FIXTURE / "calibrated-subset.json", FIXTURE)
         self.assertTrue(report["verified"])

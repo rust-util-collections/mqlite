@@ -37,18 +37,16 @@ fn main() {
         };
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    println!(
-        "cargo:rustc-env=MQLDB_BENCH_NATIVE_REVISION={}",
-        native_git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unavailable".into())
-    );
-    println!(
-        "cargo:rustc-env=MQLDB_BENCH_NATIVE_STATE={}",
+    let native_revision =
+        native_git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unavailable".into());
+    let native_state =
         if native_git(&["status", "--porcelain"]).is_some_and(|status| status.is_empty()) {
             "clean"
         } else {
             "dirty"
-        }
-    );
+        };
+    println!("cargo:rustc-env=MQLDB_BENCH_NATIVE_REVISION={native_revision}");
+    println!("cargo:rustc-env=MQLDB_BENCH_NATIVE_STATE={native_state}");
     for path in [
         "../src",
         "../Cargo.toml",
@@ -82,6 +80,8 @@ fn main() {
     println!("cargo:rustc-env=MQLDB_BENCH_BUILD_REVISION={revision}");
     println!("cargo:rustc-env=MQLDB_BENCH_BUILD_TREE_STATE={state}");
     let mut configuration = Vec::new();
+    configuration.push(format!("NATIVE_EXPERIMENT_REVISION={native_revision}"));
+    configuration.push(format!("NATIVE_EXPERIMENT_STATE={native_state}"));
     for name in [
         "PROFILE",
         "OPT_LEVEL",

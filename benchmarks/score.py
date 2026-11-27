@@ -10,6 +10,8 @@ import random
 import statistics
 import sys
 
+from verify_calibration import engine_configuration
+
 FAMILIES = (
     "point",
     "range",
@@ -50,6 +52,10 @@ def score(directory):
         fail("release benchmark binary does not match the identified clean revision")
     if environment.get("build_profile") != "release" or not environment.get("build_configuration"):
         fail("release build configuration is missing")
+    if "native_experiment_revision" in environment:
+        revision = environment["native_experiment_revision"]
+        if environment.get("native_experiment_state") != "clean" or len(revision) != 40 or any(c not in "0123456789abcdef" for c in revision) or f"NATIVE_EXPERIMENT_REVISION={revision}" not in environment["build_configuration"]:
+            fail("native experiment build is not identified and clean")
     if environment.get("registered_manifest") is not True:
         fail("release manifest was not committed before measurement")
     calibration = manifest.get("calibration") or {}
@@ -109,15 +115,7 @@ def score(directory):
                 fail(f"manifest mismatch in {key}")
             if record["scenario"] != scenarios[scenario]:
                 fail(f"scenario mismatch in {key}")
-            configurations = {
-                "mqldb": "experimental MMDB WalSync; serializable validation and grouped commits" if manifest.get("mmdb_candidate") else "redb Immediate; FIFO bounded admission",
-                "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
-                "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
-            }
-            if manifest.get("baseline_fair_writes"):
-                for baseline in ("sqlite", "turso"):
-                    configurations[baseline] += ", FIFO client writer admission"
-            if record.get("baseline_configuration") != configurations[record["engine"]]:
+            if record.get("baseline_configuration") != engine_configuration(manifest, record["engine"]):
                 fail(f"effective engine configuration mismatch in {key}")
             if dataset_hash is None:
                 dataset_hash = record.get("dataset_sha256")
@@ -270,6 +268,8 @@ def score(directory):
     return {
         "platform": environment["platform"],
         "backend": "mmdb_candidate" if manifest.get("mmdb_candidate") else "redb",
+        "native_experiment_revision": environment.get("native_experiment_revision"),
+        "production_release": False if environment.get("native_experiment_revision") else None,
         "manifest_sha256": manifest_hash,
         "dataset_sha256": dataset_hash,
         "baselines": results,
@@ -285,9 +285,12 @@ if __name__ == "__main__":
         directory = pathlib.Path(sys.argv[1])
         calibration_directory = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else directory / "calibration"
         from verify_calibration import audit
+        from verify_rounds import audit as audit_rounds
         calibration_report = audit(directory / "manifest.json", calibration_directory)
+        round_report = audit_rounds(directory)
         report = score(directory)
         report["calibration_audit"] = calibration_report
+        report["round_journal_audit"] = round_report
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({"pass": False, "error": str(error)}, indent=2))
         sys.exit(1)
