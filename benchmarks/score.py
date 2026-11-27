@@ -11,6 +11,7 @@ import statistics
 import sys
 
 from verify_calibration import engine_configuration
+from resources import Resources
 
 FAMILIES = (
     "point",
@@ -104,6 +105,7 @@ def score(directory):
     dataset_hash = None
     pair_seeds = {}
     paired_oracles = {}
+    resources = Resources()
     with (directory / "samples.jsonl").open() as source:
         for line in source:
             record = json.loads(line)
@@ -145,6 +147,7 @@ def score(directory):
             final_size = record.get("final_file_bytes")
             if not isinstance(file_peak, int) or not isinstance(final_size, int) or not 0 < final_size <= file_peak:
                 fail(f"missing or inconsistent file resource measurements in {key}")
+            resources.add(record)
             for phase in ("warmup", "measured"):
                 counts = sample[phase]
                 if counts["requests"] != counts["successes"] or any(
@@ -273,6 +276,7 @@ def score(directory):
         "manifest_sha256": manifest_hash,
         "dataset_sha256": dataset_hash,
         "baselines": results,
+        "resource_diagnostics": resources.report(),
         "pass": all(result["pass"] for result in results.values()),
         "scope": "throughput and tail latency, separate correctness and release resource gates also apply",
     }
