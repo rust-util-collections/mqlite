@@ -56,3 +56,28 @@ A 72-trial diagnostic with closed seed databases, isolated child processes, a 4,
 | 50:50 read/transfer mix | 4 | 8,043 | 3,583 | 3,349 |
 
 The write-concurrency benefit persists through SQL, while resident reads and single-connection transfers need further work. The matching latency trials offered only 100 requests/s for every family and lasted 0.8 s; they contain too few tail observations to support a release comparison. Subsequent calibration must use independent data and sustainable workload-specific offered rates, not these smoke defaults. The candidate is not a release replacement for redb.
+
+## Million-row paired diagnostics
+
+Two non-release runs used 1,000,000 rows, deterministic varied payloads, a 16 MiB requested cache budget, 4,096 resident keys and the full large key set. Both isolated each trial process and verified successful request replay. The second run also used the candidate's bounded immutable read caches, pre-read each closed seed copy into the OS page cache, and used a common 20 ms native wait with bounded retry jitter and precise arrival pacing.
+
+| Diagnostic | Trials | Valid | Raw sample SHA-256 |
+|---|---:|---:|---|
+| Cold seed copy, 1.2 s measurement, 36 scenarios | 216 | 204 | `8b8a1e4828c48a0b51cd2f15c1e056ddb2f0a3a9b8cfae9e4031d1c6068c7fec` |
+| Warm seed copy, 2.0 s measurement, 32 scenarios | 192 | 192 | `c70b875dcb9a64c1e656a6580f7f1c4002d80d22fbabd08842bdd92256dabac6` |
+
+Every trial's compact metrics, failures, resource readings, manifest and environment are retained in the [cold summary](results/million-cold-summary.json) and [warm summary](results/million-warm-summary.json). The complete raw JSONL files remain on the measurement host at `/home/fh/mqldb-million-diag-yKgyrcxc/result/samples.jsonl` and `/home/fh/mqldb-warm-diag-SuPGE0Uj/result/samples.jsonl`; the summaries record their content hashes. `benchmarks/summarize_diagnostic.py` regenerates these reports without applying release scoring. Both binaries were development builds identified as dirty source trees; the warmed run changed several factors together and cannot isolate each optimization's benefit.
+
+Selected warm-run successful requests per second:
+
+| Family | Connections | Active set | MMDB SQL | SQLite | Turso |
+|---|---:|---|---:|---:|---:|
+| Point | 1 | Resident | 1,504,664 | 379,523 | 725,818 |
+| Point | 1 | Large | 103,785 | 218,272 | 305,432 |
+| Covered range | 4 | Resident | 1,270,112 | 1,336,556 | 901,799 |
+| Covered range | 4 | Large | 210,307 | 867,920 | 630,012 |
+| Single-row write | 16 | Large | 17,280 | 1,908 | 2,334 |
+| Transfer mix | 1 | Large | 3,674 | 3,728 | 3,764 |
+| Transfer mix | 16 | Large | 31,503 | 1,553 | 3,943 |
+
+The warm diagnostic has an unweighted geometric mean gain across its 64 available throughput/p99 cells of about 2.04 against SQLite and 1.51 against Turso. These are **not** the registered six-family score or a confidence bound. Nineteen cells are below each baseline; 15 against SQLite and 17 against Turso exceed the individual regression magnitude caps. The large point and range cells and some mixed-workload tail observations remain substantial deficits. The next investigation isolates native SST block layout and admission policy under the same cache budget. The full M3 gate is unchanged.
