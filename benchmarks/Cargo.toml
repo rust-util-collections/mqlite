@@ -30,3 +30,8 @@ optional = true
 name = "storage-study"
 path = "src/bin/storage_study.rs"
 required-features = ["storage-study"]
+
+[[bin]]
+name = "storage-read-study"
+path = "src/bin/storage_read_study.rs"
+required-features = ["storage-study"]
