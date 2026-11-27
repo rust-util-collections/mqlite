@@ -686,24 +686,30 @@ impl Drop for DirectoryRegistration {
 struct Opened {
     core: Arc<Core>,
     worker: Option<JoinHandle<()>>,
+    stopped: bool,
     registration: Registration,
 }
 
 impl Opened {
     fn stop(&mut self) -> Result<()> {
-        let Some(handle) = self.worker.take() else {
+        if self.stopped {
             return Ok(());
-        };
-        {
-            let mut state = self.core.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.closing = true;
-            self.core.changed.notify_all();
         }
-        let joined = handle
-            .join()
-            .map_err(|_| Error::new(ErrorKind::Storage, "MMDB commit worker panicked"));
+        let joined = if let Some(handle) = self.worker.take() {
+            {
+                let mut state = self.core.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.closing = true;
+                self.core.changed.notify_all();
+            }
+            handle
+                .join()
+                .map_err(|_| Error::new(ErrorKind::Storage, "MMDB commit worker panicked"))
+        } else {
+            Ok(())
+        };
         self.core.published.store(None);
         let closed = self.core.db.close().map_err(storage_error);
+        self.stopped = true;
         // Always close the native store, even when the worker already failed.
         joined.and(closed)
     }
@@ -905,6 +911,7 @@ impl Store {
         Ok(Opened {
             core,
             worker: Some(worker),
+            stopped: false,
             registration,
         })
     }
