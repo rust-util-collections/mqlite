@@ -418,9 +418,16 @@ fn configure_sqlite(
     ))?;
     let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
     let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    let cache: i64 = conn.query_row("PRAGMA cache_size", [], |row| row.get(0))?;
+    let wait: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
     if synchronous != 2 || !journal.eq_ignore_ascii_case("wal") {
         return Err(Failure::invalid(format!(
             "SQLite durability mismatch: {journal}/{synchronous}"
+        )));
+    }
+    if cache != -(cache_kib as i64) || wait != timeout.as_millis() as i64 {
+        return Err(Failure::invalid(format!(
+            "SQLite cache/wait mismatch: {cache}/{wait}"
         )));
     }
     Ok(())
@@ -447,9 +454,28 @@ fn configure_turso(conn: &turso::Connection, cache_kib: usize, timeout: Duration
             .ok_or_else(|| Failure::invalid("Turso journal mode not reported"))?
             .get::<String>(0)?;
         while rows.next().await?.is_some() {}
+        let mut rows = conn.query("PRAGMA cache_size", ()).await?;
+        let cache = rows
+            .next()
+            .await?
+            .ok_or_else(|| Failure::invalid("Turso cache size not reported"))?
+            .get::<i64>(0)?;
+        while rows.next().await?.is_some() {}
+        let mut rows = conn.query("PRAGMA busy_timeout", ()).await?;
+        let wait = rows
+            .next()
+            .await?
+            .ok_or_else(|| Failure::invalid("Turso busy timeout not reported"))?
+            .get::<i64>(0)?;
+        while rows.next().await?.is_some() {}
         if mode != 2 || !journal.eq_ignore_ascii_case("wal") {
             return Err(Failure::invalid(format!(
                 "Turso durability mismatch: {journal}/{mode}"
+            )));
+        }
+        if cache != -(cache_kib as i64) || wait != timeout.as_millis() as i64 {
+            return Err(Failure::invalid(format!(
+                "Turso cache/wait mismatch: {cache}/{wait}"
             )));
         }
         Ok(())

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use adapter::{Database, Engine, Failure};
-use workload::{Family, Manifest, Measurement, Sample, Scenario, Workset};
+use workload::{CalibrationEvidence, Family, Manifest, Measurement, Sample, Scenario, Workset};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -35,6 +35,9 @@ struct Environment {
     worktree_state: String,
     build_revision: &'static str,
     build_tree_state: &'static str,
+    build_profile: &'static str,
+    build_configuration: &'static str,
+    registered_manifest: bool,
     sqlite: String,
     turso: &'static str,
 }
@@ -49,7 +52,7 @@ fn output(program: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "unavailable".into())
 }
 
-fn environment(path: &Path) -> Environment {
+fn environment(path: &Path, registered_manifest: bool) -> Environment {
     let work = path.to_str().unwrap_or(".");
     let cpu = fs::read_to_string("/proc/cpuinfo")
         .ok()
@@ -72,6 +75,9 @@ fn environment(path: &Path) -> Environment {
         worktree_state: output("git", &["status", "--short"]),
         build_revision: env!("MQLDB_BENCH_BUILD_REVISION"),
         build_tree_state: env!("MQLDB_BENCH_BUILD_TREE_STATE"),
+        build_profile: env!("MQLDB_BENCH_BUILD_PROFILE"),
+        build_configuration: env!("MQLDB_BENCH_BUILD_CONFIG"),
+        registered_manifest,
         sqlite: rusqlite::version().to_owned(),
         turso: "turso 0.8.4, local WAL, FULL, mimalloc; FTS disabled",
     }
@@ -89,6 +95,7 @@ struct Record<'a> {
     baseline_configuration: &'static str,
     initialization_ns: u64,
     seed_copy_ns: u64,
+    prewarm_ns: u64,
     close_ns: u64,
     file_peak_bytes: u64,
     final_file_bytes: u64,
@@ -208,7 +215,7 @@ fn seed_database(
         path,
         manifest.cache_bytes,
         1,
-        Duration::from_millis(manifest.request_timeout_ms),
+        Duration::from_millis(manifest.native_wait_ms),
         manifest.mmdb_candidate,
     )?;
     workload::seed(&db, manifest.rows, manifest.seed)?;
@@ -231,7 +238,7 @@ fn trial_child(
         path,
         manifest.cache_bytes,
         scenario.connections,
-        Duration::from_millis(manifest.request_timeout_ms),
+        Duration::from_millis(manifest.native_wait_ms),
         manifest.mmdb_candidate,
     );
     outcome.initialization_ns = began.elapsed().as_nanos() as u64;
@@ -293,6 +300,33 @@ fn bounded_child(command: &mut Command, logs: &Path, timeout: u64) -> Result<()>
 
 struct Seeds {
     directory: tempfile::TempDir,
+}
+
+fn warm_file_cache(path: &Path) -> Result<()> {
+    // Read all closed seed files on equal terms. The measured database cache
+    // is still empty on open; this separates OS-cache warmth from DB capacity.
+    fn read(path: &Path, buffer: &mut [u8]) -> std::io::Result<()> {
+        use std::io::Read;
+        if path.is_dir() {
+            for entry in fs::read_dir(path)? {
+                read(&entry?.path(), buffer)?;
+            }
+        } else if path.is_file() {
+            let mut file = File::open(path)?;
+            while file.read(buffer)? != 0 {}
+        }
+        Ok(())
+    }
+    let mut buffer = vec![0u8; 1024 * 1024];
+    read(path, &mut buffer)?;
+    if !path.is_dir() {
+        for suffix in ["-wal", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            read(&PathBuf::from(sidecar), &mut buffer)?;
+        }
+    }
+    Ok(())
 }
 
 impl Seeds {
@@ -363,7 +397,7 @@ fn trial(
     manifest_path: &Path,
     seeds: &Seeds,
     spec: TrialSpec,
-) -> (u64, TrialOutcome) {
+) -> (u64, u64, TrialOutcome) {
     let TrialSpec {
         scenario_index,
         engine,
@@ -377,12 +411,29 @@ fn trial(
     if let Err(error) = prepare {
         return (
             seed_copy_ns,
+            0,
             TrialOutcome {
                 error: Some(error.to_string()),
                 ..Default::default()
             },
         );
     }
+    let prewarm_ns = if manifest.prewarm_files {
+        let began = Instant::now();
+        if let Err(error) = warm_file_cache(&path) {
+            return (
+                seed_copy_ns,
+                began.elapsed().as_nanos() as u64,
+                TrialOutcome {
+                    error: Some(format!("seed prewarm failed: {error}")),
+                    ..Default::default()
+                },
+            );
+        }
+        began.elapsed().as_nanos() as u64
+    } else {
+        0
+    };
     let result_file = directory.join("outcome.json");
     let outcome = (|| -> Result<TrialOutcome> {
         let mut command = Command::new(std::env::current_exe()?);
@@ -400,6 +451,7 @@ fn trial(
     })();
     (
         seed_copy_ns,
+        prewarm_ns,
         outcome.unwrap_or_else(|error| TrialOutcome {
             error: Some(error.to_string()),
             ..Default::default()
@@ -426,6 +478,12 @@ struct Recorder<'a, W> {
     dataset_hash: &'a str,
 }
 
+enum TrialStatus {
+    Valid { rate: f64, oracle: String },
+    CapacityLimited,
+    Invalid,
+}
+
 impl<W: Write> Recorder<'_, W> {
     fn record(
         &mut self,
@@ -433,7 +491,7 @@ impl<W: Write> Recorder<'_, W> {
         scenario_index: usize,
         mode: Measurement,
         engine: Engine,
-    ) -> Result<Option<f64>> {
+    ) -> Result<TrialStatus> {
         let Self {
             writer,
             manifest,
@@ -452,7 +510,7 @@ impl<W: Write> Recorder<'_, W> {
         let run_dir = tempfile::Builder::new()
             .prefix("trial-")
             .tempdir_in(directory)?;
-        let (seed_copy_ns, outcome) = trial(
+        let (seed_copy_ns, prewarm_ns, outcome) = trial(
             run_dir.path(),
             manifest,
             manifest_path,
@@ -472,18 +530,42 @@ impl<W: Write> Recorder<'_, W> {
             sample,
             error,
         } = outcome;
-        let rate = sample.as_ref().and_then(|sample| {
+        let status = if let Some(sample) = &sample {
             let rate = sample.measured.successes as f64 * 1e9 / sample.wall_ns.max(1) as f64;
+            let scheduled = sample.warmup.requests
+                == (scenario.offered_rate * manifest.warmup_seconds).ceil() as u64
+                && (mode == Measurement::Throughput
+                    || sample.measured.requests
+                        == (scenario.offered_rate * manifest.measure_seconds).ceil() as u64);
             let valid = error.is_none()
+                && scheduled
                 && sample.verified
                 && sample.measured.valid()
-                && sample.warmup.valid();
+                && sample.warmup.valid()
+                && sample.measured.successes >= scenario.minimum_requests as u64
+                && sample.oracle_sha256.is_some();
             eprintln!(
                 "{engine:?} {:?} {} {:?} {mode:?}: {rate:.2} requests/s, valid={valid}",
                 scenario.family, scenario.connections, scenario.workset
             );
-            valid.then_some(rate)
-        });
+            if valid {
+                TrialStatus::Valid {
+                    rate,
+                    oracle: sample.oracle_sha256.clone().unwrap(),
+                }
+            } else if error.is_none()
+                && scheduled
+                && sample.warmup.capacity_only()
+                && sample.measured.capacity_only()
+                && (!sample.warmup.valid() || !sample.measured.valid())
+            {
+                TrialStatus::CapacityLimited
+            } else {
+                TrialStatus::Invalid
+            }
+        } else {
+            TrialStatus::Invalid
+        };
         if let Some(error) = &error {
             eprintln!("{engine:?} failed: {error}");
         }
@@ -508,6 +590,7 @@ impl<W: Write> Recorder<'_, W> {
                 baseline_configuration,
                 initialization_ns,
                 seed_copy_ns,
+                prewarm_ns,
                 close_ns,
                 file_peak_bytes,
                 final_file_bytes,
@@ -517,7 +600,7 @@ impl<W: Write> Recorder<'_, W> {
         )?;
         writer.write_all(b"\n")?;
         writer.flush()?;
-        Ok(rate)
+        Ok(status)
     }
 }
 
@@ -549,14 +632,18 @@ fn default_manifest(smoke: bool) -> Manifest {
         rows: if smoke { 10_000 } else { 1_000_000 },
         hot_rows: 4096,
         cache_bytes: 16 * 1024 * 1024,
+        prewarm_files: true,
         warmup_seconds: if smoke { 0.1 } else { 30.0 },
         measure_seconds: if smoke { 0.5 } else { 180.0 },
         rounds: if smoke { 1 } else { 12 },
         request_timeout_ms: 2_000,
-        retry_limit: 32,
+        native_wait_ms: 20,
+        retry_limit: 256,
+        pace_spin_us: 70,
         trial_timeout_seconds: if smoke { 60 } else { 1800 },
         scenarios,
         mmdb_candidate: false,
+        calibration: None,
         purpose: if smoke {
             "diagnostic".into()
         } else {
@@ -579,10 +666,126 @@ fn read_manifest(path: &Path) -> Result<(Manifest, String)> {
     Ok((manifest, format!("{:x}", Sha256::digest(bytes))))
 }
 
-fn setup_output(directory: &Path, manifest_path: &Path) -> Result<()> {
+fn manifest_committed(path: &Path) -> Result<bool> {
+    let root = output("git", &["rev-parse", "--show-toplevel"]);
+    if root == "unavailable" {
+        return Ok(false);
+    }
+    let root = PathBuf::from(root).canonicalize()?;
+    let path = path.canonicalize()?;
+    let Ok(relative) = path.strip_prefix(&root) else {
+        return Ok(false);
+    };
+    let Some(relative) = relative.to_str() else {
+        return Ok(false);
+    };
+    let blob = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("show")
+        .arg(format!("HEAD:{relative}"))
+        .output()?;
+    Ok(blob.status.success() && blob.stdout == fs::read(path)?)
+}
+
+fn release_configuration_digest(manifest: &Manifest) -> Result<String> {
+    let mut configuration = manifest.clone();
+    configuration.calibration = None;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&configuration)?)
+    ))
+}
+
+fn platform_fingerprint(env: &Environment) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&[
+            env.platform.as_str(),
+            env.kernel.as_str(),
+            env.cpu.as_str(),
+            env.filesystem.as_str(),
+            env.build_configuration,
+            env.sqlite.as_str(),
+            env.turso,
+        ])?)
+    ))
+}
+
+fn calibration_source_matches(revision: &str, manifest_path: &Path) -> Result<bool> {
+    // The final registration may add the manifest and documentation, but no
+    // implementation or benchmark inputs may change after calibration.
+    if !matches!(revision.len(), 40 | 64) || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(false);
+    }
+    let root = PathBuf::from(output("git", &["rev-parse", "--show-toplevel"])).canonicalize()?;
+    let path = manifest_path.canonicalize()?;
+    let manifest_name = path
+        .strip_prefix(&root)?
+        .to_str()
+        .ok_or("non-UTF-8 manifest path")?;
+    let diff = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            revision,
+            "HEAD",
+        ])
+        .output()?;
+    if !diff.status.success() {
+        return Ok(false);
+    }
+    // A complete-tree comparison also covers Cargo/toolchain configuration,
+    // data fixtures, external build scripts and any future workload inputs.
+    let names = std::str::from_utf8(&diff.stdout)?;
+    Ok(names
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .all(|name| name == manifest_name || name.starts_with("docs/") && name.ends_with(".md")))
+}
+
+fn scratch_parent(directory: &Path) -> Result<PathBuf> {
+    let parent = directory
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let target = parent.join(
+        directory
+            .file_name()
+            .ok_or("expected output directory name")?,
+    );
+    let root = PathBuf::from(output("git", &["rev-parse", "--show-toplevel"])).canonicalize()?;
+    if let Ok(relative) = target.strip_prefix(&root) {
+        let relative = format!("{}/", relative.to_str().ok_or("non-UTF-8 output path")?);
+        let ignored = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["check-ignore", "-q", "--", &relative])
+            .status()?;
+        if !ignored.success() {
+            return Err(
+                "release or calibration output must be outside the source tree or ignored".into(),
+            );
+        }
+    }
+    if target.try_exists()? {
+        return Err("output directory already exists".into());
+    }
+    Ok(parent)
+}
+
+fn setup_output(directory: &Path, manifest_path: &Path, registered: bool) -> Result<()> {
     fs::create_dir(directory)?;
     fs::copy(manifest_path, directory.join("manifest.json"))?;
-    write_json_new(&directory.join("environment.json"), &environment(directory))?;
+    write_json_new(
+        &directory.join("environment.json"),
+        &environment(directory, registered),
+    )?;
     Ok(())
 }
 
@@ -591,7 +794,31 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
     if manifest.purpose == "uncalibrated" {
         return Err("calibrate the release manifest before formal measurement".into());
     }
-    setup_output(directory, manifest_path)?;
+    let registered = manifest_committed(manifest_path)?;
+    if manifest.purpose == "release" {
+        let parent = scratch_parent(directory)?;
+        let env = environment(&parent, registered);
+        let calibration = manifest
+            .calibration
+            .as_ref()
+            .ok_or("missing calibration evidence")?;
+        if !registered
+            || !env.worktree_state.is_empty()
+            || env.build_tree_state != "clean"
+            || env.build_profile != "release"
+            || env.build_revision != env.revision
+            || calibration.registered_config_sha256 != release_configuration_digest(&manifest)?
+            || calibration.platform_fingerprint != platform_fingerprint(&env)?
+            || calibration.accepted_latency_manifests.len() != manifest.scenarios.len()
+            || !calibration_source_matches(&calibration.source_revision, manifest_path)?
+        {
+            return Err("release trials require a calibrated manifest committed to a clean matching build revision".into());
+        }
+    }
+    setup_output(directory, manifest_path, registered)?;
+    if manifest.purpose == "release" && !output("git", &["status", "--short"]).is_empty() {
+        return Err("release output must not make the registered source tree dirty".into());
+    }
     let dataset = dataset_digest(manifest.rows, manifest.seed);
     let manifest_copy = directory.join("manifest.json");
     let seeds = Seeds::prepare(&manifest, &manifest_copy, directory)?;
@@ -610,8 +837,8 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
         for scenario in 0..manifest.scenarios.len() {
             for mode in [Measurement::Throughput, Measurement::Latency] {
                 for engine in engine_order(round) {
-                    let rate = recorder.record(round, scenario, mode, engine)?;
-                    valid &= rate.is_some();
+                    let status = recorder.record(round, scenario, mode, engine)?;
+                    valid &= matches!(status, TrialStatus::Valid { .. });
                 }
             }
         }
@@ -623,50 +850,173 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
 }
 
 fn calibrate(template: &Path, directory: &Path, final_manifest: &Path) -> Result<()> {
-    let (mut release, _) = read_manifest(template)?;
+    let (mut release, template_hash) = read_manifest(template)?;
     if release.purpose != "uncalibrated" {
         return Err("calibration requires an uncalibrated template".into());
     }
+    let parent = scratch_parent(directory)?;
+    let calibration_environment = environment(&parent, false);
+    if !calibration_environment.worktree_state.is_empty()
+        || calibration_environment.build_tree_state != "clean"
+        || calibration_environment.build_profile != "release"
+        || calibration_environment.revision != calibration_environment.build_revision
+    {
+        return Err(
+            "calibration requires a clean matching build revision and scratch output".into(),
+        );
+    }
     fs::create_dir(directory)?;
+    fs::copy(template, directory.join("template.json"))?;
     let mut calibration = release.clone();
     calibration.purpose = "calibration".into();
     calibration.seed ^= 0xe9b1a531d74fc8a3;
     calibration.warmup_seconds = 5.0;
     calibration.measure_seconds = 10.0;
     calibration.rounds = 1;
+    calibration.calibration = None;
+    for scenario in &mut calibration.scenarios {
+        scenario.offered_rate = 100.0;
+        scenario.minimum_requests = 1;
+    }
     let calibration_path = directory.join("manifest.json");
     write_json_new(&calibration_path, &calibration)?;
-    write_json_new(&directory.join("environment.json"), &environment(directory))?;
+    write_json_new(
+        &directory.join("environment.json"),
+        &calibration_environment,
+    )?;
     let (_, hash) = read_manifest(&calibration_path)?;
     let dataset = dataset_digest(calibration.rows, calibration.seed);
     let seeds = Seeds::prepare(&calibration, &calibration_path, directory)?;
-    let mut writer = BufWriter::new(File::create_new(directory.join("samples.jsonl"))?);
-    let mut recorder = Recorder {
-        writer: &mut writer,
-        manifest: &calibration,
-        manifest_path: &calibration_path,
-        seeds: &seeds,
-        directory,
-        manifest_hash: &hash,
-        dataset_hash: &dataset,
-    };
-    for i in 0..calibration.scenarios.len() {
-        let mut minimum = f64::INFINITY;
-        for engine in Engine::ALL {
-            let rate = recorder
-                .record(0, i, Measurement::Throughput, engine)?
-                .ok_or("invalid calibration trial")?;
-            minimum = minimum.min(rate);
+    let throughput_path = directory.join("samples.jsonl");
+    {
+        let mut writer = BufWriter::new(File::create_new(&throughput_path)?);
+        let mut recorder = Recorder {
+            writer: &mut writer,
+            manifest: &calibration,
+            manifest_path: &calibration_path,
+            seeds: &seeds,
+            directory,
+            manifest_hash: &hash,
+            dataset_hash: &dataset,
+        };
+        for (i, release_scenario) in release.scenarios.iter_mut().enumerate() {
+            let mut minimum = f64::INFINITY;
+            let mut valid = true;
+            for engine in engine_order(i) {
+                match recorder.record(0, i, Measurement::Throughput, engine)? {
+                    TrialStatus::Valid { rate, .. } => minimum = minimum.min(rate),
+                    _ => valid = false,
+                }
+            }
+            if !valid || !minimum.is_finite() || minimum < 1.0 {
+                return Err(format!(
+                    "invalid saturated calibration for scenario {i}; retained all three records"
+                )
+                .into());
+            }
+            release_scenario.offered_rate = (minimum * 0.7).floor().max(1.0);
         }
-        if minimum < 1.0 {
-            return Err("calibration throughput too low".into());
-        }
-        let offered = (minimum * 0.7).floor().max(1.0);
-        release.scenarios[i].offered_rate = offered;
-        release.scenarios[i].minimum_requests =
-            (offered * release.measure_seconds * 0.9).floor().max(100.0) as usize;
+        writer.flush()?;
     }
+    // Confirm that every engine sustains the identical open-loop schedule.
+    // Only proven capacity failures may trigger the predetermined rate cut.
+    // All attempts and their distinct manifests remain in the output.
+    let latency_path = directory.join("latency-samples.jsonl");
+    let mut attempts = 0usize;
+    let mut accepted_stage_hashes = Vec::with_capacity(calibration.scenarios.len());
+    {
+        let mut writer = BufWriter::new(File::create_new(&latency_path)?);
+        for (i, release_scenario) in release.scenarios.iter_mut().enumerate() {
+            let mut offered = release_scenario.offered_rate;
+            let mut accepted = false;
+            for attempt in 0..6 {
+                attempts += 1;
+                let mut stage = calibration.clone();
+                stage.purpose = "calibration_latency".into();
+                stage.scenarios[i].offered_rate = offered;
+                let stage_path = directory.join(format!("latency-{i:02}-{attempt}.json"));
+                write_json_new(&stage_path, &stage)?;
+                let (_, stage_hash) = read_manifest(&stage_path)?;
+                let mut recorder = Recorder {
+                    writer: &mut writer,
+                    manifest: &stage,
+                    manifest_path: &stage_path,
+                    seeds: &seeds,
+                    directory,
+                    manifest_hash: &stage_hash,
+                    dataset_hash: &dataset,
+                };
+                let mut pressure = false;
+                let mut invalid = false;
+                let mut oracle = None;
+                for engine in engine_order(i + attempt) {
+                    match recorder.record(0, i, Measurement::Latency, engine)? {
+                        TrialStatus::Valid {
+                            rate,
+                            oracle: digest,
+                        } => {
+                            // Completing the finite schedule with >2% drain
+                            // overhead is preset evidence of unsustained load,
+                            // even if each request met its individual deadline.
+                            // This test uses no latency ranking or engine identity.
+                            pressure |= rate < offered * 0.98;
+                            if oracle.as_ref().is_some_and(|previous| previous != &digest) {
+                                invalid = true;
+                            }
+                            oracle = Some(digest);
+                        }
+                        TrialStatus::CapacityLimited => pressure = true,
+                        TrialStatus::Invalid => invalid = true,
+                    }
+                }
+                if invalid {
+                    return Err(format!(
+                        "invalid open-loop calibration for scenario {i}; not a capacity adjustment"
+                    )
+                    .into());
+                }
+                if !pressure {
+                    accepted = true;
+                    accepted_stage_hashes.push(stage_hash);
+                    break;
+                }
+                offered = (offered * 0.5).floor().max(1.0);
+            }
+            if !accepted {
+                return Err(
+                    format!("no proven sustainable common arrival rate for scenario {i}").into(),
+                );
+            }
+            release_scenario.offered_rate = offered;
+            let scheduled = (offered * release.measure_seconds).ceil();
+            if scheduled < 100.0 {
+                return Err(format!("scenario {i} needs a longer registered measurement for at least 100 tail observations").into());
+            }
+            release_scenario.minimum_requests = (scheduled * 0.9).floor().max(100.0) as usize;
+        }
+        writer.flush()?;
+    }
+    let digest_file = |path: &Path| -> Result<String> {
+        let mut digest = Sha256::new();
+        let mut file = File::open(path)?;
+        std::io::copy(&mut file, &mut digest)?;
+        Ok(format!("{:x}", digest.finalize()))
+    };
     release.purpose = "release".into();
+    let configuration = release_configuration_digest(&release)?;
+    release.calibration = Some(CalibrationEvidence {
+        template_sha256: template_hash,
+        throughput_manifest_sha256: hash,
+        throughput_samples_sha256: digest_file(&throughput_path)?,
+        latency_samples_sha256: digest_file(&latency_path)?,
+        registered_config_sha256: configuration,
+        environment_sha256: digest_file(&directory.join("environment.json"))?,
+        platform_fingerprint: platform_fingerprint(&calibration_environment)?,
+        accepted_latency_manifests: accepted_stage_hashes,
+        source_revision: calibration_environment.revision,
+        latency_attempts: attempts,
+    });
+    release.validate().map_err(std::io::Error::other)?;
     write_json_new(final_manifest, &release)
 }
 

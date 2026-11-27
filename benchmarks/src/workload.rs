@@ -32,13 +32,14 @@ pub(crate) fn payload(seed: u64, id: i32) -> String {
 }
 
 fn payload_matches(value: &str, seed: u64, id: i32) -> bool {
-    if value.len() != PAYLOAD_SIZE
-        || value
-            .get(..8)
-            .and_then(|prefix| u32::from_str_radix(prefix, 16).ok())
-            != Some(id as u32)
-    {
+    if value.len() != PAYLOAD_SIZE {
         return false;
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &byte) in value.as_bytes()[..8].iter().enumerate() {
+        if byte != HEX[((id as u32 >> (28 - 4 * i)) & 15) as usize] {
+            return false;
+        }
     }
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut rng = Rng(seed ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15));
@@ -98,21 +99,52 @@ pub struct Manifest {
     pub rows: usize,
     pub hot_rows: usize,
     pub cache_bytes: usize,
+    /// Warm the closed seed copy in the OS page cache, not engine buffers.
+    #[serde(default)]
+    pub prewarm_files: bool,
     pub warmup_seconds: f64,
     pub measure_seconds: f64,
     pub rounds: usize,
     pub request_timeout_ms: u64,
+    #[serde(default = "default_native_wait")]
+    pub native_wait_ms: u64,
     pub retry_limit: u32,
+    #[serde(default = "default_spin_window")]
+    pub pace_spin_us: u64,
     #[serde(default = "default_trial_timeout")]
     pub trial_timeout_seconds: u64,
     pub scenarios: Vec<Scenario>,
     pub purpose: String,
     #[serde(default)]
     pub mmdb_candidate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<CalibrationEvidence>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalibrationEvidence {
+    pub template_sha256: String,
+    pub throughput_manifest_sha256: String,
+    pub throughput_samples_sha256: String,
+    pub latency_samples_sha256: String,
+    pub registered_config_sha256: String,
+    pub environment_sha256: String,
+    pub platform_fingerprint: String,
+    pub accepted_latency_manifests: Vec<String>,
+    pub source_revision: String,
+    pub latency_attempts: usize,
 }
 
 fn default_trial_timeout() -> u64 {
     1_800
+}
+
+fn default_native_wait() -> u64 {
+    20
+}
+
+fn default_spin_window() -> u64 {
+    70
 }
 
 impl Manifest {
@@ -122,6 +154,9 @@ impl Manifest {
             || self.cache_bytes == 0
             || self.rounds == 0
             || self.request_timeout_ms == 0
+            || self.native_wait_ms == 0
+            || self.native_wait_ms > self.request_timeout_ms
+            || self.pace_spin_us > 1000
             || self.trial_timeout_seconds == 0
             || self.trial_timeout_seconds > 86_400
             || !self.measure_seconds.is_finite()
@@ -138,9 +173,14 @@ impl Manifest {
             || self.scenarios.iter().any(|s| {
                 s.connections == 0
                     || s.connections > 256
+                    || s.minimum_requests == 0
                     || !s.offered_rate.is_finite()
                     || s.offered_rate <= 0.0
-                    || (s.offered_rate * self.measure_seconds / s.connections as f64)
+                    || (self.purpose == "release"
+                        && s.minimum_requests as f64
+                            > (s.offered_rate * self.measure_seconds).ceil())
+                    || (s.offered_rate * self.measure_seconds.max(self.warmup_seconds)
+                        / s.connections as f64)
                         >= (1_u64 << 47) as f64
                     || !keys.insert((s.family, s.connections, s.workset))
             })
@@ -468,6 +508,7 @@ pub struct Counts {
     pub attempts: u64,
     pub retries: u64,
     pub failed: u64,
+    pub capacity_failures: u64,
     pub late: u64,
     pub unknown: u64,
     pub omitted: u64,
@@ -487,6 +528,7 @@ impl Counts {
         self.attempts += other.attempts;
         self.retries += other.retries;
         self.failed += other.failed;
+        self.capacity_failures += other.capacity_failures;
         self.late += other.late;
         self.unknown += other.unknown;
         self.omitted += other.omitted;
@@ -502,6 +544,9 @@ impl Counts {
             self.unknown += 1;
         } else {
             self.failed += 1;
+            if error.retryable {
+                self.capacity_failures += 1;
+            }
         }
         if self.errors.len() < 16 {
             self.errors.push(error.message);
@@ -514,6 +559,15 @@ impl Counts {
             && self.failed == 0
             && self.omitted == 0
             && self.unknown == 0
+    }
+
+    /// Calibration may reduce offered load only for known capacity failures,
+    /// never for wrong results, unclassified errors or uncertain commits.
+    pub fn capacity_only(&self) -> bool {
+        self.unknown == 0
+            && self.failed == self.capacity_failures
+            && self.requests == self.successes + self.failed + self.omitted
+            && self.late <= self.successes
     }
 }
 
@@ -550,9 +604,14 @@ fn run_phase(
     let mut rng = Rng(round_seed ^ (id as u64).wrapping_mul(0xd6e8feb86659fd93));
     let mut ordinal = 0_u64;
     let timeout = Duration::from_millis(manifest.request_timeout_ms);
-    let arrival_count =
-        ((phase.end - phase.start).as_secs_f64() * scenario.offered_rate).ceil() as u64;
-    sleep_until(phase.start);
+    let seconds = if phase.warmup {
+        manifest.warmup_seconds
+    } else {
+        manifest.measure_seconds
+    };
+    let arrival_count = (seconds * scenario.offered_rate).ceil() as u64;
+    let spin = Duration::from_micros(manifest.pace_spin_us);
+    sleep_until(phase.start, spin);
     loop {
         let arrival = match phase.mode {
             Measurement::Throughput => {
@@ -568,7 +627,7 @@ fn run_phase(
                 }
                 let arrival =
                     phase.start + Duration::from_secs_f64(index as f64 / scenario.offered_rate);
-                sleep_until(arrival);
+                sleep_until(arrival, spin);
                 arrival
             }
         };
@@ -606,9 +665,20 @@ fn run_phase(
                         && retries < manifest.retry_limit
                         && Instant::now() < deadline =>
                 {
+                    // The same deterministic jitter and deadline policy is
+                    // used for every engine; do not synchronize retry waves.
+                    let next = retries + 1;
+                    let mut retry_rng =
+                        Rng((ledger as u64) ^ u64::from(next).wrapping_mul(0x9e3779b97f4a7c15));
+                    let cap = 50u64 << next.min(5);
+                    let delay = Duration::from_micros(25 + retry_rng.next() % cap);
+                    thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+                    if Instant::now() >= deadline {
+                        counts.error(error);
+                        break;
+                    }
                     counts.retries += 1;
-                    retries += 1;
-                    thread::sleep(Duration::from_micros(50));
+                    retries = next;
                 }
                 Err(error) => {
                     let uncertain = error.uncertain;
@@ -631,10 +701,13 @@ fn run_phase(
     counts
 }
 
-fn sleep_until(time: Instant) {
+fn sleep_until(time: Instant, spin: Duration) {
     let remaining = time.saturating_duration_since(Instant::now());
-    if !remaining.is_zero() {
-        thread::sleep(remaining);
+    if remaining > spin {
+        thread::sleep(remaining - spin);
+    }
+    while Instant::now() < time {
+        std::hint::spin_loop();
     }
 }
 
@@ -1024,4 +1097,72 @@ fn verify(
             Some(format!("{:x}", digest.finalize())),
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_payload_checks_every_byte() {
+        for id in [1, 42, 1_000_000] {
+            let text = payload(20261127, id);
+            assert!(payload_matches(&text, 20261127, id));
+            assert!(!payload_matches(&text, 20261128, id));
+            for index in [0, 7, 8, 127, 255] {
+                let mut changed = text.clone().into_bytes();
+                changed[index] = if changed[index] == b'A' { b'B' } else { b'A' };
+                assert!(!payload_matches(
+                    std::str::from_utf8(&changed).unwrap(),
+                    20261127,
+                    id
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn exact_histogram_merge_preserves_every_duration() {
+        let mut first = Latencies::new();
+        let mut second = Latencies::new();
+        for ns in [1, 125, 125, 65_535, 65_536, 1_000_000] {
+            first.record(ns);
+        }
+        for ns in [1, 125, 65_536, 2_000_000] {
+            second.record(ns);
+        }
+        first.merge(second);
+        assert_eq!(
+            first.buckets(),
+            vec![
+                [1, 2],
+                [125, 3],
+                [65_535, 1],
+                [65_536, 2],
+                [1_000_000, 1],
+                [2_000_000, 1]
+            ]
+        );
+    }
+
+    #[test]
+    fn capacity_classification_never_hides_wrong_results_or_unknown_commits() {
+        let mut counts = Counts {
+            requests: 3,
+            successes: 2,
+            omitted: 1,
+            ..Default::default()
+        };
+        assert!(counts.capacity_only());
+        assert!(!counts.valid());
+        counts.omitted = 0;
+        counts.failed = 1;
+        assert!(!counts.capacity_only());
+        counts.capacity_failures = 1;
+        assert!(counts.capacity_only());
+        counts.failed = 0;
+        counts.capacity_failures = 0;
+        counts.unknown = 1;
+        assert!(!counts.capacity_only());
+    }
 }

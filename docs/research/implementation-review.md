@@ -60,3 +60,17 @@ The common packet (SHA-256 `033411e7aeff8d6a8a59bbf7fdf662c712967a7bc1e74c6092d0
 - Claude Code noted that shard charges are an approximation of retained heap use, not process RSS. This is documented: the candidate allocates a quarter of the requested budget for point entries and an eighth for bounded range entries, plus fixed admission arrays. Native block caches, old snapshots and allocator overhead are accounted for separately in measured process RSS. The project verifies charge bounds under churn.
 
 The optimization is confined to the optional comparison backend. It does not change commit durability, writer dependencies, or the default redb storage decision.
+
+## Independent calibration and measurement protocol
+
+Grok Build, Claude Code and OpenCode completed public reviews of the same frozen protocol packet, SHA-256 `083d34b39b45d179bb7051d76eee5135041d5d6dbc13493353d1c7bdfb35c0d9`. The packet covered registered manifests, two-stage calibration, retry/deadline accounting and scoring. No reviewer executed the benchmark.
+
+| Finding | Disposition and evidence |
+|---|---|
+| Claude Code: throughput warmup should not require the open-loop schedule count. | Not a defect in this implementation. `measure` explicitly sends an open-loop warmup phase to every worker before either measurement mode; only the throughput measurement is closed-loop. The recorder checks the common warmup schedule, and real throughput and latency samples verify it. |
+| Claude Code: path-filtered source comparisons could omit compiler configuration or a new input file. | Adopted. The registration compares the complete tracked tree against the calibration revision. Only the exact registered manifest and documentation Markdown may change. The runner records the release profile, compiler/options and features; its platform fingerprint binds those settings, the kernel, CPU, local filesystem and baseline versions to calibration. |
+| OpenCode: the final manifest should identify each accepted latency attempt, and scratch-output validation should occur before creating files. | Adopted. The manifest records accepted attempt SHA-256 values, the exact configuration digest and hashes of the raw calibration artifacts and environment. All attempt manifests retain the independent calibration seed and rates. Release seed schedules are independently checked against the registered formula and paired across engines. Non-ignored scratch output inside the source tree is rejected before creating any files. |
+| Grok: rate halving also occurs when valid requests finish at less than 98% of the common offered rate. | The finite-schedule drain criterion is deliberately a preregistered capacity test, independent of engine identity or comparative p99. A backlog still draining after the measurement window does not demonstrate a sustainable arrival rate. This criterion and the maximum number of halving attempts are explicit. |
+| Grok: an absolute sample-count floor could exceed the number of scheduled requests in a shortened manifest. | Adopted. Calibration refuses a configuration with fewer than 100 scheduled tail observations and requires a longer measurement duration rather than producing an impossible or weakened release manifest. Manifest validation rejects a minimum exceeding the schedule. |
+
+The scorer retains the design's two-baseline confidence and per-cell regression limits. Short diagnostics and calibration are not eligible release measurements.

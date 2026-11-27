@@ -48,6 +48,26 @@ def score(directory):
         fail("missing code revision")
     if environment.get("build_revision") != environment["revision"] or environment.get("build_tree_state") != "clean":
         fail("release benchmark binary does not match the identified clean revision")
+    if environment.get("build_profile") != "release" or not environment.get("build_configuration"):
+        fail("release build configuration is missing")
+    if environment.get("registered_manifest") is not True:
+        fail("release manifest was not committed before measurement")
+    calibration = manifest.get("calibration") or {}
+    def is_digest(digest):
+        return isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+    for field in ("template_sha256", "throughput_manifest_sha256", "throughput_samples_sha256", "latency_samples_sha256", "registered_config_sha256", "environment_sha256", "platform_fingerprint"):
+        digest = calibration.get(field)
+        if not is_digest(digest):
+            fail("missing independent throughput and latency calibration evidence")
+    if not calibration.get("source_revision") or calibration.get("latency_attempts", 0) < len(manifest["scenarios"]):
+        fail("incomplete independent calibration evidence")
+    accepted = calibration.get("accepted_latency_manifests") or []
+    if len(accepted) != len(manifest["scenarios"]) or not all(is_digest(digest) for digest in accepted):
+        fail("missing accepted open-loop calibration manifests")
+    platform_fields = [environment[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
+    fingerprint = hashlib.sha256(json.dumps(platform_fields, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    if fingerprint != calibration["platform_fingerprint"]:
+        fail("measurement environment differs from calibration")
     rounds = manifest["rounds"]
     if rounds < 2:
         fail("paired confidence analysis needs at least two complete rounds")
@@ -56,6 +76,7 @@ def score(directory):
         return scenario["family"], scenario["connections"], scenario["workset"]
 
     scenarios = {scenario_key(s): s for s in manifest["scenarios"]}
+    scenario_order = {scenario_key(s): index for index, s in enumerate(manifest["scenarios"])}
     matrix = {
         (family, connections, workset)
         for family in FAMILIES
@@ -91,6 +112,9 @@ def score(directory):
             if not dataset_hash or record.get("dataset_sha256") != dataset_hash:
                 fail(f"dataset mismatch in {key}")
             pair_key = key[:-1]
+            expected_seed = (((manifest["seed"] + record["round"]) * 0x9E3779B97F4A7C15) & ((1 << 64) - 1)) ^ scenario_order[scenario]
+            if record["seed"] != expected_seed:
+                fail(f"request seed is not the registered round seed in {key}")
             seed = pair_seeds.setdefault(pair_key, record["seed"])
             if record["seed"] != seed:
                 fail(f"request seed mismatch in {key}")
@@ -102,7 +126,7 @@ def score(directory):
                 counts = sample[phase]
                 if counts["requests"] != counts["successes"] or any(
                     counts[field] != 0 for field in ("failed", "late", "unknown", "omitted")
-                ):
+                ) or counts.get("capacity_failures", 0) != 0:
                     fail(f"unsuccessful or omitted business requests in {key}/{phase}")
                 if counts["attempts"] != counts["requests"] + counts["retries"]:
                     fail(f"inconsistent attempt count in {key}/{phase}")

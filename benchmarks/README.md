@@ -6,8 +6,8 @@ The standalone benchmark crate exercises the public mqldb Rust API, upstream SQL
 
 ```sh
 cargo build --release --locked --manifest-path benchmarks/Cargo.toml
-benchmarks/target/release/mqldb-benchmarks smoke-manifest smoke.json
-benchmarks/target/release/mqldb-benchmarks run smoke.json diagnostic-results
+benchmarks/target/release/mqldb-benchmarks smoke-manifest /path/to/local/scratch/smoke.json
+benchmarks/target/release/mqldb-benchmarks run /path/to/local/scratch/smoke.json /path/to/local/scratch/diagnostic-results
 ```
 
 Use a fresh output directory on the target local filesystem. Each engine's deterministic seed database is initialized, checkpointed and closed in a separate process. Every trial opens an independent copy of that seed and runs in its own bounded child process. This excludes unrelated engines and prior trials from the process RSS measurement. The output keeps the original manifest, build revision, environment and all per-trial records, including errors. This deliberately short smoke workload diagnoses API and performance problems. It cannot establish the release gate.
@@ -17,14 +17,25 @@ To diagnose the optional comparison backend, build the benchmark package with `-
 ## Formal release trial
 
 ```sh
-benchmarks/target/release/mqldb-benchmarks manifest template.json
-benchmarks/target/release/mqldb-benchmarks calibrate template.json calibration-results release-manifest.json
-# Review and freeze the calibrated manifest before the formal trial.
-benchmarks/target/release/mqldb-benchmarks run release-manifest.json release-results
-python3 benchmarks/score.py release-results > release-score.json
+scratch=/path/to/local/scratch
+cargo build --release --locked --manifest-path benchmarks/Cargo.toml
+benchmarks/target/release/mqldb-benchmarks manifest "$scratch/template.json"
+benchmarks/target/release/mqldb-benchmarks calibrate "$scratch/template.json" "$scratch/calibration-results" "$scratch/release-manifest.json"
+# Review the output. Register the unchanged calibrated manifest on a clean branch.
+mkdir -p benchmarks/manifests
+cp "$scratch/release-manifest.json" benchmarks/manifests/local-release.json
+git add benchmarks/manifests/local-release.json
+git commit -m 'Register the local release benchmark manifest'
+cargo build --release --locked --manifest-path benchmarks/Cargo.toml
+benchmarks/target/release/mqldb-benchmarks run benchmarks/manifests/local-release.json "$scratch/release-results"
+python3 benchmarks/score.py "$scratch/release-results" > "$scratch/release-score.json"
 ```
 
-Calibration uses independent data and sets each open-loop rate below the slowest observed sustained throughput. The formal manifest defines all 60 scenarios, 12 paired rounds, durability, timeouts, warmup, clock intervals and sample counts. A formal run takes substantial time. Run one engine at a time on an otherwise idle host. The command refuses existing output directories.
+Calibration uses independent data with a distinct seed. It first measures sustained closed-loop throughput on every engine, then tries a common open-loop rate at 70% of the slowest observed throughput. A trial must reconcile its complete request schedule. If any engine has known capacity failures or completes the finite schedule at less than 98% of the offered rate (excess drain), halve that common rate, at most six attempts. Wrong results, unknown commits and unclassified failures stop calibration instead of triggering a rate cut. Every attempt and accepted stage manifest is retained with SHA-256 digests. The final calibrated configuration requires at least 100 scheduled tail observations and is hashed. The runner verifies the committed manifest, release build options, platform and filesystem, clean source revision, and the absence of implementation changes since calibration. Calibration and results belong in local scratch outside the source tree or an already ignored directory.
+
+The formal manifest defines all 60 scenarios, 12 paired rounds, durability, timeouts, warmup, clock intervals and sample counts. A formal run takes substantial time. Run one engine at a time on an otherwise idle host. The command refuses existing output directories. The manifest's `native_wait_ms` defaults to 20 ms; all engines use the same two-second end-to-end request deadline and bounded deterministic retry jitter. SQLite and Turso read back the configured WAL, synchronization, native busy wait and cache budget. Short native waits avoid starving another connection in a single native busy handler while still charging the retries to the business request. Open-loop workers use the registered spin window before the scheduled arrival; sleep and backlog time remain part of latency.
+
+By default the formal warm profiles pre-read the closed trial seed files into the OS page cache before any engine opens its database. The resident and large active sets still differ relative to the registered engine cache capacity. The pre-read cost is reported separately and does not allocate engine buffers or count toward the request interval. A separate cold diagnostic can set `prewarm_files` to `false`; the earlier cold-copy results are not discarded.
 
 Each business operation checks returned values or mutation counts. Payload bytes are deterministic from the seed and row ID. Explicit 16-row batches change both the stored value and its secondary-index key. After the timed phase, an independent request replay computes all expected task rows, secondary-index membership and ledger IDs, then checks every returned row and records a canonical digest. Confirmed writes and retries are accounted for separately. A terminal failure, omitted request, late completion or unknown commit invalidates the trial. Read and write workloads use the same generated schema and values. Resident and large profiles vary the active key set; both start from the same initial database. The manifest records cache configuration. The output records checkpoint drain, open, seed copy, close, process high-water RSS, periodic physical file high-water, and native mqldb writer counters separately.
 

@@ -26,25 +26,47 @@ class GateTest(unittest.TestCase):
                     score.FAMILIES, (1, 2, 4, 8, 16), ("resident", "large")
                 )
             ]
-            manifest = {
-                "purpose": "diagnostic" if diagnostic else "release",
-                "rounds": 2,
-                "measure_seconds": 1.0,
-                "warmup_seconds": 0.0,
-                "scenarios": scenarios,
-            }
-            content = json.dumps(manifest).encode()
-            (directory / "manifest.json").write_bytes(content)
-            digest = hashlib.sha256(content).hexdigest()
-            (directory / "environment.json").write_text(json.dumps({
+            environment = {
                 "platform": "test-platform",
+                "kernel": "test-kernel",
+                "cpu": "test-cpu",
+                "filesystem": "test-filesystem",
                 "sqlite": "synthetic",
                 "turso": "synthetic",
                 "revision": "test-revision",
                 "worktree_state": "",
                 "build_revision": "test-revision",
                 "build_tree_state": "clean",
-            }))
+                "build_profile": "release",
+                "build_configuration": "synthetic-configuration",
+                "registered_manifest": True,
+            }
+            platform_fields = [environment[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
+            fingerprint = hashlib.sha256(json.dumps(platform_fields, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+            manifest = {
+                "purpose": "diagnostic" if diagnostic else "release",
+                "seed": 20261127,
+                "rounds": 2,
+                "measure_seconds": 1.0,
+                "warmup_seconds": 0.0,
+                "scenarios": scenarios,
+                "calibration": {
+                    "template_sha256": "0" * 64,
+                    "throughput_manifest_sha256": "1" * 64,
+                    "throughput_samples_sha256": "2" * 64,
+                    "latency_samples_sha256": "3" * 64,
+                    "registered_config_sha256": "4" * 64,
+                    "environment_sha256": "5" * 64,
+                    "platform_fingerprint": fingerprint,
+                    "accepted_latency_manifests": ["6" * 64] * len(scenarios),
+                    "source_revision": "calibration-revision",
+                    "latency_attempts": len(scenarios),
+                },
+            }
+            content = json.dumps(manifest).encode()
+            (directory / "manifest.json").write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            (directory / "environment.json").write_text(json.dumps(environment))
 
             def counts(n, latency):
                 return {
@@ -75,7 +97,7 @@ class GateTest(unittest.TestCase):
                         "manifest_sha256": digest,
                         "dataset_sha256": "synthetic-dataset",
                         "round": rnd,
-                        "seed": rnd * 100 + i,
+                        "seed": (((20261127 + rnd) * 0x9E3779B97F4A7C15) & ((1 << 64) - 1)) ^ i,
                         "scenario": scenarios[i],
                         "engine": engine,
                         "measurement": mode,
@@ -160,6 +182,13 @@ class GateTest(unittest.TestCase):
     def test_diagnostics_are_not_formal_acceptance(self):
         with self.assertRaisesRegex(ValueError, "release"):
             self.run_case(diagnostic=True)
+
+    def test_seed_cannot_be_changed_for_all_engines_in_a_pair(self):
+        def change(i, record):
+            if i == 0:
+                record["seed"] ^= 1
+        with self.assertRaisesRegex(ValueError, "registered round seed"):
+            self.run_case(change)
 
 
 if __name__ == "__main__":

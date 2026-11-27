@@ -15,11 +15,15 @@ fn main() {
         "../src",
         "../Cargo.toml",
         "../Cargo.lock",
+        "../.cargo",
+        "../rust-toolchain.toml",
+        "../rust-toolchain",
         "../.git/HEAD",
         "../.git/packed-refs",
         "src",
         "Cargo.toml",
         "Cargo.lock",
+        ".cargo",
         "score.py",
     ] {
         println!("cargo:rerun-if-changed={path}");
@@ -39,4 +43,40 @@ fn main() {
     };
     println!("cargo:rustc-env=MQLDB_BENCH_BUILD_REVISION={revision}");
     println!("cargo:rustc-env=MQLDB_BENCH_BUILD_TREE_STATE={state}");
+    let mut configuration = Vec::new();
+    for name in [
+        "PROFILE",
+        "OPT_LEVEL",
+        "DEBUG",
+        "TARGET",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_FEATURE_MMDB_CANDIDATE",
+        "CARGO_FEATURE_STORAGE_STUDY",
+    ] {
+        let value = std::env::var(name)
+            .unwrap_or_default()
+            .replace('\u{1f}', " ");
+        configuration.push(format!("{name}={value}"));
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let version = Command::new(rustc)
+        .args(["--version", "--verbose"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .replace('\n', "; ")
+        })
+        .unwrap_or_else(|| "unavailable".to_owned());
+    configuration.push(version);
+    println!(
+        "cargo:rustc-env=MQLDB_BENCH_BUILD_PROFILE={}",
+        std::env::var("PROFILE").unwrap_or_default()
+    );
+    println!(
+        "cargo:rustc-env=MQLDB_BENCH_BUILD_CONFIG={}",
+        configuration.join(" | ")
+    );
 }
