@@ -114,7 +114,10 @@ class GateTest(unittest.TestCase):
                             "verified": True,
                             "oracle_sha256": "0" * 64,
                             "wall_ns": wall,
-                            "writer_metrics": {},
+                            "writer_metrics": {
+                                "admitted":0,"rejected":0,"cancelled":0,
+                                "admitted_wait_histogram":[],"rejected_wait_histogram":[],"cancelled_wait_histogram":[],"hold_histogram":[],"commit_histogram":[],
+                            },
                             "maintenance_at_end": {},
                             "maintenance_after_checkpoint": {},
                             "maintenance_after_drain": {},
@@ -202,6 +205,20 @@ class GateTest(unittest.TestCase):
                 record["seed"] ^= 1
         with self.assertRaisesRegex(ValueError, "registered round seed"):
             self.run_case(change)
+
+    def test_writer_histogram_counts_and_quantile_bounds_are_reported(self):
+        def change(_, record):
+            if record["engine"] == "mqldb":
+                writer = record["sample"]["writer_metrics"]
+                writer.update(admitted=10, rejected=1, admitted_wait_histogram=[[7,9],[31,1]], rejected_wait_histogram=[[63,1]], hold_histogram=[[127,10]], commit_histogram=[[63,10]])
+        report=self.run_case(change)
+        cell=next(c for c in report["resource_diagnostics"] if c["engine"]=="mqldb")
+        timing=cell["writer_duration_upper_bounds_ns"]["admitted_wait_histogram"]
+        self.assertEqual(timing,{"count":20,"p50":7,"p95":31,"p99":31})
+        def invalid(_, record):
+            if record["engine"]=="mqldb":record["sample"]["writer_metrics"]["admitted"]=1
+        with self.assertRaisesRegex(ValueError,"timing count mismatch"):
+            self.run_case(invalid)
 
 
 if __name__ == "__main__":

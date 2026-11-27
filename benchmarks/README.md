@@ -57,6 +57,8 @@ At the end of the request interval every worker reports completion while retaini
 
 The scorer requires a release manifest, a matching clean source revision, complete and unique paired cells, matching hashes and seeds, identical oracle digests for identical open-loop schedules, successful checks, and sufficient samples. It reconstructs p99 from exact nanosecond histograms without quantization, compares throughput and reciprocal p99 against each baseline, resamples entire rounds, and applies the aggregate and individual-regression rules in [the performance contract](../docs/reference/performance-acceptance.md). Correctness, physical fault testing, and application-specific resource budgets remain separate release checks.
 
+The score report includes a separate per-engine/per-scenario resource summary of file high-water, RSS/PSS, checkpoint, disconnect, open and close durations. It merges the native writer timing distributions across paired rounds, verifies their event counts against the recorded admission outcomes, and reports p50/p95/p99 upper bounds. These diagnostics are not included in either baseline's weighted throughput/tail score.
+
 The scoring command also audits the retained calibration directory. `verify_calibration.py` can run that audit independently, reconstructing each accepted rate from the archived three-engine trials, checking every attempted rate progression and verifying all registered digests. A [real calibration smoke fixture](../docs/research/results/calibration-smoke) exercises the protocol for one scenario only; it is deliberately ineligible for the complete release score.
 
 ## Native storage diagnosis
