@@ -285,9 +285,12 @@ if __name__ == "__main__":
         directory = pathlib.Path(sys.argv[1])
         calibration_directory = pathlib.Path(sys.argv[2]) if len(sys.argv) == 3 else directory / "calibration"
         from verify_calibration import audit
+        from verify_rounds import audit as audit_rounds
         calibration_report = audit(directory / "manifest.json", calibration_directory)
+        round_report = audit_rounds(directory)
         report = score(directory)
         report["calibration_audit"] = calibration_report
+        report["round_journal_audit"] = round_report
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({"pass": False, "error": str(error)}, indent=2))
         sys.exit(1)

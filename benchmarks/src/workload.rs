@@ -84,7 +84,7 @@ pub enum Workset {
     Large,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scenario {
     pub family: Family,
     pub connections: usize,

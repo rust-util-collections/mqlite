@@ -1,6 +1,7 @@
 //! Reproducible local SQL comparisons. Calibration and release data stay separate.
 
 mod adapter;
+mod release;
 mod workload;
 
 use std::{
@@ -296,6 +297,7 @@ fn bounded_child(command: &mut Command, logs: &Path, timeout: u64) -> Result<()>
     let stdout = File::create(logs.join("child.stdout"))?;
     let stderr = File::create(logs.join("child.stderr"))?;
     let mut child = command
+        .env("MQLDB_BENCH_OWNER_PID", std::process::id().to_string())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .spawn()?;
@@ -323,8 +325,53 @@ fn bounded_child(command: &mut Command, logs: &Path, timeout: u64) -> Result<()>
     Ok(())
 }
 
+/// An externally interrupted runner must not leave a prior trial competing
+/// with a resumed measurement. Each child watches its own parent and, for
+/// formal runs, holds an exclusive output-local child lock during its work.
+fn child_lifetime() -> Result<Option<File>> {
+    let lock = if let Some(path) = std::env::var_os("MQLDB_BENCH_CHILD_LOCK") {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        lock.try_lock()
+            .map_err(|error| format!("another benchmark child is live: {error}"))?;
+        Some(lock)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    if let Ok(owner) = std::env::var("MQLDB_BENCH_OWNER_PID") {
+        let owner = owner.parse::<u32>()?;
+        let parent = || -> Option<u32> {
+            let stat = fs::read_to_string("/proc/self/stat").ok()?;
+            stat.rsplit_once(')')?
+                .1
+                .split_ascii_whitespace()
+                .nth(1)?
+                .parse()
+                .ok()
+        };
+        if parent() != Some(owner) {
+            return Err("benchmark parent ended before the child began".into());
+        }
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                if parent() != Some(owner) {
+                    std::process::exit(75);
+                }
+            }
+        });
+    }
+    Ok(lock)
+}
+
 struct Seeds {
-    directory: tempfile::TempDir,
+    directory: PathBuf,
+    _temporary: Option<tempfile::TempDir>,
 }
 
 fn warm_file_cache(path: &Path) -> Result<()> {
@@ -359,8 +406,16 @@ impl Seeds {
         let root = tempfile::Builder::new()
             .prefix("seed-")
             .tempdir_in(directory)?;
+        Self::prepare_at(manifest, manifest_path, root.path())?;
+        Ok(Self {
+            directory: root.path().to_owned(),
+            _temporary: Some(root),
+        })
+    }
+
+    fn prepare_at(manifest: &Manifest, manifest_path: &Path, root: &Path) -> Result<()> {
         for engine in Engine::ALL {
-            let engine_dir = root.path().join(engine.name());
+            let engine_dir = root.join(engine.name());
             fs::create_dir(&engine_dir)?;
             let path = engine_dir.join("db");
             let mut command = Command::new(runner_executable()?);
@@ -369,6 +424,14 @@ impl Seeds {
                 .arg(manifest_path)
                 .arg(engine.name())
                 .arg(&path);
+            if manifest.purpose == "release" {
+                command.env(
+                    "MQLDB_BENCH_CHILD_LOCK",
+                    root.parent()
+                        .ok_or("missing seed output parent")?
+                        .join("child.lock"),
+                );
+            }
             eprintln!(
                 "Preparing {} seed database ({} rows)",
                 engine.name(),
@@ -376,11 +439,11 @@ impl Seeds {
             );
             bounded_child(&mut command, &engine_dir, manifest.trial_timeout_seconds)?;
         }
-        Ok(Self { directory: root })
+        Ok(())
     }
 
     fn copy(&self, engine: Engine, destination: &Path) -> Result<()> {
-        let source = self.directory.path().join(engine.name()).join("db");
+        let source = self.directory.join(engine.name()).join("db");
         if source.is_dir() {
             fs::create_dir(destination)?;
             for entry in fs::read_dir(source)? {
@@ -471,6 +534,15 @@ fn trial(
             .arg(seed.to_string())
             .arg(&path)
             .arg(&result_file);
+        if manifest.purpose == "release" {
+            command.env(
+                "MQLDB_BENCH_CHILD_LOCK",
+                directory
+                    .parent()
+                    .ok_or("missing trial output parent")?
+                    .join("child.lock"),
+            );
+        }
         bounded_child(&mut command, directory, manifest.trial_timeout_seconds)?;
         Ok(serde_json::from_slice(&fs::read(result_file)?)?)
     })();
@@ -780,7 +852,7 @@ fn calibration_source_matches(revision: &str, manifest_path: &Path) -> Result<bo
         .all(|name| name == manifest_name || name.starts_with("docs/") && name.ends_with(".md")))
 }
 
-fn scratch_parent(directory: &Path) -> Result<PathBuf> {
+fn scratch_parent(directory: &Path, resume: bool) -> Result<PathBuf> {
     let parent = directory
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -805,8 +877,13 @@ fn scratch_parent(directory: &Path) -> Result<PathBuf> {
             );
         }
     }
-    if target.try_exists()? {
-        return Err("output directory already exists".into());
+    if target.try_exists()? != resume {
+        return Err(if resume {
+            "release output directory is missing"
+        } else {
+            "output directory already exists"
+        }
+        .into());
     }
     Ok(parent)
 }
@@ -828,31 +905,9 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
     }
     let registered = manifest_committed(manifest_path)?;
     if manifest.purpose == "release" {
-        manifest.validate_release().map_err(std::io::Error::other)?;
-        let parent = scratch_parent(directory)?;
-        let env = environment(&parent, registered);
-        let calibration = manifest
-            .calibration
-            .as_ref()
-            .ok_or("missing calibration evidence")?;
-        if !registered
-            || !env.worktree_state.is_empty()
-            || env.build_tree_state != "clean"
-            || env.build_profile != "release"
-            || env.binary_sha256 == "unavailable"
-            || env.build_revision != env.revision
-            || calibration.registered_config_sha256 != release_configuration_digest(&manifest)?
-            || calibration.platform_fingerprint != platform_fingerprint(&env)?
-            || calibration.accepted_latency_manifests.len() != manifest.scenarios.len()
-            || !calibration_source_matches(&calibration.source_revision, manifest_path)?
-        {
-            return Err("release trials require a calibrated manifest committed to a clean matching build revision".into());
-        }
+        return release::run(manifest_path, directory, None);
     }
     setup_output(directory, manifest_path, registered)?;
-    if manifest.purpose == "release" && !output("git", &["status", "--short"]).is_empty() {
-        return Err("release output must not make the registered source tree dirty".into());
-    }
     let dataset = dataset_digest(manifest.rows, manifest.seed);
     let manifest_copy = directory.join("manifest.json");
     let seeds = Seeds::prepare(&manifest, &manifest_copy, directory)?;
@@ -888,7 +943,7 @@ fn calibrate(template: &Path, directory: &Path, final_manifest: &Path) -> Result
     if release.purpose != "uncalibrated" {
         return Err("calibration requires an uncalibrated template".into());
     }
-    let parent = scratch_parent(directory)?;
+    let parent = scratch_parent(directory, false)?;
     let calibration_environment = environment(&parent, false);
     if !calibration_environment.worktree_state.is_empty()
         || calibration_environment.build_tree_state != "clean"
@@ -1054,11 +1109,13 @@ fn main() -> Result<()> {
     let path = |s: &std::ffi::OsStr| PathBuf::from(s);
     match args.as_slice() {
         [command, file, engine, destination] if command == "__seed" => {
+            let _child=child_lifetime()?;
             let (manifest, _) = read_manifest(&path(file))?;
             seed_database(&manifest, Engine::parse(engine.to_string_lossy().as_ref()).map_err(std::io::Error::other)?, &path(destination))?;
             Ok(())
         }
         [command, file, scenario, engine, mode, seed, database, outcome] if command == "__trial" => {
+            let _child=child_lifetime()?;
             let (manifest, _) = read_manifest(&path(file))?;
             let scenario_index = scenario.to_string_lossy().parse::<usize>()?;
             let scenario = manifest.scenarios.get(scenario_index).ok_or("invalid scenario index")?;
@@ -1071,7 +1128,8 @@ fn main() -> Result<()> {
         [command, file] if command == "manifest" => write_json_new(&path(file), &default_manifest(false)),
         [command, file] if command == "smoke-manifest" => write_json_new(&path(file), &default_manifest(true)),
         [command, manifest, directory] if command == "run" => run(&path(manifest), &path(directory)),
+        [command, manifest, directory, reason] if command == "resume-release" => release::run(&path(manifest),&path(directory),Some(reason.to_str().ok_or("resume reason must be UTF-8")?)),
         [command, template, directory, result] if command == "calibrate" => calibrate(&path(template), &path(directory), &path(result)),
-        _ => Err("usage: mqldb-benchmarks manifest FILE | smoke-manifest FILE | calibrate TEMPLATE OUT_DIR MANIFEST | run MANIFEST OUT_DIR".into()),
+        _ => Err("usage: mqldb-benchmarks manifest FILE | smoke-manifest FILE | calibrate TEMPLATE OUT_DIR MANIFEST | run MANIFEST OUT_DIR | resume-release MANIFEST OUT_DIR EXTERNAL_INTERRUPTION_REASON".into()),
     }
 }
