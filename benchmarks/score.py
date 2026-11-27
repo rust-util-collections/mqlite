@@ -69,6 +69,8 @@ def score(directory):
     if len(accepted) != len(manifest["scenarios"]) or not all(is_digest(digest) for digest in accepted):
         fail("missing accepted open-loop calibration manifests")
     platform_fields = [environment[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
+    if "cpu_affinity" in environment:
+        platform_fields.extend(environment[name] for name in ("cpu_affinity","memory_affinity","memory_total"))
     fingerprint = hashlib.sha256(json.dumps(platform_fields, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
     if fingerprint != calibration["platform_fingerprint"]:
         fail("measurement environment differs from calibration")

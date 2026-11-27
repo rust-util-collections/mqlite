@@ -113,6 +113,8 @@ def audit(release_path, directory):
     env = read(directory / "environment.json")
     require(env["revision"] == env["build_revision"] == evidence["source_revision"] and env["worktree_state"] == "" and env["build_tree_state"] == "clean" and env["build_profile"] == "release", "calibration source was not a clean release build")
     platform = [env[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
+    if "cpu_affinity" in env:
+        platform.extend(env[name] for name in ("cpu_affinity","memory_affinity","memory_total"))
     require(compact_digest(platform) == evidence["platform_fingerprint"], "calibration platform fingerprint mismatch")
     scenarios = release["scenarios"]
     require(len(template["scenarios"]) == len(cal["scenarios"]) == len(scenarios) == len(evidence["accepted_latency_manifests"]), "calibration matrix mismatch")
