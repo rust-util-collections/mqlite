@@ -96,7 +96,7 @@ fn decode_id(bytes: &[u8]) -> Result<u64> {
     ))
 }
 
-fn decode_table(bytes: &[u8]) -> Result<Table> {
+pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
     if bytes.len() > MAX_DESCRIPTOR_BYTES {
         return Err(corrupt("invalid catalog descriptor size"));
     }

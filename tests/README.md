@@ -16,6 +16,7 @@ Run `cargo test --locked` for unit, integration and rustdoc tests.
 | MMDB prototype | [mmdb_prototype.rs](mmdb_prototype.rs) exercises overlapping writers, conflicts, range overlays, schema and foreign-key races, snapshots, reopen and directory backup. |
 | Recovery and backup | [recovery.rs](recovery.rs) reconciles external receipts after terminating the writer. [backup.rs](backup.rs) verifies cold copy, work-copy verification, publication and source availability. |
 | Format compatibility | [format_compatibility.rs](format_compatibility.rs) opens a checked, [archived physical redb image](fixtures/README.md) from a previous revision, verifies typed results, restores a backup, and commits new data. |
+| Logical transfer | [logical_migration.rs](logical_migration.rs) verifies exact deterministic exports, fresh offline targets, index reconstruction, constraint/allocator preservation, rejection of damaged streams and transfer between both native formats. |
 | API borrowing | [borrow_contracts.md](borrow_contracts.md) includes a compiling example and three deliberate borrow-check failures. |
 
 To compare with PostgreSQL 18, install or build PostgreSQL 18 including `initdb`, `pg_ctl` and `psql`. The test creates an isolated cluster with C collation and a Unix socket:

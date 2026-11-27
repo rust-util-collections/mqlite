@@ -38,6 +38,8 @@ The [test guide](tests/README.md) explains the public API, recovery and PostgreS
 
 The default backend is redb. An optional `mmdb-prototype` feature enables a separate serializable, durable MMDB comparison backend. It is not yet a release storage decision. See the [storage decision](docs/decisions/0001-storage-engine.md) and the [diagnostic results](docs/research/performance-diagnostics.md).
 
+Physical cold backup and verified restore are supported. A [versioned logical export and offline import](docs/reference/lifecycle.md#logical-export-and-offline-import) preserve typed rows, catalog identity and constraints across compatible backend implementations.
+
 - [System design 0.2](docs/design.md)
 - [Implementation architecture, control flow and milestones](docs/reference/README.md)
 - [Independent implementation reviews](docs/research/implementation-review.md)

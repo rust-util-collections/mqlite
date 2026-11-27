@@ -57,4 +57,35 @@ flowchart TD
 4. Verify the manifest and create a working copy at a fresh restore path. Use a writable handle with `set_check_integrity_on_open(true)` on that copy. From one read view, derive expected index entries and unique guards from every row, then follow each actual index entry back to its row. Verify catalog references, foreign keys, counts, and business samples. Preserve the backup original. Close the verified working copy and sync the new file and its directory before handing over the restore path.
 5. Physical backups require compatible redb and mqldb formats. To migrate engines, export typed rows, logical catalog, and allocator watermarks. Rebuild and validate indexes on the new target. Drain the source before transferring write ownership. [MMDB migration decision](../decisions/0001-storage-engine.md), [redb recovery design](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/docs/design.md)
 
+## Logical export and offline import
+
+The public `Database::export_logical(path)` exports one committed snapshot independently of the native page or SST format. `Database::import_logical(export, fresh_target, options)` rebuilds a new database using the selected backend. The API provides a verified transfer mechanism, not an automatic switch of write authority. A migration must stop application writes before taking the export and keep them stopped until the destination is verified and selected; a live export alone is a point-in-time snapshot. An earlier source becomes stale as soon as the new destination acknowledges a write.
+
+The v1 logical stream is explicitly framed, uses the stable catalog and row codec, and stores no native page references:
+
+| Field | Encoding |
+|---|---|
+| Export identity and logical format | 16 ASCII bytes `mqldb-logical-v1`, then big-endian u32 logical format version |
+| Source allocator, catalog generation, number of table descriptors | Three big-endian u64 values |
+| Catalog descriptors | Each is length-prefixed (big-endian u32) canonical v1 catalog encoding, in increasing table object ID order |
+| Rows | Tag 1, length-prefixed logical primary-key bytes, length-prefixed typed row bytes, strictly increasing logical key order |
+| End and digest | Tag 0, big-endian u64 row count, then the 32 raw SHA-256 bytes of all preceding fields; no trailing data |
+
+Export checks catalog, primary keys, secondary indexes, uniqueness and foreign keys on the same snapshot. It syncs a new temporary file, publishes without replacing an existing file and syncs the parent. Import validates its schema, ordering, lengths, object high-water mark, canonical rows and digest; it rebuilds secondary indexes and unique guards from typed rows in bounded private batches. Foreign keys receive a final all-table verification after loading. The staging database is checkpointed and closed, then published without replacing the target and the parent directory is synchronized. No incomplete or failed verification acquires the requested final name. A successful publication followed by a reopen error retains the target for reconciliation. The digest detects accidental damage; it is not a signature of the export's origin.
+
+```mermaid
+flowchart LR
+    A[Committed source snapshot] --> B[Verify catalog and relational integrity]
+    B --> C[Write versioned rows and digest]
+    C --> D[Sync and publish export]
+    D --> E[Create private destination]
+    E --> F[Import catalog and rebuild indexes]
+    F --> G[Verify digest and relational integrity]
+    G --> H[Checkpoint and close]
+    H --> I[No-replace publication and parent sync]
+    I --> J[Reopen destination]
+```
+
+The [logical migration tests](../../tests/logical_migration.rs) exercise both native formats, exact re-export equality, continued writes, corruption and truncation rejection, and exporting an old snapshot during a private writer. Neither the physical backup nor this logical format attempts PostgreSQL or SQLite dump compatibility.
+
 M0 verifies creation failures and retries at each boundary. M2 delivers an independently restorable cold backup. M3 provides a fault matrix for commit failure, corruption, disk full, unknown logical version, interrupted backup, and failed cutover. Distinguish application receipt, native result, observed recovered state, and device guarantees still awaiting validation.

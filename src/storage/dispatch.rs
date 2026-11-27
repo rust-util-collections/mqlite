@@ -13,6 +13,14 @@ pub(crate) enum Store {
 }
 
 impl Store {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Redb(store) => store.path(),
+            #[cfg(feature = "mmdb-prototype")]
+            Self::Mmdb(store) => store.path(),
+        }
+    }
+
     pub(crate) fn create_new(path: &Path, options: &DatabaseOptions) -> Result<Self> {
         match options.backend {
             Backend::Redb => redb_store::Store::create_new(path, options).map(Self::Redb),

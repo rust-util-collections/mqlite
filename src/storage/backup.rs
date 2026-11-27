@@ -189,6 +189,36 @@ fn check_new_path(path: &Path) -> Result<()> {
     }
 }
 
+/// Publish a verified, closed staging database without replacing a target.
+/// The staging parent is on the same filesystem as the destination.
+pub(crate) fn publish_logical_target(source: &Path, target: &Path) -> Result<()> {
+    check_new_path(target)?;
+    if source.is_dir() {
+        for entry in fs::read_dir(source).map_err(Error::io)? {
+            let entry = entry.map_err(Error::io)?;
+            if !entry.file_type().map_err(Error::io)?.is_file() {
+                return Err(Error::new(
+                    ErrorKind::InvalidDatabase,
+                    "unexpected staging database entry",
+                ));
+            }
+            File::open(entry.path())
+                .and_then(|file| file.sync_all())
+                .map_err(Error::io)?;
+        }
+        sync_dir(source)?;
+        publish_directory(source, target)?;
+    } else {
+        File::open(source)
+            .and_then(|file| file.sync_all())
+            .map_err(Error::io)?;
+        // A link to the closed staging file is a no-replace publication. The
+        // temporary directory will remove the original name afterward.
+        fs::hard_link(source, target).map_err(Error::io)?;
+    }
+    sync_dir(parent(target)).map_err(|error| Error::caused_by(ErrorKind::CommitUnknown, error))
+}
+
 #[cfg(target_os = "linux")]
 fn publish_directory(source: &Path, target: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};

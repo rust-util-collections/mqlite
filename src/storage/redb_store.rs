@@ -80,6 +80,10 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn create_new(path: &Path, options: &DatabaseOptions) -> Result<Self> {
         validate_options(options)?;
         let path = std::path::absolute(path).map_err(Error::io)?;

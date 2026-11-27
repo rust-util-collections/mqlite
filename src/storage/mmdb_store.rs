@@ -668,6 +668,10 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn options(options: &DatabaseOptions, create: bool) -> Result<DbOptions> {
         if options.cache_size == 0
             || options.undo_memory_limit == 0

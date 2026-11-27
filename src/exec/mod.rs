@@ -5,6 +5,7 @@ mod query;
 mod scan;
 mod verify;
 
+pub(crate) use mutate::import_row;
 pub use verify::IntegrityReport;
 pub(crate) use verify::verify;
 

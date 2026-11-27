@@ -178,6 +178,45 @@ fn exists(txn: &TxnView, table: PhysicalTable, key: &[u8]) -> Result<bool> {
     txn.with_value(table, key, |value| Ok(value.is_some()))
 }
 
+/// Rebuild the physical indexes from a typed logical row during offline import.
+/// Foreign keys are verified after all tables' rows have been staged.
+pub(crate) fn import_row(
+    txn: &mut TxnView,
+    table: &Table,
+    key: &[u8],
+    encoded: &[u8],
+) -> Result<()> {
+    let row = crate::storage::codec::decode_row(encoded, &table.types)?;
+    budget(row_size(&row)?, txn.statement_limit())?;
+    validate_row(table, &row)?;
+    if row
+        .iter()
+        .any(|value| matches!(value,Value::Text(text) if text.contains('\0')))
+        || row_key(table, &row) != key
+        || encode_row(&row)? != encoded
+    {
+        return Err(Error::new(ErrorKind::Corrupt, "noncanonical logical row"));
+    }
+    if exists(txn, PhysicalTable::Rows, key)? {
+        return Err(unique_error(&table.primary));
+    }
+    for index in table.indexes.iter().filter(|index| index.unique) {
+        if !has_null(&row, &index.columns)
+            && exists(txn, PhysicalTable::Unique, &index_prefix(index, &row))?
+        {
+            return Err(unique_error(index));
+        }
+    }
+    apply_indexes(
+        txn,
+        table,
+        None,
+        Some((&row, key)),
+        &mut StatementStats::default(),
+    )?;
+    txn.put(PhysicalTable::Rows, key, encoded)
+}
+
 fn insert_rows(
     txn: &mut TxnView,
     insert: &Insert,

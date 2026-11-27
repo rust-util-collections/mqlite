@@ -23,6 +23,10 @@ struct DatabaseInner {
 }
 
 impl Database {
+    pub(crate) fn storage_path(&self) -> &Path {
+        self.0.store.path()
+    }
+
     /// Create a new database at a path that does not already exist.
     pub fn create_new(path: &Path, options: DatabaseOptions) -> Result<Self> {
         let store = Store::create_new(path, &options)?;

@@ -5,7 +5,9 @@ pub(crate) mod codec;
 mod layout;
 mod redb_store;
 
-pub(crate) use layout::{CATALOG_VERSION, NEXT_OBJECT_ID, PhysicalTable};
+pub(crate) use layout::{
+    CATALOG_VERSION, FORMAT_VERSION as LOGICAL_FORMAT_VERSION, NEXT_OBJECT_ID, PhysicalTable,
+};
 mod dispatch;
 #[cfg(feature = "mmdb-prototype")]
 mod mmdb_cache;
