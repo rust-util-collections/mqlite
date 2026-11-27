@@ -3,7 +3,6 @@
 use mqldb::{Database, Value, ValueRef};
 
 #[test]
-#[ignore = "M1: implement prepared SQL, storage and row decoding"]
 fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let db = Database::create_new(&dir.path().join("tasks.mqldb"), Default::default())?;
@@ -25,6 +24,269 @@ fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::e
     assert!(
         conn.query_optional(&lookup, &[ValueRef::Integer(2)])?
             .is_none()
+    );
+    Ok(())
+}
+
+fn all(
+    conn: &mut mqldb::Connection,
+    sql: &str,
+    params: &[ValueRef<'_>],
+) -> mqldb::Result<Vec<Vec<Value>>> {
+    let mut rows = conn.query(sql, params)?;
+    let mut values = Vec::new();
+    while let Some(row) = rows.next()? {
+        values.push(row.to_owned().values().to_vec());
+    }
+    Ok(values)
+}
+
+#[test]
+fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("tasks"), Default::default())?;
+    let mut conn = db.connect()?;
+    conn.execute("CREATE TABLE task (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, picked BOOLEAN NOT NULL)", &[])?;
+    conn.execute("CREATE INDEX task_project ON task(project_id)", &[])?;
+    conn.execute(
+        "INSERT INTO task VALUES (10,7,false), (20,7,false), (25,8,true), (30,7,true), (40,7,true)",
+        &[],
+    )?;
+    let plan = conn
+        .query_optional(
+            "EXPLAIN SELECT id FROM task WHERE project_id = $1 ORDER BY id LIMIT 2",
+            &[ValueRef::Integer(7)],
+        )?
+        .unwrap();
+    assert!(
+        matches!(plan.values(), [Value::Text(text)] if text.contains("IndexOnlyScan") && !text.contains("Sort"))
+    );
+    let stmt = conn.prepare("SELECT id FROM task WHERE project_id = $1 ORDER BY id LIMIT 2")?;
+    {
+        let mut rows = conn.query(&stmt, &[ValueRef::Integer(7)])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
+        assert!(rows.next()?.is_none());
+        assert_eq!(rows.stats().index_visits, 2);
+        assert_eq!(rows.stats().row_gets, 0);
+    }
+    assert_eq!(
+        conn.query_optional(&stmt, &[ValueRef::Integer(8)])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(25)]
+    );
+    assert!(
+        conn.query_optional(&stmt, &[ValueRef::Integer(9)])?
+            .is_none()
+    );
+    let rows = all(
+        &mut conn,
+        "SELECT id FROM task WHERE project_id = $1 AND picked = TRUE ORDER BY id LIMIT 2",
+        &[ValueRef::Integer(7)],
+    )?;
+    assert_eq!(
+        rows,
+        vec![vec![Value::Integer(30)], vec![Value::Integer(40)]]
+    );
+    let stats = conn.last_statement_stats();
+    assert_eq!((stats.index_visits, stats.row_gets), (4, 4));
+    Ok(())
+}
+
+#[test]
+fn typed_operators_bounds_and_null_ordering() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE \"Mixed\" (id INTEGER PRIMARY KEY, v BIGINT, t TEXT, b BYTEA)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX by_value ON \"Mixed\"(v)", &[])?;
+    c.execute("INSERT INTO \"Mixed\" VALUES (1,NULL,'a','\\x00ff'::bytea),(2,-10,'b','\\x'::bytea),(3,10,'c','\\x01'::bytea),(4,0,'d',NULL)", &[])?;
+    let ids = |c: &mut mqldb::Connection, sql: &str| -> mqldb::Result<Vec<i32>> {
+        Ok(all(c, sql, &[])?
+            .into_iter()
+            .map(|r| match &r[0] {
+                Value::Integer(i) => *i,
+                _ => panic!("expected integer"),
+            })
+            .collect())
+    };
+    assert_eq!(
+        ids(&mut c, "SELECT id FROM \"Mixed\" ORDER BY v")?,
+        vec![2, 4, 3, 1]
+    );
+    assert_eq!(
+        ids(&mut c, "SELECT id FROM \"Mixed\" ORDER BY v DESC")?,
+        vec![1, 3, 4, 2]
+    );
+    assert_eq!(
+        ids(&mut c, "SELECT id FROM \"Mixed\" ORDER BY v NULLS FIRST")?,
+        vec![1, 2, 4, 3]
+    );
+    assert_eq!(
+        ids(
+            &mut c,
+            "SELECT id FROM \"Mixed\" WHERE v >= -10 AND v < 10 ORDER BY v DESC"
+        )?,
+        vec![4, 2]
+    );
+    assert_eq!(
+        ids(&mut c, "SELECT id FROM \"Mixed\" WHERE v IS NULL")?,
+        vec![1]
+    );
+    let row = c.query_optional("SELECT NULL AND FALSE, NULL OR TRUE, NULL = NULL, -2147483648::BIGINT, '42'::integer, 'a' || 'b'", &[])?.unwrap();
+    assert_eq!(
+        row.values(),
+        &[
+            Value::Boolean(false),
+            Value::Boolean(true),
+            Value::Null,
+            Value::BigInt(-2147483648),
+            Value::Integer(42),
+            Value::Text("ab".into())
+        ]
+    );
+    assert_eq!(
+        c.query_optional("SELECT 2147483647 + 1", &[])
+            .unwrap_err()
+            .kind(),
+        mqldb::ErrorKind::NumericOverflow
+    );
+    assert_eq!(
+        c.query_optional("SELECT 1 / 0", &[]).unwrap_err().kind(),
+        mqldb::ErrorKind::DivisionByZero
+    );
+    Ok(())
+}
+
+#[test]
+fn joins_and_grouping_match_their_relational_results() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY, label TEXT)",
+        &[],
+    )?;
+    c.execute(
+        "CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER, amount INTEGER)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX child_pid ON child(pid)", &[])?;
+    c.execute("INSERT INTO parent VALUES (1,'a'),(2,'b'),(3,'c')", &[])?;
+    c.execute(
+        "INSERT INTO child VALUES (10,1,2),(11,1,3),(12,2,NULL),(13,NULL,7)",
+        &[],
+    )?;
+    let joined = all(
+        &mut c,
+        "SELECT p.label, c.id FROM parent AS p INNER JOIN child AS c ON p.id = c.pid ORDER BY c.id",
+        &[],
+    )?;
+    assert_eq!(
+        joined,
+        vec![
+            vec![Value::Text("a".into()), Value::Integer(10)],
+            vec![Value::Text("a".into()), Value::Integer(11)],
+            vec![Value::Text("b".into()), Value::Integer(12)]
+        ]
+    );
+    let aggregates = all(
+        &mut c,
+        "SELECT p.label, COUNT(*) AS n, COUNT(c.amount), SUM(c.amount) FROM parent p JOIN child c ON p.id = c.pid GROUP BY p.label ORDER BY n DESC",
+        &[],
+    )?;
+    assert_eq!(
+        aggregates,
+        vec![
+            vec![
+                Value::Text("a".into()),
+                Value::BigInt(2),
+                Value::BigInt(2),
+                Value::BigInt(5)
+            ],
+            vec![
+                Value::Text("b".into()),
+                Value::BigInt(1),
+                Value::BigInt(0),
+                Value::Null
+            ]
+        ]
+    );
+    assert_eq!(
+        c.query_optional(
+            "SELECT COUNT(*), SUM(amount) FROM child WHERE id = 999",
+            &[]
+        )?
+        .unwrap()
+        .values(),
+        &[Value::BigInt(0), Value::Null]
+    );
+    assert_eq!(
+        c.query_optional("SELECT COUNT(*) FROM child", &[])?
+            .unwrap()
+            .values(),
+        &[Value::BigInt(4)]
+    );
+    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    tx.execute("INSERT INTO child VALUES (14,2,8)", &[])?;
+    let mut rows = tx.query(
+        "SELECT a.id, b.id FROM child a JOIN child b ON a.pid=b.pid ORDER BY a.id,b.id LIMIT 2",
+        &[],
+    )?;
+    assert_eq!(
+        rows.next()?.unwrap().to_owned().values(),
+        &[Value::Integer(10), Value::Integer(10)]
+    );
+    assert_eq!(
+        rows.next()?.unwrap().to_owned().values(),
+        &[Value::Integer(10), Value::Integer(11)]
+    );
+    rows.close()?;
+    tx.rollback()?;
+    Ok(())
+}
+
+#[test]
+fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut a = db.connect()?;
+    let mut b = db.connect()?;
+    a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)", &[])?;
+    a.execute("INSERT INTO t VALUES (1,'before')", &[])?;
+    let lookup = a.prepare("SELECT value FROM t WHERE id = $1")?;
+    assert_eq!(
+        a.query_optional(&lookup, &[ValueRef::Integer(1)])?
+            .unwrap()
+            .values(),
+        &[Value::Text("before".into())]
+    );
+    assert_eq!(
+        b.query_optional(&lookup, &[ValueRef::Integer(1)])
+            .unwrap_err()
+            .kind(),
+        mqldb::ErrorKind::WrongConnection
+    );
+    let mut old = a.transaction(mqldb::Mode::ReadOnly)?;
+    b.execute("DROP TABLE t", &[])?;
+    b.execute("CREATE TABLE t (value BIGINT, id INTEGER PRIMARY KEY)", &[])?;
+    b.execute("INSERT INTO t VALUES (55,1)", &[])?;
+    assert_eq!(
+        old.query_optional(&lookup, &[ValueRef::Integer(1)])?
+            .unwrap()
+            .values(),
+        &[Value::Text("before".into())]
+    );
+    old.commit()?;
+    assert_eq!(
+        a.query_optional(&lookup, &[ValueRef::Integer(1)])?
+            .unwrap()
+            .values(),
+        &[Value::BigInt(55)]
     );
     Ok(())
 }

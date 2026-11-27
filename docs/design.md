@@ -58,7 +58,7 @@ Every data-dependent operation receives the current transaction view. This inclu
 
 ## 3. Rust API and connection lifecycle
 
-The following table defines the intended behavior. The library scaffold declares these interfaces. The [test layout](../tests/README.md) identifies current tests and future acceptance cases.
+The following table defines the intended behavior. The Rust library implements these interfaces. The [test guide](../tests/README.md) identifies verification commands and acceptance cases.
 
 | Interface | Contract |
 |---|---|
@@ -85,7 +85,7 @@ let insert = conn.prepare("INSERT INTO job (id, title) VALUES ($1, $2)")?;
 let inserted = conn.with_transaction(Mode::ReadWrite, |tx| {
     let mut count = 0;
     for (id, title) in &jobs {
-        count += tx.execute(&insert, (*id, title.as_str()))?;
+        count += tx.execute(&insert, &[ValueRef::Integer(*id), ValueRef::Text(title.as_str())])?;
     }
     Ok(count)
 })?;

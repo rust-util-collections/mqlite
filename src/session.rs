@@ -1,21 +1,27 @@
-//! SQL sessions, transaction guards, and statement execution.
+//! Connection state and the public statement and transaction interfaces.
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use crate::{
-    Database, Error, Result,
+    Database, Error, ErrorKind, Result,
     catalog::CatalogView,
-    exec::{self, Cursor},
+    exec::{self, Cursor, StatementStats},
     plan::{self, PhysicalPlan},
-    sql::{self, ParsedStatement},
-    txn::{Mode, TxnView},
-    types::{OwnedRow, Params, RowRef},
+    sql::{self, Control, ParsedStatement, StatementClass},
+    txn::{CancellationToken, ConnectionPermit, Mode, TxnView, WriteWait},
+    types::{OwnedRow, Params, RowRef, SqlType},
 };
 
-/// One serial stream of statements against a shared database.
+/// One serial stream of SQL statements against a shared database.
 pub struct Connection {
+    active: Option<TxnView>,
     database: Database,
     identity: ConnectionIdentity,
+    _registration: ConnectionPermit,
+    write_wait: WriteWait,
+    cancellation: Option<CancellationToken>,
+    last_stats: StatementStats,
+    last_completion: Option<Completion>,
 }
 
 #[derive(Clone, Default)]
@@ -31,21 +37,62 @@ impl ConnectionIdentity {
     }
 }
 
-/// An owned statement handle associated with its preparing connection.
+/// The completion of a successful SQL transaction-control statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    Begin,
+    Commit,
+    Rollback,
+    Savepoint,
+    RollbackTo,
+    Release,
+}
+
+/// An owned statement associated with the connection that prepared it.
 pub struct PreparedStatement {
     sql: Box<str>,
     parsed: ParsedStatement,
     owner: ConnectionIdentity,
+    cache: RefCell<Option<CachedPlan>>,
+}
+
+struct CachedPlan {
+    version: u64,
+    types: Vec<Option<SqlType>>,
+    plan: Arc<PhysicalPlan>,
 }
 
 impl PreparedStatement {
-    /// Return the original statement text.
     pub fn sql(&self) -> &str {
         &self.sql
     }
+
+    fn plan(&self, txn: &mut TxnView, args: Params<'_>) -> Result<Arc<PhysicalPlan>> {
+        let version = txn.cacheable_catalog_version();
+        if let Some(version) = version
+            && let Some(cache) = self.cache.borrow().as_ref()
+            && cache.version == version
+            && cache
+                .types
+                .iter()
+                .copied()
+                .eq(args.iter().map(|value| value.sql_type()))
+        {
+            return Ok(cache.plan.clone());
+        }
+        let plan = Arc::new(physical_plan(&self.parsed, args, txn)?);
+        if let Some(version) = version {
+            self.cache.replace(Some(CachedPlan {
+                version,
+                types: args.iter().map(|value| value.sql_type()).collect(),
+                plan: plan.clone(),
+            }));
+        }
+        Ok(plan)
+    }
 }
 
-/// Statement input for either a one-shot or a prepared call.
+/// Statement input for a one-shot or a prepared call.
 #[derive(Clone, Copy)]
 pub enum Input<'a> {
     Sql(&'a str),
@@ -64,43 +111,109 @@ impl<'a> From<&'a PreparedStatement> for Input<'a> {
     }
 }
 
-impl Input<'_> {
-    fn with_parsed<T>(
-        self,
-        identity: &ConnectionIdentity,
-        run: impl FnOnce(&ParsedStatement) -> Result<T>,
-    ) -> Result<T> {
-        match self {
-            Input::Sql(sql) => run(&sql::parse(sql)?),
-            Input::Prepared(stmt) => {
-                identity.check_owner(&stmt.owner)?;
-                run(&stmt.parsed)
+enum Resolved<'a> {
+    Direct(Box<ParsedStatement>),
+    Prepared(&'a PreparedStatement),
+}
+
+impl<'a> Resolved<'a> {
+    fn new(input: Input<'a>, identity: &ConnectionIdentity, params: Params<'_>) -> Result<Self> {
+        let statement = match input {
+            Input::Sql(sql) => Self::Direct(Box::new(sql::parse(sql)?)),
+            Input::Prepared(statement) => {
+                identity.check_owner(&statement.owner)?;
+                Self::Prepared(statement)
             }
+        };
+        statement.parsed().check_parameters(params)?;
+        Ok(statement)
+    }
+
+    fn parsed(&self) -> &ParsedStatement {
+        match self {
+            Self::Direct(parsed) => parsed,
+            Self::Prepared(prepared) => &prepared.parsed,
+        }
+    }
+
+    fn plan(&self, txn: &mut TxnView, args: Params<'_>) -> Result<Arc<PhysicalPlan>> {
+        match self {
+            Self::Direct(parsed) => Ok(Arc::new(physical_plan(parsed, args, txn)?)),
+            Self::Prepared(prepared) => prepared.plan(txn, args),
         }
     }
 }
 
 impl Connection {
-    pub(crate) fn open(_database: Database) -> Result<Self> {
-        // M0 registers a session with the database lifecycle before publishing it.
-        Err(Error::not_implemented("connection registration"))
+    pub(crate) fn open(database: Database) -> Result<Self> {
+        let registration = database.register()?;
+        let write_wait = database.default_wait();
+        Ok(Self {
+            active: None,
+            database,
+            identity: ConnectionIdentity::default(),
+            _registration: registration,
+            write_wait,
+            cancellation: None,
+            last_stats: StatementStats::default(),
+            last_completion: None,
+        })
+    }
+
+    /// Set the admission policy for subsequent writes.
+    pub fn set_write_wait(&mut self, wait: WriteWait) {
+        self.write_wait = wait;
+    }
+
+    /// Set a one-way cancellation token for subsequent admission requests.
+    pub fn set_write_cancellation(&mut self, cancellation: Option<CancellationToken>) {
+        self.cancellation = cancellation;
+    }
+
+    /// Identifier used for this connection's reader lifetime metrics.
+    pub fn id(&self) -> u64 {
+        self._registration.id()
+    }
+
+    pub fn last_statement_stats(&self) -> StatementStats {
+        self.last_stats
+    }
+
+    /// In particular, SQL COMMIT on a failed transaction reports Rollback.
+    pub fn last_completion(&self) -> Option<Completion> {
+        self.last_completion
     }
 
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
-        let parsed = sql::parse(sql)?;
+        let parsed = sql::parse(sql).map_err(|error| self.statement_error(error))?;
         Ok(PreparedStatement {
             sql: sql.into(),
             parsed,
             owner: self.identity.clone(),
+            cache: RefCell::new(None),
         })
     }
 
+    fn begin(&mut self, mode: Mode) -> Result<()> {
+        if self.active.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "a transaction is already active",
+            ));
+        }
+        self.active = Some(self.database.begin(
+            mode,
+            self.write_wait,
+            self.cancellation.as_ref(),
+            Some(&self._registration),
+        )?);
+        self.last_completion = Some(Completion::Begin);
+        Ok(())
+    }
+
     pub fn transaction(&mut self, mode: Mode) -> Result<Transaction<'_>> {
-        let view = self.database.begin(mode)?;
-        Ok(Transaction {
-            connection: self,
-            view,
-        })
+        self.begin(mode)?;
+        Ok(Transaction { connection: self })
     }
 
     pub fn with_transaction<T>(
@@ -119,94 +232,281 @@ impl Connection {
     }
 
     pub fn execute<'q>(&mut self, input: impl Into<Input<'q>>, args: Params<'_>) -> Result<u64> {
-        input.into().with_parsed(&self.identity, |parsed| {
-            let (count, view) =
-                self.run_autocommit(parsed.access_mode(), |view| execute_in(parsed, args, view))?;
-            view.commit()?;
-            Ok(count)
-        })
+        self.execute_internal(input.into(), args, false)
+    }
+
+    fn execute_internal<'q>(
+        &mut self,
+        input: Input<'q>,
+        args: Params<'_>,
+        guarded: bool,
+    ) -> Result<u64> {
+        self.last_completion = None;
+        self.last_stats = StatementStats::default();
+        let statement = Resolved::new(input, &self.identity, args)
+            .map_err(|error| self.statement_error(error))?;
+        match statement.parsed().class() {
+            StatementClass::Control(control) => {
+                let control = control.clone();
+                let result = self.control(control, guarded);
+                // Commit/rollback remove the native transaction before returning.
+                result.map_err(|error| self.statement_error(error))?;
+                Ok(0)
+            }
+            StatementClass::Data {
+                mode,
+                returns_rows: false,
+            } => {
+                let mode = *mode;
+                if let Some(txn) = &mut self.active {
+                    let run = execute_in(&statement, args, mode, txn);
+                    let (affected, stats) = run.map_err(|error| txn.fail(error))?;
+                    self.last_stats = stats;
+                    Ok(affected)
+                } else {
+                    let mut txn = self.database.begin(
+                        mode,
+                        self.write_wait,
+                        self.cancellation.as_ref(),
+                        Some(&self._registration),
+                    )?;
+                    let (affected, stats) = match execute_in(&statement, args, mode, &mut txn) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            let error = txn.fail(error);
+                            return Err(error.after_rollback(txn.rollback()));
+                        }
+                    };
+                    txn.commit()?;
+                    self.last_stats = stats;
+                    Ok(affected)
+                }
+            }
+            StatementClass::Data {
+                returns_rows: true, ..
+            } => Err(self.statement_error(Error::new(
+                ErrorKind::InvalidArgument,
+                "this statement returns rows; use query instead",
+            ))),
+        }
     }
 
     pub fn query<'q>(&mut self, input: impl Into<Input<'q>>, args: Params<'_>) -> Result<Rows<'_>> {
-        input.into().with_parsed(&self.identity, |parsed| {
-            let mode = parsed.access_mode();
-            let (cursor, view) = self.run_autocommit(mode, |view| query_in(parsed, args, view))?;
-            let owner = match mode {
-                Mode::ReadOnly => CursorOwner::Snapshot(view),
-                Mode::ReadWrite => {
-                    // Auto-commit RETURNING rows are buffered by the executor.
-                    view.commit()?;
-                    CursorOwner::Buffered
-                }
-            };
-            Ok(Rows { cursor, owner })
-        })
+        self.query_internal(input.into(), args, false)
     }
 
-    // A successful writer will be committed by the caller. A successful read
-    // cursor keeps its snapshot. Failed statements share the explicit abort path.
-    fn run_autocommit<T>(
-        &self,
-        mode: Mode,
-        run: impl FnOnce(&mut TxnView) -> Result<T>,
-    ) -> Result<(T, TxnView)> {
-        let mut view = self.database.begin(mode)?;
-        match run(&mut view) {
-            Ok(value) => Ok((value, view)),
-            Err(error) => Err(error.after_rollback(view.rollback())),
+    fn query_internal<'q>(
+        &mut self,
+        input: Input<'q>,
+        args: Params<'_>,
+        read_only: bool,
+    ) -> Result<Rows<'_>> {
+        self.last_completion = None;
+        self.last_stats = StatementStats::default();
+        let statement = Resolved::new(input, &self.identity, args)
+            .map_err(|error| self.statement_error(error))?;
+        let mode = match statement.parsed().class() {
+            StatementClass::Data {
+                mode,
+                returns_rows: true,
+            } if !read_only || *mode == Mode::ReadOnly => *mode,
+            _ => {
+                return Err(self.statement_error(Error::new(
+                    ErrorKind::InvalidArgument,
+                    if read_only {
+                        "query_optional requires a read-only query"
+                    } else {
+                        "this statement does not return rows"
+                    },
+                )));
+            }
+        };
+        let Self {
+            active,
+            database,
+            write_wait,
+            cancellation,
+            last_stats,
+            _registration,
+            ..
+        } = self;
+        match active {
+            Some(txn) => {
+                let cursor = match query_in(&statement, args, mode, txn) {
+                    Ok(cursor) => cursor,
+                    Err(error) => return Err(txn.fail(error)),
+                };
+                Ok(Rows {
+                    cursor,
+                    owner: CursorOwner::Transaction(txn),
+                    last_stats,
+                })
+            }
+            None => {
+                let mut txn = database.begin(
+                    mode,
+                    *write_wait,
+                    cancellation.as_ref(),
+                    Some(_registration),
+                )?;
+                let cursor = match query_in(&statement, args, mode, &mut txn) {
+                    Ok(cursor) => cursor,
+                    Err(error) => {
+                        let error = txn.fail(error);
+                        return Err(error.after_rollback(txn.rollback()));
+                    }
+                };
+                let owner = match mode {
+                    Mode::ReadOnly => CursorOwner::Snapshot(txn),
+                    Mode::ReadWrite => {
+                        txn.commit()?;
+                        CursorOwner::Detached
+                    }
+                };
+                Ok(Rows {
+                    cursor,
+                    owner,
+                    last_stats,
+                })
+            }
         }
     }
 
     pub fn query_optional<'q>(
         &mut self,
-        _input: impl Into<Input<'q>>,
-        _args: Params<'_>,
+        input: impl Into<Input<'q>>,
+        args: Params<'_>,
     ) -> Result<Option<OwnedRow>> {
-        Err(Error::not_implemented("query_optional"))
+        let mut rows = self.query_internal(input.into(), args, true)?;
+        let first = rows.next()?.map(|row| row.to_owned());
+        if first.is_some() && rows.next()?.is_some() {
+            return Err(rows.fail(Error::new(
+                ErrorKind::Cardinality,
+                "query returned more than one row",
+            )));
+        }
+        Ok(first)
+    }
+
+    fn control(&mut self, control: Control, guarded: bool) -> Result<()> {
+        if guarded
+            && matches!(
+                control,
+                Control::Begin(_) | Control::Commit | Control::Rollback
+            )
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "the Rust transaction guard owns transaction termination",
+            ));
+        }
+        match control {
+            Control::Begin(mode) => self.begin(mode),
+            Control::Commit => self.end(true, true),
+            Control::Rollback => self.end(false, true),
+            Control::Savepoint(name) => {
+                self.active()?.savepoint(&name)?;
+                self.last_completion = Some(Completion::Savepoint);
+                Ok(())
+            }
+            Control::RollbackTo(name) => {
+                self.active()?.rollback_to(&name)?;
+                self.last_completion = Some(Completion::RollbackTo);
+                Ok(())
+            }
+            Control::Release(name) => {
+                self.active()?.release(&name)?;
+                self.last_completion = Some(Completion::Release);
+                Ok(())
+            }
+        }
+    }
+
+    fn active(&mut self) -> Result<&mut TxnView> {
+        self.active
+            .as_mut()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidState, "no active transaction"))
+    }
+
+    fn end(&mut self, commit: bool, sql: bool) -> Result<()> {
+        let txn = self
+            .active
+            .take()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidState, "no active transaction"))?;
+        let failed = txn.is_failed();
+        if commit && failed {
+            txn.rollback()?;
+            self.last_completion = Some(Completion::Rollback);
+            if sql {
+                return Ok(());
+            }
+            return Err(Error::new(
+                ErrorKind::RolledBack,
+                "failed transaction rolled back",
+            ));
+        }
+        if commit {
+            txn.commit()?;
+            self.last_completion = Some(Completion::Commit);
+        } else {
+            txn.rollback()?;
+            self.last_completion = Some(Completion::Rollback);
+        }
+        Ok(())
+    }
+
+    fn statement_error(&mut self, error: Error) -> Error {
+        if let Some(txn) = &mut self.active {
+            txn.fail(error)
+        } else {
+            error
+        }
     }
 }
 
 /// An explicit transaction exclusively borrowing its connection.
 pub struct Transaction<'connection> {
     connection: &'connection mut Connection,
-    view: TxnView,
 }
 
 impl Transaction<'_> {
+    pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
+        self.connection.prepare(sql)
+    }
+
     pub fn execute<'q>(&mut self, input: impl Into<Input<'q>>, args: Params<'_>) -> Result<u64> {
-        input
-            .into()
-            .with_parsed(&self.connection.identity, |parsed| {
-                execute_in(parsed, args, &mut self.view)
-            })
+        self.connection.execute_internal(input.into(), args, true)
     }
 
     pub fn query<'q>(&mut self, input: impl Into<Input<'q>>, args: Params<'_>) -> Result<Rows<'_>> {
-        input
-            .into()
-            .with_parsed(&self.connection.identity, |parsed| {
-                let cursor = query_in(parsed, args, &mut self.view)?;
-                Ok(Rows {
-                    cursor,
-                    owner: CursorOwner::Transaction(&mut self.view),
-                })
-            })
+        self.connection.query(input, args)
     }
 
     pub fn query_optional<'q>(
         &mut self,
-        _input: impl Into<Input<'q>>,
-        _args: Params<'_>,
+        input: impl Into<Input<'q>>,
+        args: Params<'_>,
     ) -> Result<Option<OwnedRow>> {
-        Err(Error::not_implemented("query_optional"))
+        self.connection.query_optional(input, args)
+    }
+
+    pub fn last_statement_stats(&self) -> StatementStats {
+        self.connection.last_statement_stats()
     }
 
     pub fn commit(self) -> Result<()> {
-        self.view.commit()
+        self.connection.end(true, false)
     }
-
     pub fn rollback(self) -> Result<()> {
-        self.view.rollback()
+        self.connection.end(false, false)
+    }
+}
+
+impl Drop for Transaction<'_> {
+    fn drop(&mut self) {
+        if let Some(txn) = self.connection.active.take() {
+            drop(txn);
+        }
     }
 }
 
@@ -216,43 +516,120 @@ fn physical_plan(
     view: &TxnView,
 ) -> Result<PhysicalPlan> {
     let catalog = CatalogView::new(view);
-    let bound = plan::bind(parsed, args, &catalog)?;
-    plan::plan(&bound)
+    plan::plan(plan::bind(parsed, args, &catalog)?)
 }
 
-fn execute_in(parsed: &ParsedStatement, args: Params<'_>, view: &mut TxnView) -> Result<u64> {
-    let plan = physical_plan(parsed, args, view)?;
+fn validate_mode(txn: &TxnView, mode: Mode) -> Result<()> {
+    txn.check_active()?;
+    if mode == Mode::ReadWrite {
+        txn.check_write()?;
+    }
+    Ok(())
+}
+
+fn execute_in(
+    statement: &Resolved<'_>,
+    args: Params<'_>,
+    mode: Mode,
+    view: &mut TxnView,
+) -> Result<(u64, StatementStats)> {
+    validate_mode(view, mode)?;
+    let plan = statement.plan(view, args)?;
     exec::execute(&plan, args, view)
 }
 
-fn query_in(parsed: &ParsedStatement, args: Params<'_>, view: &mut TxnView) -> Result<Cursor> {
-    let plan = physical_plan(parsed, args, view)?;
-    exec::query(&plan, args, view)
+fn query_in(
+    statement: &Resolved<'_>,
+    args: Params<'_>,
+    mode: Mode,
+    view: &mut TxnView,
+) -> Result<Cursor> {
+    validate_mode(view, mode)?;
+    let plan = statement.plan(view, args)?;
+    exec::query(plan, args, view)
 }
 
 /// Result rows exclusively borrowing the executor during iteration.
 #[doc = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/borrow_contracts.md"))]
 pub struct Rows<'executor> {
+    // Drop an owned native range before the enclosing read transaction.
     cursor: Cursor,
     owner: CursorOwner<'executor>,
+    last_stats: &'executor mut StatementStats,
 }
 
+// Keep the autocommit snapshot inline to avoid another allocation per read.
+#[allow(clippy::large_enum_variant)]
 enum CursorOwner<'executor> {
     Snapshot(TxnView),
     Transaction(&'executor mut TxnView),
-    Buffered,
+    Detached,
 }
 
 impl Rows<'_> {
-    /// Lend the next row until this cursor is advanced again.
+    /// Lend the current row until the next call or until this cursor is dropped.
     #[allow(clippy::should_implement_trait)] // Iterator cannot lend an item from this borrow.
     pub fn next(&mut self) -> Result<Option<RowRef<'_>>> {
         let view = match &mut self.owner {
-            CursorOwner::Snapshot(view) => Some(view),
-            CursorOwner::Transaction(view) => Some(&mut **view),
-            CursorOwner::Buffered => None,
+            CursorOwner::Snapshot(view) => Some(&*view),
+            CursorOwner::Transaction(view) => Some(&**view),
+            CursorOwner::Detached => None,
         };
-        self.cursor.next(view)
+        let advanced = self.cursor.advance(view);
+        *self.last_stats = self.cursor.stats();
+        match advanced {
+            Ok(true) => Ok(Some(self.cursor.row())),
+            Ok(false) => {
+                self.release_snapshot()?;
+                Ok(None)
+            }
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    pub fn stats(&self) -> StatementStats {
+        self.cursor.stats()
+    }
+
+    pub fn close(mut self) -> Result<()> {
+        self.cursor.finish();
+        self.release_snapshot()
+    }
+
+    fn release_snapshot(&mut self) -> Result<()> {
+        if matches!(self.owner, CursorOwner::Snapshot(_)) {
+            let CursorOwner::Snapshot(txn) =
+                std::mem::replace(&mut self.owner, CursorOwner::Detached)
+            else {
+                unreachable!()
+            };
+            txn.commit()?;
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, error: Error) -> Error {
+        self.cursor.finish();
+        match &mut self.owner {
+            CursorOwner::Transaction(txn) => txn.fail(error),
+            CursorOwner::Snapshot(_) => {
+                let CursorOwner::Snapshot(mut txn) =
+                    std::mem::replace(&mut self.owner, CursorOwner::Detached)
+                else {
+                    unreachable!()
+                };
+                let error = txn.fail(error);
+                error.after_rollback(txn.rollback())
+            }
+            CursorOwner::Detached => error,
+        }
+    }
+}
+
+impl Drop for Rows<'_> {
+    fn drop(&mut self) {
+        *self.last_stats = self.cursor.stats();
+        self.cursor.finish();
     }
 }
 
@@ -268,7 +645,7 @@ mod tests {
         let err = ConnectionIdentity::default()
             .check_owner(&owner)
             .unwrap_err();
-        assert_eq!(err.kind(), crate::ErrorKind::WrongConnection);
+        assert_eq!(err.kind(), ErrorKind::WrongConnection);
     }
 
     #[test]

@@ -1,17 +1,12 @@
 use super::*;
-use crate::ErrorKind;
-
-// Prepared plans may be retained after the catalog transaction has ended.
-const _: () = {
-    fn owns_inputs<T: 'static>() {}
-    let _ = owns_inputs::<BoundStatement>;
-    let _ = owns_inputs::<PhysicalPlan>;
-};
+use crate::expr::ExprKind;
+use crate::types::SqlType;
 
 #[test]
-fn an_unimplemented_planner_cannot_publish_a_plan() {
-    assert_eq!(
-        plan(&BoundStatement).unwrap_err().kind(),
-        ErrorKind::NotImplemented,
-    );
+fn query_plan_can_outlive_catalog_borrows() {
+    fn owns_inputs<T: 'static>() {}
+    owns_inputs::<BoundStatement>();
+    owns_inputs::<PhysicalPlan>();
+    let expr = Expr::column(0, SqlType::Integer);
+    assert_eq!(expr.kind, ExprKind::Column(0));
 }

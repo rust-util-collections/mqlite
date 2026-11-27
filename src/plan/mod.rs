@@ -1,25 +1,776 @@
-//! Typed hand-offs from catalog binding to physical access planning.
+//! Binding and physical access planning against the execution transaction.
 
-use crate::{Error, Result, catalog::CatalogView, sql::ParsedStatement, types::Params};
+mod access;
+mod ddl;
+mod expressions;
 
-/// The binding stage will resolve identifiers and assign SQL types here.
-#[derive(Debug)]
-pub(crate) struct BoundStatement;
+pub(crate) use access::{Access, AccessPath, KeyRange};
+pub(crate) use expressions::Aggregate;
 
-/// Access paths and parameterized key bounds belong to this stage.
-#[derive(Debug)]
-pub(crate) struct PhysicalPlan;
+use sqlparser::ast::{self, Statement};
+use std::sync::Arc;
 
-pub(crate) fn bind(
-    _statement: &ParsedStatement,
-    _params: Params<'_>,
-    _catalog: &CatalogView<'_>,
-) -> Result<BoundStatement> {
-    Err(Error::not_implemented("statement binding"))
+use crate::catalog::{CatalogView, ForeignKey, Index, Table};
+use crate::expr::Expr;
+use crate::sql::ParsedStatement;
+use crate::{Error, ErrorKind, Params, Result, sql};
+use expressions::{Binder, Projection, Scope, assignment, grouped};
+
+#[derive(Debug, Clone)]
+pub(crate) struct Source {
+    pub(crate) table: Arc<Table>,
+    pub(crate) offset: usize,
+    pub(crate) on: Option<Expr>,
 }
 
-pub(crate) fn plan(_statement: &BoundStatement) -> Result<PhysicalPlan> {
-    Err(Error::not_implemented("physical planning"))
+#[derive(Debug, Clone)]
+pub(crate) struct Order {
+    pub(crate) expr: Expr,
+    pub(crate) ascending: bool,
+    pub(crate) nulls_first: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Select {
+    pub(crate) sources: Vec<Source>,
+    pub(crate) predicate: Option<Expr>,
+    pub(crate) projection: Vec<Expr>,
+    pub(crate) group: Vec<Expr>,
+    pub(crate) aggregates: Vec<Aggregate>,
+    pub(crate) having: Option<Expr>,
+    pub(crate) order: Vec<Order>,
+    pub(crate) limit: Option<Expr>,
+    pub(crate) offset: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Reference {
+    pub(crate) child: Arc<Table>,
+    pub(crate) key: ForeignKey,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Insert {
+    pub(crate) target: Arc<Table>,
+    pub(crate) columns: Vec<usize>,
+    pub(crate) rows: Vec<Vec<Expr>>,
+    pub(crate) conflict_indexes: Vec<u64>,
+    pub(crate) returning: Vec<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Modify {
+    pub(crate) target: Arc<Table>,
+    pub(crate) predicate: Option<Expr>,
+    pub(crate) assignments: Option<Vec<(usize, Expr)>>,
+    pub(crate) incoming: Vec<Reference>,
+    pub(crate) returning: Vec<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BoundStatement {
+    Noop,
+    CreateTable(Table),
+    CreateIndex(Arc<Table>, Index),
+    DropTables(Vec<Arc<Table>>),
+    Insert(Insert),
+    Modify(Modify),
+    Select(Select),
+    Explain(Box<BoundStatement>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PhysicalPlan {
+    Noop,
+    CreateTable(Table),
+    CreateIndex(Arc<Table>, Index),
+    DropTables(Vec<Arc<Table>>),
+    Insert(Insert),
+    Modify {
+        statement: Modify,
+        access: Box<Access>,
+    },
+    Select {
+        statement: Select,
+        access: Vec<Access>,
+        sort: bool,
+    },
+    Explain(String),
+}
+
+pub(crate) fn bind(
+    statement: &ParsedStatement,
+    params: Params<'_>,
+    catalog: &CatalogView<'_>,
+) -> Result<BoundStatement> {
+    bind_ast(&statement.ast, params, catalog)
+}
+
+fn bind_ast(
+    statement: &Statement,
+    params: Params<'_>,
+    catalog: &CatalogView<'_>,
+) -> Result<BoundStatement> {
+    match statement {
+        Statement::CreateTable(create) => ddl::create_table(create, catalog),
+        Statement::CreateIndex(create) => ddl::create_index(create, catalog),
+        Statement::Drop {
+            object_type: ast::ObjectType::Table,
+            if_exists,
+            names,
+            cascade: false,
+            purge: false,
+            temporary: false,
+            table: None,
+            ..
+        } => ddl::drop_tables(names, *if_exists, catalog),
+        Statement::Insert(insert) => bind_insert(insert, params, catalog),
+        Statement::Update(update) => bind_update(update, params, catalog),
+        Statement::Delete(delete) => bind_delete(delete, params, catalog),
+        Statement::Query(query) => Ok(BoundStatement::Select(bind_select(query, params, catalog)?)),
+        Statement::Explain {
+            statement,
+            analyze: false,
+            format: None,
+            options: None,
+            ..
+        } => Ok(BoundStatement::Explain(Box::new(bind_ast(
+            statement, params, catalog,
+        )?))),
+        _ => Err(Error::not_implemented("statement binding")),
+    }
+}
+
+pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
+    Ok(match bound {
+        BoundStatement::Noop => PhysicalPlan::Noop,
+        BoundStatement::CreateTable(table) => PhysicalPlan::CreateTable(table),
+        BoundStatement::CreateIndex(table, index) => PhysicalPlan::CreateIndex(table, index),
+        BoundStatement::DropTables(tables) => PhysicalPlan::DropTables(tables),
+        BoundStatement::Insert(insert) => PhysicalPlan::Insert(insert),
+        BoundStatement::Modify(statement) => {
+            let access = access::choose(
+                &statement.target,
+                0,
+                statement.predicate.as_ref(),
+                &[],
+                &[],
+                false,
+                false,
+            );
+            PhysicalPlan::Modify {
+                statement,
+                access: Box::new(access),
+            }
+        }
+        BoundStatement::Select(statement) => {
+            let grouped = !statement.group.is_empty()
+                || !statement.aggregates.is_empty()
+                || statement.having.is_some();
+            let single = statement.sources.len() == 1;
+            let mut access = Vec::new();
+            let mut covered_inputs = statement.projection.iter().collect::<Vec<_>>();
+            covered_inputs.extend(statement.order.iter().map(|order| &order.expr));
+            covered_inputs.extend(statement.predicate.iter());
+            for source in &statement.sources {
+                let (predicate, order) = if single {
+                    (
+                        statement.predicate.as_ref(),
+                        if !grouped {
+                            statement.order.as_slice()
+                        } else {
+                            &[]
+                        },
+                    )
+                } else {
+                    (source.on.as_ref(), &[][..])
+                };
+                access.push(access::choose(
+                    &source.table,
+                    source.offset,
+                    predicate,
+                    order,
+                    &covered_inputs,
+                    single && !grouped,
+                    !single,
+                ));
+            }
+            let sort = !statement.order.is_empty() && (grouped || !single || !access[0].ordered);
+            PhysicalPlan::Select {
+                statement,
+                access,
+                sort,
+            }
+        }
+        BoundStatement::Explain(statement) => {
+            PhysicalPlan::Explain(plan(*statement)?.description())
+        }
+    })
+}
+
+impl PhysicalPlan {
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Select {
+                statement,
+                access,
+                sort,
+            } => {
+                let mut parts = Vec::new();
+                for (source, access) in statement.sources.iter().zip(access) {
+                    parts.push(access.description(&source.table));
+                }
+                if parts.is_empty() {
+                    parts.push("Constant".to_owned());
+                }
+                if parts.len() > 1 {
+                    parts.push("NestedLoop".into());
+                }
+                if statement.predicate.is_some() {
+                    parts.push("ResidualFilter".into());
+                }
+                if !statement.aggregates.is_empty() || !statement.group.is_empty() {
+                    parts.push("Aggregate".into());
+                }
+                if *sort {
+                    parts.push("Sort".into());
+                }
+                if statement.limit.is_some() {
+                    parts.push("Limit".into());
+                }
+                parts.join(" -> ")
+            }
+            Self::Modify { statement, access } => {
+                format!(
+                    "{} -> {}",
+                    access.description(&statement.target),
+                    if statement.assignments.is_some() {
+                        "Update"
+                    } else {
+                        "Delete"
+                    }
+                )
+            }
+            Self::Insert(_) => "Insert".into(),
+            Self::CreateTable(_) => "CreateTable".into(),
+            Self::CreateIndex(_, _) => "CreateIndex".into(),
+            Self::DropTables(_) => "DropTable".into(),
+            Self::Noop => "Noop".into(),
+            Self::Explain(_) => "Explain".into(),
+        }
+    }
+}
+
+fn query_options(query: &ast::Query) -> Result<()> {
+    if query.with.is_some()
+        || query.fetch.is_some()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+        || !query.pipe_operators.is_empty()
+    {
+        return Err(Error::not_implemented("query modifiers"));
+    }
+    Ok(())
+}
+
+fn relation(factor: &ast::TableFactor, catalog: &CatalogView<'_>) -> Result<(Arc<Table>, String)> {
+    let ast::TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        with_hints,
+        version: None,
+        with_ordinality: false,
+        partitions,
+        json_path: None,
+        sample: None,
+        index_hints,
+        ..
+    } = factor
+    else {
+        return Err(Error::not_implemented("table expression"));
+    };
+    if !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty() {
+        return Err(Error::not_implemented("table options"));
+    }
+    let name = sql::object_name(name)?;
+    let table = catalog.table(&name)?;
+    let alias = if let Some(alias) = alias {
+        if !alias.columns.is_empty() || alias.at.is_some() {
+            return Err(Error::not_implemented("column alias list"));
+        }
+        sql::identifier(&alias.name)
+    } else {
+        name
+    };
+    Ok((table, alias))
+}
+
+fn bind_select(
+    query: &ast::Query,
+    params: Params<'_>,
+    catalog: &CatalogView<'_>,
+) -> Result<Select> {
+    query_options(query)?;
+    let ast::SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(Error::not_implemented("set queries"));
+    };
+    if select.distinct.is_some()
+        || select.select_modifiers.is_some()
+        || select.top.is_some()
+        || !select.optimizer_hints.is_empty()
+        || select.exclude.is_some()
+        || select.into.is_some()
+        || !select.lateral_views.is_empty()
+        || select.prewhere.is_some()
+        || !select.connect_by.is_empty()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || !select.named_window.is_empty()
+        || select.qualify.is_some()
+        || select.value_table_mode.is_some()
+        || select.flavor != ast::SelectFlavor::Standard
+    {
+        return Err(Error::not_implemented("SELECT modifiers"));
+    }
+
+    let mut sources = Vec::new();
+    let mut scope = Scope::default();
+    let mut aliases = std::collections::HashSet::new();
+    let mut offset = 0;
+    for from in &select.from {
+        let (table, alias) = relation(&from.relation, catalog)?;
+        if !aliases.insert(alias.clone()) {
+            return Err(Error::new(
+                ErrorKind::DuplicateObject,
+                "duplicate table alias",
+            ));
+        }
+        scope.add(&alias, &table.columns);
+        sources.push(Source {
+            offset,
+            on: None,
+            table: table.clone(),
+        });
+        offset += table.columns.len();
+        for join in &from.joins {
+            let (table, alias) = relation(&join.relation, catalog)?;
+            if !aliases.insert(alias.clone()) {
+                return Err(Error::new(
+                    ErrorKind::DuplicateObject,
+                    "duplicate table alias",
+                ));
+            }
+            scope.add(&alias, &table.columns);
+            let on = match &join.join_operator {
+                ast::JoinOperator::Join(ast::JoinConstraint::On(expr))
+                | ast::JoinOperator::Inner(ast::JoinConstraint::On(expr)) => {
+                    Some(Binder::new(&scope, params).predicate(expr)?)
+                }
+                ast::JoinOperator::CrossJoin(ast::JoinConstraint::None) => None,
+                _ => return Err(Error::not_implemented("join type or constraint")),
+            };
+            sources.push(Source {
+                offset,
+                on,
+                table: table.clone(),
+            });
+            offset += table.columns.len();
+        }
+    }
+    let mut binder = Binder::new(&scope, params);
+    let predicate = select
+        .selection
+        .as_ref()
+        .map(|e| binder.predicate(e))
+        .transpose()?;
+    let group = match &select.group_by {
+        ast::GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => {
+            expressions
+                .iter()
+                .map(|e| binder.bind(e))
+                .collect::<Result<Vec<_>>>()?
+        }
+        _ => return Err(Error::not_implemented("GROUP BY modifiers")),
+    };
+    binder.allow_aggregates(true);
+    let projection = binder.project(&select.projection)?;
+    let having = select
+        .having
+        .as_ref()
+        .map(|e| binder.predicate(e))
+        .transpose()?;
+    let mut order = Vec::new();
+    if let Some(order_by) = &query.order_by {
+        let ast::OrderByKind::Expressions(expressions) = &order_by.kind else {
+            return Err(Error::not_implemented("ORDER BY ALL"));
+        };
+        if order_by.interpolate.is_some() {
+            return Err(Error::not_implemented("ORDER BY modifiers"));
+        }
+        for expr in expressions {
+            if expr.with_fill.is_some() {
+                return Err(Error::not_implemented("ORDER BY WITH FILL"));
+            }
+            let ascending = expr.options.asc.unwrap_or(true);
+            let bound = order_expression(&mut binder, &expr.expr, &projection)?;
+            order.push(Order {
+                expr: bound,
+                ascending,
+                nulls_first: expr.options.nulls_first.unwrap_or(!ascending),
+            });
+        }
+    }
+    let aggregates = binder.aggregates;
+    if !aggregates.is_empty() || !group.is_empty() || having.is_some() {
+        for expr in projection
+            .iter()
+            .map(|p| &p.expr)
+            .chain(order.iter().map(|o| &o.expr))
+            .chain(having.iter())
+        {
+            if !grouped(expr, &group) {
+                return Err(Error::new(
+                    ErrorKind::TypeMismatch,
+                    "column must appear in GROUP BY or an aggregate",
+                ));
+            }
+        }
+    }
+    let empty = Scope::default();
+    let mut binder = Binder::new(&empty, params);
+    let (limit, offset) = match &query.limit_clause {
+        None => (None, None),
+        Some(ast::LimitClause::LimitOffset {
+            limit,
+            offset,
+            limit_by,
+        }) if limit_by.is_empty() => (
+            limit.as_ref().map(|e| binder.bind(e)).transpose()?,
+            offset.as_ref().map(|o| binder.bind(&o.value)).transpose()?,
+        ),
+        _ => return Err(Error::not_implemented("LIMIT form")),
+    };
+    if limit
+        .iter()
+        .chain(&offset)
+        .any(|e| e.ty.is_some_and(|t| !t.numeric()))
+    {
+        return Err(Error::new(
+            ErrorKind::TypeMismatch,
+            "LIMIT and OFFSET must be integers",
+        ));
+    }
+    Ok(Select {
+        sources,
+        predicate,
+        projection: projection.into_iter().map(|p| p.expr).collect(),
+        group,
+        aggregates,
+        having,
+        order,
+        limit,
+        offset,
+    })
+}
+
+fn order_expression(
+    binder: &mut Binder<'_>,
+    ast: &ast::Expr,
+    projection: &[Projection],
+) -> Result<Expr> {
+    if let ast::Expr::Identifier(ident) = ast {
+        let name = sql::identifier(ident);
+        let mut matches = projection.iter().filter(|p| p.name == name);
+        if let Some(found) = matches.next() {
+            if matches.any(|p| p.expr != found.expr) {
+                return Err(Error::new(
+                    ErrorKind::AmbiguousColumn,
+                    "ORDER BY projection is ambiguous",
+                ));
+            }
+            return Ok(found.expr.clone());
+        }
+    }
+    if let ast::Expr::Value(value) = ast
+        && let ast::Value::Number(number, _) = &value.value
+        && let Ok(index) = number.parse::<usize>()
+    {
+        return index
+            .checked_sub(1)
+            .and_then(|i| projection.get(i))
+            .map(|p| p.expr.clone())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidParameter,
+                    "ORDER BY position is out of range",
+                )
+            });
+    }
+    binder.bind(ast)
+}
+
+fn target_scope(table: &Table, alias: &str) -> Scope {
+    let mut scope = Scope::default();
+    scope.add(alias, &table.columns);
+    scope
+}
+
+fn target_relation(
+    table: &ast::TableWithJoins,
+    catalog: &CatalogView<'_>,
+) -> Result<(Arc<Table>, String)> {
+    if !table.joins.is_empty() {
+        return Err(Error::not_implemented("joined write"));
+    }
+    relation(&table.relation, catalog)
+}
+
+fn returning(binder: &mut Binder<'_>, items: Option<&[ast::SelectItem]>) -> Result<Vec<Expr>> {
+    items
+        .map(|i| {
+            binder
+                .project(i)
+                .map(|p| p.into_iter().map(|p| p.expr).collect())
+        })
+        .unwrap_or(Ok(Vec::new()))
+}
+
+fn bind_insert(
+    stmt: &ast::Insert,
+    params: Params<'_>,
+    catalog: &CatalogView<'_>,
+) -> Result<BoundStatement> {
+    if !stmt.optimizer_hints.is_empty()
+        || stmt.or.is_some()
+        || stmt.ignore
+        || stmt.overwrite
+        || !stmt.assignments.is_empty()
+        || stmt.partitioned.is_some()
+        || !stmt.after_columns.is_empty()
+        || stmt.output.is_some()
+        || stmt.replace_into
+        || stmt.priority.is_some()
+        || stmt.insert_alias.is_some()
+        || stmt.settings.is_some()
+        || stmt.format_clause.is_some()
+        || stmt.multi_table_insert_type.is_some()
+        || !stmt.multi_table_into_clauses.is_empty()
+        || !stmt.multi_table_when_clauses.is_empty()
+        || stmt.multi_table_else_clause.is_some()
+    {
+        return Err(Error::not_implemented("INSERT options"));
+    }
+    let ast::TableObject::TableName(name) = &stmt.table else {
+        return Err(Error::not_implemented("INSERT target"));
+    };
+    let target = catalog.table(&sql::object_name(name)?)?;
+    let alias = stmt
+        .table_alias
+        .as_ref()
+        .map(|a| sql::identifier(&a.alias))
+        .unwrap_or_else(|| target.name.clone());
+    let columns = if stmt.columns.is_empty() {
+        (0..target.columns.len()).collect()
+    } else {
+        stmt.columns
+            .iter()
+            .map(|name| target.column(&sql::object_name(name)?))
+            .collect::<Result<Vec<_>>>()?
+    };
+    reject_duplicate_columns(&columns)?;
+    let query = stmt
+        .source
+        .as_ref()
+        .ok_or_else(|| Error::not_implemented("INSERT without VALUES"))?;
+    query_options(query)?;
+    if query.order_by.is_some() || query.limit_clause.is_some() {
+        return Err(Error::not_implemented("INSERT query modifiers"));
+    }
+    let ast::SetExpr::Values(values) = query.body.as_ref() else {
+        return Err(Error::not_implemented("INSERT SELECT"));
+    };
+    let mut rows = Vec::new();
+    let empty = Scope::default();
+    let mut binder = Binder::new(&empty, params);
+    for row in &values.rows {
+        if row.len() != columns.len() {
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "INSERT column count does not match VALUES",
+            ));
+        }
+        let mut bound = Vec::new();
+        for (expr, column) in row.iter().zip(&columns) {
+            let value = binder.bind(expr)?;
+            assignment(&value, target.columns[*column].ty)?;
+            bound.push(value);
+        }
+        rows.push(bound);
+    }
+    let conflict_indexes = match &stmt.on {
+        None => Vec::new(),
+        Some(ast::OnInsert::OnConflict(ast::OnConflict {
+            conflict_target: Some(ast::ConflictTarget::Columns(cols)),
+            action: ast::OnConflictAction::DoNothing,
+        })) => {
+            let mut cols = cols
+                .iter()
+                .map(|name| target.column(&sql::identifier(name)))
+                .collect::<Result<Vec<_>>>()?;
+            reject_duplicate_columns(&cols)?;
+            cols.sort_unstable();
+            let matching = target
+                .all_indexes()
+                .filter(|idx| {
+                    if !idx.unique {
+                        return false;
+                    }
+                    let mut keys = idx.columns.clone();
+                    keys.sort_unstable();
+                    keys == cols
+                })
+                .map(|idx| idx.id)
+                .collect::<Vec<_>>();
+            if matching.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::InvalidParameter,
+                    "ON CONFLICT target has no matching unique constraint",
+                ));
+            }
+            matching
+        }
+        _ => return Err(Error::not_implemented("ON CONFLICT action or target")),
+    };
+    let scope = target_scope(&target, &alias);
+    let returning = returning(&mut Binder::new(&scope, params), stmt.returning.as_deref())?;
+    Ok(BoundStatement::Insert(Insert {
+        target,
+        columns,
+        rows,
+        conflict_indexes,
+        returning,
+    }))
+}
+
+fn bind_update(
+    stmt: &ast::Update,
+    params: Params<'_>,
+    catalog: &CatalogView<'_>,
+) -> Result<BoundStatement> {
+    if !stmt.optimizer_hints.is_empty()
+        || stmt.from.is_some()
+        || stmt.output.is_some()
+        || stmt.or.is_some()
+        || !stmt.order_by.is_empty()
+        || stmt.limit.is_some()
+    {
+        return Err(Error::not_implemented("UPDATE options"));
+    }
+    let (target, alias) = target_relation(&stmt.table, catalog)?;
+    let scope = target_scope(&target, &alias);
+    let mut binder = Binder::new(&scope, params);
+    let mut assignments = Vec::new();
+    let mut columns = Vec::new();
+    for item in &stmt.assignments {
+        let ast::AssignmentTarget::ColumnName(name) = &item.target else {
+            return Err(Error::not_implemented("tuple assignment"));
+        };
+        let column = target.column(&sql::object_name(name)?)?;
+        let value = binder.bind(&item.value)?;
+        assignment(&value, target.columns[column].ty)?;
+        columns.push(column);
+        assignments.push((column, value));
+    }
+    reject_duplicate_columns(&columns)?;
+    let predicate = stmt
+        .selection
+        .as_ref()
+        .map(|e| binder.predicate(e))
+        .transpose()?;
+    let returning = returning(&mut binder, stmt.returning.as_deref())?;
+    let incoming = if target.primary.columns.iter().any(|c| columns.contains(c)) {
+        incoming(catalog, target.id)?
+    } else {
+        Vec::new()
+    };
+    Ok(BoundStatement::Modify(Modify {
+        target,
+        predicate,
+        assignments: Some(assignments),
+        incoming,
+        returning,
+    }))
+}
+
+fn bind_delete(
+    stmt: &ast::Delete,
+    params: Params<'_>,
+    catalog: &CatalogView<'_>,
+) -> Result<BoundStatement> {
+    if !stmt.optimizer_hints.is_empty()
+        || !stmt.tables.is_empty()
+        || stmt.using.is_some()
+        || stmt.output.is_some()
+        || !stmt.order_by.is_empty()
+        || stmt.limit.is_some()
+    {
+        return Err(Error::not_implemented("DELETE options"));
+    }
+    let ast::FromTable::WithFromKeyword(from) = &stmt.from else {
+        return Err(Error::not_implemented("DELETE source"));
+    };
+    let [from] = from.as_slice() else {
+        return Err(Error::not_implemented("multi-table DELETE"));
+    };
+    let (target, alias) = target_relation(from, catalog)?;
+    let scope = target_scope(&target, &alias);
+    let mut binder = Binder::new(&scope, params);
+    let predicate = stmt
+        .selection
+        .as_ref()
+        .map(|e| binder.predicate(e))
+        .transpose()?;
+    let returning = returning(&mut binder, stmt.returning.as_deref())?;
+    let incoming = incoming(catalog, target.id)?;
+    Ok(BoundStatement::Modify(Modify {
+        target,
+        predicate,
+        assignments: None,
+        incoming,
+        returning,
+    }))
+}
+
+fn incoming(catalog: &CatalogView<'_>, table_id: u64) -> Result<Vec<Reference>> {
+    let mut references = Vec::new();
+    for child in catalog.tables()? {
+        for key in child
+            .foreign_keys
+            .iter()
+            .filter(|key| key.parent_table == table_id)
+        {
+            references.push(Reference {
+                child: child.clone(),
+                key: key.clone(),
+            });
+        }
+    }
+    Ok(references)
+}
+
+fn reject_duplicate_columns(columns: &[usize]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    if columns.is_empty() || !columns.iter().all(|col| seen.insert(col)) {
+        return Err(Error::new(
+            ErrorKind::InvalidParameter,
+            "empty or duplicate column list",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

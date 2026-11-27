@@ -1,7 +1,6 @@
 //! An embedded SQL database with PostgreSQL-style syntax.
 //!
-//! The crate currently defines the module and API skeleton. Database operations
-//! return [`ErrorKind::NotImplemented`] until the corresponding milestone lands.
+//! Local relational queries and native snapshot transactions with durable commits.
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +8,7 @@ mod catalog;
 mod database;
 mod error;
 mod exec;
+mod expr;
 mod plan;
 mod session;
 mod sql;
@@ -18,7 +18,9 @@ mod types;
 
 pub use database::Database;
 pub use error::{Error, ErrorKind, Result};
-pub use session::{Connection, Input, PreparedStatement, Rows, Transaction};
+pub use exec::{IntegrityReport, StatementStats};
+pub use session::{Completion, Connection, Input, PreparedStatement, Rows, Transaction};
 pub use storage::DatabaseOptions;
-pub use txn::Mode;
+pub use storage::backup::{BackupError, Publication as BackupPublication};
+pub use txn::{CancellationToken, DatabaseStats, Mode, WriteWait};
 pub use types::{OwnedRow, Params, RowRef, Value, ValueRef};

@@ -1,0 +1,137 @@
+"""Exercise release-gate boundaries with synthetic paired data."""
+
+import hashlib
+import itertools
+import json
+import pathlib
+import tempfile
+import unittest
+
+import score
+
+
+class GateTest(unittest.TestCase):
+    def run_case(self, change=None, invalid=False, diagnostic=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = pathlib.Path(tmp)
+            scenarios = [
+                {
+                    "family": family,
+                    "connections": connections,
+                    "workset": workset,
+                    "offered_rate": 5.0,
+                    "minimum_requests": 5,
+                }
+                for family, connections, workset in itertools.product(
+                    score.FAMILIES, (1, 2, 4, 8, 16), ("resident", "large")
+                )
+            ]
+            manifest = {
+                "purpose": "diagnostic" if diagnostic else "release",
+                "rounds": 2,
+                "measure_seconds": 1.0,
+                "scenarios": scenarios,
+            }
+            content = json.dumps(manifest).encode()
+            (directory / "manifest.json").write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            (directory / "environment.json").write_text(json.dumps({
+                "platform": "test-platform",
+                "sqlite": "synthetic",
+                "turso": "synthetic",
+                "revision": "test-revision",
+                "worktree_state": "",
+            }))
+
+            def counts(n, latency):
+                return {
+                    "requests": n,
+                    "successes": n,
+                    "failed": 0,
+                    "late": 0,
+                    "unknown": 0,
+                    "omitted": 0,
+                    "attempts": n,
+                    "retries": 0,
+                    "latency_ns": latency,
+                }
+
+            with (directory / "samples.jsonl").open("w") as writer:
+                for rnd, i, mode, engine in itertools.product(
+                    range(2), range(len(scenarios)), score.MODES, score.ENGINES
+                ):
+                    if mode == "throughput":
+                        n = 120 if engine == "mqldb" else 100
+                        wall = 1_000_000_000
+                        latency = []
+                    else:
+                        n = 5
+                        wall = 1_000_000_000
+                        latency = [100 if engine == "mqldb" else 120] * n
+                    record = {
+                        "manifest_sha256": digest,
+                        "dataset_sha256": "synthetic-dataset",
+                        "round": rnd,
+                        "seed": rnd * 100 + i,
+                        "scenario": scenarios[i],
+                        "engine": engine,
+                        "measurement": mode,
+                        "error": None,
+                        "sample": {
+                            "verified": True,
+                            "wall_ns": wall,
+                            "warmup": counts(0, []),
+                            "measured": counts(n, latency),
+                        },
+                    }
+                    if change:
+                        change(i, record)
+                    if invalid and (rnd, i, mode, engine) == (1, 59, "latency", "sqlite"):
+                        continue
+                    writer.write(json.dumps(record) + "\n")
+            return score.score(directory)
+
+    def test_wins_both_complete_baselines(self):
+        self.assertTrue(self.run_case()["pass"])
+
+    def test_win_only_one_baseline_fails(self):
+        def change(_, record):
+            if record["engine"] == "turso" and record["measurement"] == "latency":
+                record["sample"]["measured"]["latency_ns"] = [90] * 5
+        self.assertFalse(self.run_case(change)["pass"])
+
+    def test_small_regression_allowed_but_large_regression_fails(self):
+        def change(i, record):
+            if record["engine"] == "mqldb" and record["measurement"] == "latency" and i == 0:
+                record["sample"]["measured"]["latency_ns"] = [123] * 5
+        self.assertTrue(self.run_case(change)["pass"])
+
+        def large(i, record):
+            if record["engine"] == "mqldb" and record["measurement"] == "latency" and i == 0:
+                record["sample"]["measured"]["latency_ns"] = [130] * 5
+        self.assertFalse(self.run_case(large)["pass"])
+
+    def test_too_many_small_regressions_fail(self):
+        def change(i, record):
+            if record["engine"] == "mqldb" and record["measurement"] == "latency" and i < 13:
+                record["sample"]["measured"]["latency_ns"] = [123] * 5
+        self.assertFalse(self.run_case(change)["pass"])
+
+    def test_missing_sample_fails(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.run_case(invalid=True)
+
+    def test_late_results_cannot_be_dropped(self):
+        def change(i, record):
+            if i == 0 and record["engine"] == "mqldb":
+                record["sample"]["measured"]["late"] = 1
+        with self.assertRaisesRegex(ValueError, "unsuccessful"):
+            self.run_case(change)
+
+    def test_diagnostics_are_not_formal_acceptance(self):
+        with self.assertRaisesRegex(ValueError, "release"):
+            self.run_case(diagnostic=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

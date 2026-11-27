@@ -3,7 +3,6 @@
 use mqldb::{Database, Mode, ValueRef};
 
 #[test]
-#[ignore = "M1: implement explicit SQL transactions and the primary-key read path"]
 fn rolled_back_insert_is_invisible_to_another_connection() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
@@ -20,5 +19,386 @@ fn rolled_back_insert_is_invisible_to_another_connection() -> Result<(), Box<dyn
     assert!(reader.query_optional(sql, params)?.is_none());
     tx.rollback()?;
     assert!(reader.query_optional(sql, params)?.is_none());
+    Ok(())
+}
+
+fn one(conn: &mut mqldb::Connection, sql: &str) -> mqldb::Result<mqldb::OwnedRow> {
+    Ok(conn.query_optional(sql, &[])?.expect("expected one row"))
+}
+
+#[test]
+fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqldb::Result<()> {
+    use mqldb::{Completion, ErrorKind, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut a = db.connect()?;
+    let mut b = db.connect()?;
+    a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER, label TEXT UNIQUE, CHECK (amount >= 0))", &[])?;
+    a.execute("INSERT INTO t VALUES (1,10,'x')", &[])?;
+    a.execute("BEGIN", &[])?;
+    a.execute("SAVEPOINT s", &[])?;
+    a.execute("UPDATE t SET amount=11 WHERE id=1", &[])?;
+    a.execute("SAVEPOINT s", &[])?;
+    a.execute("UPDATE t SET amount=12, label='y' WHERE id=1", &[])?;
+    a.execute("INSERT INTO t VALUES (2,12,'z')", &[])?;
+    a.execute("CREATE TABLE ephemeral (id INTEGER PRIMARY KEY)", &[])?;
+    a.execute("RELEASE s", &[])?;
+    assert_eq!(
+        a.execute("INSERT INTO t VALUES (3,0,'y')", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UniqueViolation
+    );
+    assert_eq!(
+        a.query_optional("SELECT amount FROM t WHERE id=1", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::FailedTransaction
+    );
+    a.execute("ROLLBACK TO s", &[])?;
+    assert_eq!(
+        one(&mut a, "SELECT amount FROM t WHERE label='x'")?.values(),
+        &[Value::Integer(10)]
+    );
+    assert!(
+        a.query_optional("SELECT amount FROM t WHERE label='y'", &[])?
+            .is_none()
+    );
+    assert!(
+        a.query_optional("SELECT amount FROM t WHERE id=2", &[])?
+            .is_none()
+    );
+    a.execute("UPDATE t SET amount=13 WHERE id=1", &[])?;
+    a.execute("ROLLBACK TO s", &[])?;
+    assert_eq!(
+        one(&mut a, "SELECT amount FROM t WHERE id=1")?.values(),
+        &[Value::Integer(10)]
+    );
+    assert_eq!(
+        a.query_optional("SELECT id FROM ephemeral", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TableNotFound
+    );
+    // The target was retained after both successful restorations.
+    a.execute("ROLLBACK TO s", &[])?;
+    a.execute("COMMIT", &[])?;
+    assert_eq!(a.last_completion(), Some(Completion::Commit));
+    assert_eq!(
+        one(&mut b, "SELECT amount FROM t WHERE id=1")?.values(),
+        &[Value::Integer(10)]
+    );
+    Ok(())
+}
+
+#[test]
+fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqldb::Result<()> {
+    use mqldb::{Completion, ErrorKind, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER CHECK(n>=0))",
+        &[],
+    )?;
+    c.execute("BEGIN", &[])?;
+    c.execute("INSERT INTO t VALUES(1, 4)", &[])?;
+    assert_eq!(
+        c.execute("INSERT INTO t VALUES(2, -1)", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::CheckViolation
+    );
+    c.execute("COMMIT", &[])?;
+    assert_eq!(c.last_completion(), Some(Completion::Rollback));
+    assert_eq!(
+        one(&mut c, "SELECT COUNT(*) FROM t")?.values(),
+        &[Value::BigInt(0)]
+    );
+    let mut tx = c.transaction(Mode::ReadWrite)?;
+    tx.execute("INSERT INTO t VALUES(2, 4)", &[])?;
+    assert_eq!(
+        tx.execute("INSERT INTO t VALUES(2, 4)", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UniqueViolation
+    );
+    assert_eq!(tx.commit().unwrap_err().kind(), ErrorKind::RolledBack);
+    assert!(
+        c.query_optional("SELECT id FROM t WHERE id=2", &[])?
+            .is_none()
+    );
+    let mut reader = c.transaction(Mode::ReadOnly)?;
+    reader.execute("SAVEPOINT start", &[])?;
+    assert_eq!(
+        reader
+            .execute("INSERT INTO t VALUES(3, 0)", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ReadOnly
+    );
+    reader.execute("ROLLBACK TO start", &[])?;
+    assert_eq!(
+        reader
+            .query_optional("SELECT COUNT(*) FROM t", &[])?
+            .unwrap()
+            .values(),
+        &[Value::BigInt(0)]
+    );
+    reader.commit()?;
+    Ok(())
+}
+
+#[test]
+fn failed_multirow_autocommit_and_returning_are_atomic() -> mqldb::Result<()> {
+    use mqldb::{ErrorKind, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER CHECK(n>=0))",
+        &[],
+    )?;
+    assert_eq!(
+        c.query("INSERT INTO t VALUES(1, 5),(2,-1) RETURNING id", &[])
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::CheckViolation
+    );
+    assert_eq!(
+        one(&mut c, "SELECT COUNT(*) FROM t")?.values(),
+        &[Value::BigInt(0)]
+    );
+    assert_eq!(
+        c.execute("INSERT INTO t VALUES(1,3) RETURNING id", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    let mut result = c.query("INSERT INTO t VALUES(1, 5) RETURNING id, n", &[])?;
+    assert_eq!(
+        result.next()?.unwrap().to_owned().values(),
+        &[Value::Integer(1), Value::Integer(5)]
+    );
+    let mut reader = db.connect()?;
+    assert_eq!(
+        one(&mut reader, "SELECT n FROM t WHERE id=1")?.values(),
+        &[Value::Integer(5)]
+    );
+    result.close()?;
+    Ok(())
+}
+
+#[test]
+fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqldb::Result<()> {
+    use mqldb::{ErrorKind, WriteWait};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut a = db.connect()?;
+    let mut b = db.connect()?;
+    a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &[])?;
+    b.set_write_wait(WriteWait::NoWait);
+    {
+        let mut tx = a.transaction(Mode::ReadWrite)?;
+        tx.execute("INSERT INTO t VALUES (1)", &[])?;
+        assert_eq!(
+            b.execute("INSERT INTO t VALUES (2)", &[])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Busy
+        );
+    }
+    assert!(
+        b.query_optional("SELECT id FROM t WHERE id=1", &[])?
+            .is_none()
+    );
+    b.execute("INSERT INTO t VALUES (2)", &[])?;
+    let mut calls = 0;
+    let error = a
+        .with_transaction(Mode::ReadWrite, |tx| {
+            calls += 1;
+            tx.execute("INSERT INTO t VALUES (3)", &[])?;
+            tx.execute("INSERT INTO t VALUES (2)", &[])?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(error.kind(), ErrorKind::UniqueViolation);
+    assert!(
+        b.query_optional("SELECT id FROM t WHERE id=3", &[])?
+            .is_none()
+    );
+    assert!(db.stats().rolled_back_writes >= 2);
+    Ok(())
+}
+
+#[test]
+fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
+    use mqldb::Value;
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER)",
+        &[],
+    )?;
+    c.execute("INSERT INTO counter VALUES (1,0)", &[])?;
+    let barrier = Arc::new(Barrier::new(4));
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let db = db.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || -> mqldb::Result<()> {
+                let mut c = db.connect()?;
+                let read = c.prepare("SELECT n FROM counter WHERE id=1")?;
+                let write = c.prepare("UPDATE counter SET n=$1 WHERE id=1")?;
+                barrier.wait();
+                for _ in 0..3 {
+                    c.with_transaction(Mode::ReadWrite, |tx| {
+                        let value = tx.query_optional(&read, &[])?.unwrap();
+                        let Some(ValueRef::Integer(n)) = value.get(0) else {
+                            panic!("expected integer");
+                        };
+                        tx.execute(&write, &[ValueRef::Integer(n + 1)])?;
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap()?;
+    }
+    assert_eq!(
+        one(&mut c, "SELECT n FROM counter WHERE id=1")?.values(),
+        &[Value::Integer(12)]
+    );
+    Ok(())
+}
+
+#[test]
+fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mqldb::Result<()> {
+    use mqldb::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER UNIQUE)",
+        &[],
+    )?;
+    c.execute("INSERT INTO t VALUES (1,10)", &[])?;
+    c.execute("BEGIN", &[])?;
+    c.execute("SAVEPOINT a", &[])?;
+    c.execute("SAVEPOINT b", &[])?;
+    c.execute("UPDATE t SET n=20 WHERE id=1", &[])?;
+    c.execute("SAVEPOINT c", &[])?;
+    c.execute("UPDATE t SET n=30 WHERE id=1", &[])?;
+    c.execute("RELEASE b", &[])?;
+    c.execute("ROLLBACK TO a", &[])?;
+    assert_eq!(
+        one(&mut c, "SELECT n FROM t WHERE id=1")?.values(),
+        &[Value::Integer(10)]
+    );
+    assert!(
+        c.query_optional("SELECT id FROM t WHERE n=20", &[])?
+            .is_none()
+    );
+    assert!(
+        c.query_optional("SELECT id FROM t WHERE n=30", &[])?
+            .is_none()
+    );
+    c.execute("COMMIT", &[])?;
+    Ok(())
+}
+
+#[test]
+fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqldb::Result<()> {
+    use mqldb::{DatabaseOptions, ErrorKind, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = DatabaseOptions::default();
+    options.undo_memory_limit = 1024;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)", &[])?;
+    let payload = "x".repeat(2_048);
+    c.execute("INSERT INTO t VALUES(1,$1)", &[ValueRef::Text(&payload)])?;
+    let mut tx = c.transaction(Mode::ReadWrite)?;
+    tx.execute("SAVEPOINT s", &[])?;
+    assert_eq!(
+        tx.execute("UPDATE t SET value='x' WHERE id=1", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    tx.execute("ROLLBACK TO s", &[])?;
+    assert_eq!(
+        tx.query_optional("SELECT value FROM t WHERE id=1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text(payload)]
+    );
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqldb::Result<()> {
+    use mqldb::Value;
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut setup = db.connect()?;
+    setup.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
+    setup.execute("INSERT INTO t VALUES(1,0)", &[])?;
+    drop(setup);
+
+    let mut reader = db.connect()?;
+    let reader_id = reader.id();
+    let stmt = reader.prepare("SELECT n FROM t WHERE id=1")?;
+    let mut old = reader.transaction(Mode::ReadOnly)?;
+    assert_eq!(db.stats().oldest_read_connection, Some(reader_id));
+    assert_eq!(db.stats().active_readers, 1);
+    let (send, received) = mpsc::channel();
+    let writer = db.clone();
+    let handle = std::thread::spawn(move || -> mqldb::Result<()> {
+        let mut c = writer.connect()?;
+        let update = c.prepare("UPDATE t SET n=n+1 WHERE id=1")?;
+        for n in 1..=32 {
+            c.execute(&update, &[])?;
+            send.send(n).unwrap();
+        }
+        Ok(())
+    });
+    let mut fresh = db.connect()?;
+    let fresh_stmt = fresh.prepare("SELECT n FROM t WHERE id=1")?;
+    let mut previous = 0;
+    for n in received {
+        let row = fresh.query_optional(&fresh_stmt, &[])?.unwrap();
+        let Some(Value::Integer(actual)) = row.values().first() else {
+            panic!("expected integer");
+        };
+        assert!(*actual >= n && *actual >= previous);
+        previous = *actual;
+    }
+    handle.join().unwrap()?;
+    assert_eq!(
+        old.query_optional(&stmt, &[])?.unwrap().values(),
+        &[Value::Integer(0)]
+    );
+    old.commit()?;
+    assert_eq!(db.stats().active_readers, 0);
+    assert_eq!(
+        reader.query_optional(&stmt, &[])?.unwrap().values(),
+        &[Value::Integer(32)]
+    );
+    let mut cursor = reader.query(&stmt, &[])?;
+    assert_eq!(db.stats().active_readers, 1);
+    assert!(cursor.next()?.is_some());
+    assert!(cursor.next()?.is_none());
+    assert_eq!(db.stats().active_readers, 0);
+    cursor.close()?;
     Ok(())
 }

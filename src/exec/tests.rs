@@ -1,11 +1,11 @@
 use super::*;
-use crate::ErrorKind;
 
 #[test]
-fn an_unavailable_cursor_is_distinct_from_end_of_results() {
-    let mut cursor = Cursor;
-    assert!(matches!(
-        cursor.next(None),
-        Err(error) if error.kind() == ErrorKind::NotImplemented
-    ));
+fn buffered_rows_preserve_null_and_empty_results() -> Result<()> {
+    let mut cursor = Cursor::buffered(vec![vec![Value::Null]], StatementStats::default());
+    assert!(cursor.advance(None)?);
+    assert_eq!(cursor.row().values().next(), Some(crate::ValueRef::Null));
+    assert!(!cursor.advance(None)?);
+    assert!(!cursor.advance(None)?);
+    Ok(())
 }

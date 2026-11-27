@@ -1,17 +1,472 @@
-//! Name and object resolution against the calling transaction's catalog.
+//! Transaction-scoped logical catalog, independent of native page identities.
 
+use std::{collections::HashSet, ops::Bound, sync::Arc};
+
+use serde::{Deserialize, Serialize};
+
+use crate::expr::Expr;
+use crate::storage::{CATALOG_VERSION, NEXT_OBJECT_ID, PhysicalTable, codec::prefix_successor};
 use crate::txn::TxnView;
+use crate::types::SqlType;
+use crate::{Error, ErrorKind, Result};
 
-/// A catalog lookup must use the same snapshot as the statement's data reads.
+const TABLE_NAME: u8 = 0;
+const TABLE_ID: u8 = 1;
+const INDEX_NAME: u8 = 2;
+const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Column {
+    pub(crate) name: String,
+    pub(crate) ty: SqlType,
+    pub(crate) nullable: bool,
+    pub(crate) default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Index {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) columns: Vec<usize>,
+    pub(crate) unique: bool,
+    pub(crate) primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ForeignKey {
+    pub(crate) child_columns: Vec<usize>,
+    pub(crate) parent_table: u64,
+    pub(crate) parent_columns: Vec<usize>,
+    pub(crate) child_index: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Table {
+    pub(crate) id: u64,
+    pub(crate) name: String,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) primary: Index,
+    pub(crate) indexes: Vec<Index>,
+    pub(crate) checks: Vec<Expr>,
+    pub(crate) foreign_keys: Vec<ForeignKey>,
+    pub(crate) types: Vec<SqlType>,
+}
+
+impl Table {
+    pub(crate) fn column(&self, name: &str) -> Result<usize> {
+        self.columns
+            .iter()
+            .position(|column| column.name == name)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::ColumnNotFound,
+                    format!("column {name:?} does not exist"),
+                )
+            })
+    }
+
+    pub(crate) fn all_indexes(&self) -> impl Iterator<Item = &Index> {
+        std::iter::once(&self.primary).chain(self.indexes.iter())
+    }
+}
+
+fn corrupt(message: &str) -> Error {
+    Error::new(ErrorKind::Corrupt, message)
+}
+
+fn encode_name(kind: u8, name: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(1 + name.len());
+    key.push(kind);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+fn id_key(id: u64) -> [u8; 9] {
+    let mut key = [0; 9];
+    key[0] = TABLE_ID;
+    key[1..].copy_from_slice(&id.to_be_bytes());
+    key
+}
+
+fn decode_id(bytes: &[u8]) -> Result<u64> {
+    Ok(u64::from_be_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| corrupt("invalid catalog ID"))?,
+    ))
+}
+
+fn decode_table(bytes: &[u8]) -> Result<Table> {
+    if bytes.len() > MAX_DESCRIPTOR_BYTES {
+        return Err(corrupt("invalid catalog descriptor size"));
+    }
+    // The logical format owns these serialized types; changing their layout requires a migration.
+    let (table, remainder) = postcard::take_from_bytes::<Table>(bytes)
+        .map_err(|_| corrupt("malformed catalog descriptor"))?;
+    if !remainder.is_empty() {
+        return Err(corrupt("trailing bytes in catalog descriptor"));
+    }
+    validate_table(&table)?;
+    Ok(table)
+}
+
+fn validate_table(table: &Table) -> Result<()> {
+    let count = table.columns.len();
+    if table.id == 0
+        || count == 0
+        || count > 1024
+        || table.types.len() != count
+        || table
+            .columns
+            .iter()
+            .map(|c| c.ty)
+            .ne(table.types.iter().copied())
+        || !table.primary.primary
+        || !table.primary.unique
+    {
+        return Err(corrupt("invalid table descriptor"));
+    }
+    let mut names = HashSet::new();
+    if !table
+        .columns
+        .iter()
+        .all(|column| names.insert(&column.name))
+    {
+        return Err(corrupt("duplicate column in catalog"));
+    }
+    let mut ids = HashSet::new();
+    for index in table.all_indexes() {
+        let mut columns = HashSet::new();
+        if index.id == 0
+            || !ids.insert(index.id)
+            || index.columns.is_empty()
+            || !index
+                .columns
+                .iter()
+                .all(|i| *i < count && columns.insert(*i))
+        {
+            return Err(corrupt("invalid index descriptor"));
+        }
+    }
+    if table
+        .primary
+        .columns
+        .iter()
+        .any(|i| table.columns[*i].nullable)
+    {
+        return Err(corrupt("nullable primary key in catalog"));
+    }
+    for fk in &table.foreign_keys {
+        if fk.child_columns.is_empty()
+            || fk.child_columns.len() != fk.parent_columns.len()
+            || fk.child_columns.iter().any(|i| *i >= count)
+            || !table.all_indexes().any(|index| {
+                index.id == fk.child_index && index.columns.starts_with(&fk.child_columns)
+            })
+        {
+            return Err(corrupt("invalid foreign key descriptor"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct CatalogView<'txn> {
-    _txn: &'txn TxnView,
+    txn: &'txn TxnView,
 }
 
 impl<'txn> CatalogView<'txn> {
     pub(crate) fn new(txn: &'txn TxnView) -> Self {
-        Self { _txn: txn }
+        Self { txn }
+    }
+
+    pub(crate) fn version(&self) -> Result<u64> {
+        self.txn
+            .with_value(PhysicalTable::Meta, CATALOG_VERSION, |value| {
+                decode_id(value.ok_or_else(|| corrupt("missing catalog version"))?)
+            })
+    }
+
+    pub(crate) fn table_optional(&self, name: &str) -> Result<Option<Arc<Table>>> {
+        let id = self.txn.with_value(
+            PhysicalTable::Catalog,
+            &encode_name(TABLE_NAME, name),
+            |value| value.map(decode_id).transpose(),
+        )?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let table = self.by_id(id)?;
+        if table.name != name {
+            return Err(corrupt("table name and descriptor do not agree"));
+        }
+        Ok(Some(table))
+    }
+
+    pub(crate) fn table(&self, name: &str) -> Result<Arc<Table>> {
+        self.table_optional(name)?.ok_or_else(|| {
+            Error::new(
+                ErrorKind::TableNotFound,
+                format!("table {name:?} does not exist"),
+            )
+        })
+    }
+
+    pub(crate) fn by_id(&self, id: u64) -> Result<Arc<Table>> {
+        let table = self
+            .txn
+            .with_value(PhysicalTable::Catalog, &id_key(id), |value| {
+                decode_table(value.ok_or_else(|| corrupt("missing table descriptor"))?)
+            })?;
+        if table.id != id {
+            return Err(corrupt("table ID and descriptor do not agree"));
+        }
+        Ok(Arc::new(table))
+    }
+
+    pub(crate) fn tables(&self) -> Result<Vec<Arc<Table>>> {
+        let mut tables = Vec::new();
+        let mut bytes_seen = 0usize;
+        self.txn.visit(
+            PhysicalTable::Catalog,
+            (
+                Bound::Included(&[TABLE_ID][..]),
+                Bound::Excluded(&[TABLE_ID + 1][..]),
+            ),
+            false,
+            |key, value| {
+                bytes_seen = bytes_seen
+                    .saturating_add(key.len())
+                    .saturating_add(value.len());
+                if bytes_seen > self.txn.statement_limit() {
+                    return Err(Error::new(
+                        ErrorKind::ResourceLimit,
+                        "catalog exceeds statement budget",
+                    ));
+                }
+                let table = decode_table(value)?;
+                if key != id_key(table.id) {
+                    return Err(corrupt("table ID and descriptor do not agree"));
+                }
+                tables.push(Arc::new(table));
+                Ok(true)
+            },
+        )?;
+        Ok(tables)
+    }
+
+    pub(crate) fn index_exists(&self, name: &str) -> Result<bool> {
+        self.txn.with_value(
+            PhysicalTable::Catalog,
+            &encode_name(INDEX_NAME, name),
+            |value| Ok(value.is_some()),
+        )
+    }
+}
+
+pub(crate) fn allocate_id(txn: &mut TxnView) -> Result<u64> {
+    let id = txn.with_value(PhysicalTable::Meta, NEXT_OBJECT_ID, |value| {
+        decode_id(value.ok_or_else(|| corrupt("missing object allocator"))?)
+    })?;
+    let next = id
+        .checked_add(1)
+        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "object IDs exhausted"))?;
+    txn.put(PhysicalTable::Meta, NEXT_OBJECT_ID, &next.to_be_bytes())?;
+    Ok(id)
+}
+
+pub(crate) fn advance_version(txn: &mut TxnView) -> Result<()> {
+    let current = CatalogView::new(txn).version()?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "catalog versions exhausted"))?;
+    txn.put(PhysicalTable::Meta, CATALOG_VERSION, &next.to_be_bytes())?;
+    txn.catalog_changed();
+    Ok(())
+}
+
+pub(crate) fn store_table(txn: &mut TxnView, table: &Table) -> Result<()> {
+    validate_table(table)?;
+    let value = postcard::to_allocvec(table)
+        .map_err(|err| Error::caused_by(ErrorKind::ResourceLimit, err))?;
+    if value.len() > MAX_DESCRIPTOR_BYTES {
+        return Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "table descriptor exceeds 1 MiB",
+        ));
+    }
+    txn.put(PhysicalTable::Catalog, &id_key(table.id), &value)
+}
+
+pub(crate) fn create_table(txn: &mut TxnView, table: &Table) -> Result<()> {
+    if CatalogView::new(txn).table_optional(&table.name)?.is_some()
+        || CatalogView::new(txn).index_exists(&table.name)?
+    {
+        return Err(Error::new(
+            ErrorKind::DuplicateObject,
+            format!("table {:?} already exists", table.name),
+        ));
+    }
+    for index in table.all_indexes() {
+        if index.name == table.name {
+            return Err(Error::new(
+                ErrorKind::DuplicateObject,
+                "index name matches its table",
+            ));
+        }
+        add_index_name(txn, table.id, index)?;
+    }
+    txn.put(
+        PhysicalTable::Catalog,
+        &encode_name(TABLE_NAME, &table.name),
+        &table.id.to_be_bytes(),
+    )?;
+    store_table(txn, table)?;
+    advance_version(txn)
+}
+
+pub(crate) fn add_index_name(txn: &mut TxnView, table_id: u64, index: &Index) -> Result<()> {
+    let key = encode_name(INDEX_NAME, &index.name);
+    if CatalogView::new(txn).index_exists(&index.name)?
+        || CatalogView::new(txn).table_optional(&index.name)?.is_some()
+    {
+        return Err(Error::new(
+            ErrorKind::DuplicateObject,
+            format!("index {:?} already exists", index.name),
+        ));
+    }
+    let mut value = table_id.to_be_bytes().to_vec();
+    value.extend_from_slice(&index.id.to_be_bytes());
+    txn.put(PhysicalTable::Catalog, &key, &value)
+}
+
+pub(crate) fn drop_table(txn: &mut TxnView, table: &Table) -> Result<()> {
+    for index in table.all_indexes() {
+        txn.delete(
+            PhysicalTable::Catalog,
+            &encode_name(INDEX_NAME, &index.name),
+        )?;
+        // Primary entries live in mq_rows; secondary query and uniqueness entries are separate.
+        delete_prefix(txn, PhysicalTable::Indexes, &index.id.to_be_bytes())?;
+        delete_prefix(txn, PhysicalTable::Unique, &index.id.to_be_bytes())?;
+    }
+    delete_prefix(txn, PhysicalTable::Rows, &table.id.to_be_bytes())?;
+    txn.delete(
+        PhysicalTable::Catalog,
+        &encode_name(TABLE_NAME, &table.name),
+    )?;
+    txn.delete(PhysicalTable::Catalog, &id_key(table.id))?;
+    advance_version(txn)
+}
+
+/// Bound each deletion batch and release the native scan before mutating its table.
+fn delete_prefix(txn: &mut TxnView, table: PhysicalTable, prefix: &[u8]) -> Result<()> {
+    let upper = prefix_successor(prefix);
+    loop {
+        let mut keys = Vec::new();
+        let mut size = 0usize;
+        let limit = txn.statement_limit();
+        txn.visit(
+            table,
+            (
+                Bound::Included(prefix),
+                upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+            ),
+            false,
+            |key, _| {
+                let next = size.saturating_add(key.len() + size_of::<Vec<u8>>());
+                if next > limit {
+                    if keys.is_empty() {
+                        return Err(Error::new(
+                            ErrorKind::ResourceLimit,
+                            "key exceeds statement budget",
+                        ));
+                    }
+                    return Ok(false);
+                }
+                size = next;
+                keys.push(key.to_vec());
+                Ok(keys.len() < 256)
+            },
+        )?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        for key in keys {
+            txn.delete(table, &key)?;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Validate both directions of the name and object-ID maps and their references.
+pub(crate) fn verified_tables(txn: &TxnView) -> Result<Vec<Arc<Table>>> {
+    let view = CatalogView::new(txn);
+    let tables = view.tables()?;
+    let mut by_id = std::collections::HashMap::new();
+    let mut object_ids = HashSet::new();
+    let mut relation_names = HashSet::new();
+    let mut expected = std::collections::HashMap::new();
+    for table in &tables {
+        if !object_ids.insert(table.id) || !relation_names.insert(table.name.as_str()) {
+            return Err(corrupt("duplicate logical object"));
+        }
+        by_id.insert(table.id, table.as_ref());
+        expected.insert(
+            encode_name(TABLE_NAME, &table.name),
+            Some(table.id.to_be_bytes().to_vec()),
+        );
+        expected.insert(id_key(table.id).to_vec(), None);
+        for index in table.all_indexes() {
+            if !object_ids.insert(index.id) || !relation_names.insert(index.name.as_str()) {
+                return Err(corrupt("duplicate index object"));
+            }
+            let mut id = table.id.to_be_bytes().to_vec();
+            id.extend_from_slice(&index.id.to_be_bytes());
+            expected.insert(encode_name(INDEX_NAME, &index.name), Some(id));
+        }
+    }
+    let allocator = txn.with_value(PhysicalTable::Meta, NEXT_OBJECT_ID, |value| {
+        decode_id(value.ok_or_else(|| corrupt("missing object allocator"))?)
+    })?;
+    if object_ids.iter().any(|id| *id >= allocator) {
+        return Err(corrupt("object allocator is behind the catalog"));
+    }
+    for table in &tables {
+        for fk in &table.foreign_keys {
+            let parent = by_id
+                .get(&fk.parent_table)
+                .ok_or_else(|| corrupt("foreign key parent does not exist"))?;
+            if fk.parent_table == table.id
+                || fk.parent_columns != parent.primary.columns
+                || fk
+                    .child_columns
+                    .iter()
+                    .zip(&fk.parent_columns)
+                    .any(|(a, b)| table.types[*a] != parent.types[*b])
+            {
+                return Err(corrupt(
+                    "foreign key target does not match the parent primary key",
+                ));
+            }
+        }
+    }
+    txn.visit(
+        PhysicalTable::Catalog,
+        (Bound::Unbounded, Bound::Unbounded),
+        false,
+        |key, value| {
+            match expected.remove(key) {
+                Some(Some(expected)) if value == expected => {}
+                Some(None) => {}
+                _ => return Err(corrupt("catalog key has no matching descriptor or mapping")),
+            }
+            Ok(true)
+        },
+    )?;
+    if !expected.is_empty() {
+        return Err(corrupt("catalog is missing a name or ID mapping"));
+    }
+    Ok(tables)
+}

@@ -1,36 +1,239 @@
 //! Execute physical plans in the active transaction and lend one row at a time.
 
-use crate::{
-    Error, Result,
-    plan::PhysicalPlan,
-    txn::TxnView,
-    types::{Params, RowRef},
-};
+mod mutate;
+mod query;
+mod scan;
+mod verify;
+
+pub use verify::IntegrityReport;
+pub(crate) use verify::verify;
+
+use std::sync::Arc;
+
+use crate::plan::PhysicalPlan;
+use crate::txn::TxnView;
+use crate::{Error, ErrorKind, Params, Result, RowRef, Value};
+use query::QueryStream;
+
+/// Logical data operations performed by a statement, excluding catalog probes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatementStats {
+    pub row_gets: u64,
+    pub unique_gets: u64,
+    pub row_scans: u64,
+    pub index_scans: u64,
+    pub row_visits: u64,
+    pub index_visits: u64,
+    pub row_writes: u64,
+    pub index_writes: u64,
+    pub unique_writes: u64,
+}
 
 pub(crate) fn execute(
-    _plan: &PhysicalPlan,
-    _params: Params<'_>,
-    _txn: &mut TxnView,
-) -> Result<u64> {
-    Err(Error::not_implemented("statement execution"))
+    plan: &PhysicalPlan,
+    params: Params<'_>,
+    txn: &mut TxnView,
+) -> Result<(u64, StatementStats)> {
+    let mutation = mutate::run(plan, params, txn)?;
+    Ok((mutation.affected, mutation.stats))
 }
 
 pub(crate) fn query(
-    _plan: &PhysicalPlan,
-    _params: Params<'_>,
-    _txn: &mut TxnView,
+    plan: Arc<PhysicalPlan>,
+    params: Params<'_>,
+    txn: &mut TxnView,
 ) -> Result<Cursor> {
-    Err(Error::not_implemented("query execution"))
+    let cursor = match plan.as_ref() {
+        PhysicalPlan::Explain(description) => Cursor::buffered(
+            vec![vec![Value::Text(description.clone())]],
+            StatementStats::default(),
+        ),
+        PhysicalPlan::Select {
+            statement,
+            access,
+            sort,
+        } => {
+            let (offset, limit) = query::limits(statement, params)?;
+            if *sort
+                || !statement.aggregates.is_empty()
+                || !statement.group.is_empty()
+                || statement.having.is_some()
+            {
+                let mut stats = StatementStats::default();
+                let rows = query::materialize(
+                    statement,
+                    access,
+                    txn,
+                    params,
+                    *sort,
+                    (offset, limit),
+                    &mut stats,
+                )?;
+                Cursor::buffered(rows, stats)
+            } else if statement.sources.len() == 1
+                && matches!(
+                    access[0].path,
+                    crate::plan::AccessPath::PrimaryPoint | crate::plan::AccessPath::UniquePoint(_)
+                )
+            {
+                let mut stats = StatementStats::default();
+                let row = query::single_point(
+                    statement, &access[0], txn, params, offset, limit, &mut stats,
+                )?;
+                Cursor {
+                    state: CursorState::Single(row),
+                    current: Vec::new(),
+                    stats,
+                }
+            } else if statement.sources.len() == 1 {
+                let mut stats = StatementStats::default();
+                if let Some(rows) = query::short_range(
+                    statement, &access[0], txn, params, offset, limit, &mut stats,
+                )? {
+                    Cursor {
+                        state: CursorState::Flat {
+                            values: rows,
+                            width: statement.projection.len(),
+                            next: 0,
+                        },
+                        current: Vec::new(),
+                        stats,
+                    }
+                } else {
+                    Cursor {
+                        state: CursorState::Stream(Box::new(QueryStream::new(
+                            plan, params, offset, limit,
+                        ))),
+                        current: Vec::new(),
+                        stats,
+                    }
+                }
+            } else {
+                Cursor {
+                    state: CursorState::Stream(Box::new(QueryStream::new(
+                        plan, params, offset, limit,
+                    ))),
+                    current: Vec::new(),
+                    stats: StatementStats::default(),
+                }
+            }
+        }
+        _ => {
+            let mutation = mutate::run(&plan, params, txn)?;
+            Cursor::buffered(mutation.returning, mutation.stats)
+        }
+    };
+    Ok(cursor)
 }
 
-/// Public Rows owns the cursor and supplies the transaction when stepping a
-/// stream. A buffered RETURNING result can be stepped after its transaction ends.
-pub(crate) struct Cursor;
+pub(crate) struct Cursor {
+    state: CursorState,
+    current: Vec<Value>,
+    stats: StatementStats,
+}
+
+enum CursorState {
+    Flat {
+        values: Vec<Value>,
+        width: usize,
+        next: usize,
+    },
+    Single(Option<Vec<Value>>),
+    Stream(Box<QueryStream>),
+    Buffered(std::vec::IntoIter<Vec<Value>>),
+    Finished,
+}
 
 impl Cursor {
-    pub(crate) fn next(&mut self, _txn: Option<&mut TxnView>) -> Result<Option<RowRef<'_>>> {
-        Err(Error::not_implemented("cursor advancement"))
+    fn buffered(rows: Vec<Vec<Value>>, stats: StatementStats) -> Self {
+        Self {
+            state: CursorState::Buffered(rows.into_iter()),
+            current: Vec::new(),
+            stats,
+        }
     }
+
+    pub(crate) fn advance(&mut self, txn: Option<&TxnView>) -> Result<bool> {
+        let result = match &mut self.state {
+            CursorState::Stream(stream) => stream.advance(
+                txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
+                &mut self.stats,
+                &mut self.current,
+            ),
+            CursorState::Flat {
+                values,
+                width,
+                next,
+            } => {
+                if *next < values.len() {
+                    *next += *width;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            CursorState::Single(row) => {
+                if let Some(row) = row.take() {
+                    self.current = row;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            CursorState::Buffered(rows) => {
+                if let Some(row) = rows.next() {
+                    self.current = row;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            CursorState::Finished => Ok(false),
+        };
+        if !matches!(result, Ok(true)) {
+            self.finish();
+        }
+        result
+    }
+
+    pub(crate) fn row(&self) -> RowRef<'_> {
+        match &self.state {
+            CursorState::Flat {
+                values,
+                width,
+                next,
+            } => RowRef::from(&values[*next - *width..*next]),
+            _ => RowRef::from(self.current.as_slice()),
+        }
+    }
+
+    pub(crate) fn stats(&self) -> StatementStats {
+        self.stats
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.state = CursorState::Finished;
+        self.current.clear();
+    }
+}
+
+fn budget(size: usize, limit: usize) -> Result<()> {
+    if size > limit {
+        Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "statement memory budget exceeded",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn row_size(row: &[Value]) -> Result<usize> {
+    row.iter().try_fold(0usize, |total, value| {
+        total
+            .checked_add(value.owned_size())
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))
+    })
 }
 
 #[cfg(test)]

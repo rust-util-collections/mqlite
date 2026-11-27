@@ -1,15 +1,55 @@
 use super::*;
-use crate::ErrorKind;
+use crate::{ErrorKind, ValueRef};
 
 #[test]
-fn a_parsed_statement_exposes_its_required_access() {
-    for mode in [Mode::ReadOnly, Mode::ReadWrite] {
-        assert_eq!(ParsedStatement { access: mode }.access_mode(), mode);
-    }
+fn classifies_before_writer_admission_and_checks_parameter_shape() {
+    let select = parse("SELECT $1, '$9'").unwrap();
+    assert!(matches!(
+        select.class(),
+        StatementClass::Data {
+            mode: Mode::ReadOnly,
+            returns_rows: true
+        }
+    ));
+    assert!(select.check_parameters(&[ValueRef::Integer(1)]).is_ok());
+    assert_eq!(
+        select.check_parameters(&[]).unwrap_err().kind(),
+        ErrorKind::InvalidParameter
+    );
+    assert!(matches!(
+        parse("INSERT INTO t VALUES ($1) RETURNING id")
+            .unwrap()
+            .class(),
+        StatementClass::Data {
+            mode: Mode::ReadWrite,
+            returns_rows: true
+        }
+    ));
+    assert!(matches!(
+        parse("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
+            .unwrap()
+            .class(),
+        StatementClass::Control(Control::Begin(Mode::ReadOnly))
+    ));
+    assert!(
+        matches!(parse("ROLLBACK TO s").unwrap().class(), StatementClass::Control(Control::RollbackTo(name)) if name == "s")
+    );
 }
 
 #[test]
-fn the_parser_reports_unavailable_instead_of_accepting_sql() {
-    let error = parse("SELECT 1").unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::NotImplemented);
+fn rejects_unsupported_modes_and_multiple_statements() {
+    assert_eq!(
+        parse("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotImplemented
+    );
+    assert_eq!(
+        parse("SELECT 1; DELETE FROM t").unwrap_err().kind(),
+        ErrorKind::Syntax
+    );
+    assert_eq!(
+        parse("SELECT $0").unwrap_err().kind(),
+        ErrorKind::InvalidParameter
+    );
 }

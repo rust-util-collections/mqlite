@@ -3,10 +3,12 @@
 use std::{path::Path, sync::Arc};
 
 use crate::{
-    Result,
+    BackupError, ErrorKind, IntegrityReport, Result,
     session::Connection,
     storage::{DatabaseOptions, Store},
-    txn::{Admission, Mode, TxnView},
+    txn::{
+        Admission, CancellationToken, ConnectionPermit, DatabaseStats, Mode, TxnView, WriteWait,
+    },
 };
 
 /// The file and writer admission point shared by this database's connections.
@@ -17,23 +19,27 @@ pub struct Database(Arc<DatabaseInner>);
 struct DatabaseInner {
     store: Store,
     admission: Admission,
+    options: DatabaseOptions,
 }
 
 impl Database {
     /// Create a new database at a path that does not already exist.
     pub fn create_new(path: &Path, options: DatabaseOptions) -> Result<Self> {
-        Store::create_new(path, options).map(Self::from_store)
+        let store = Store::create_new(path, &options)?;
+        Ok(Self::from_store(store, options))
     }
 
     /// Open an existing mqldb file.
     pub fn open(path: &Path, options: DatabaseOptions) -> Result<Self> {
-        Store::open(path, options).map(Self::from_store)
+        let store = Store::open(path, &options)?;
+        Ok(Self::from_store(store, options))
     }
 
-    fn from_store(store: Store) -> Self {
+    fn from_store(store: Store, options: DatabaseOptions) -> Self {
         Self(Arc::new(DatabaseInner {
             store,
             admission: Admission::default(),
+            options,
         }))
     }
 
@@ -42,13 +48,109 @@ impl Database {
         Connection::open(self.clone())
     }
 
-    /// Close the shared database once its sessions and transactions have drained.
+    /// Close the shared database after all its sessions and transactions have drained.
     pub fn close(&self) -> Result<()> {
-        self.0.store.close()
+        self.0.admission.start_close()?;
+        let result = self.0.store.close();
+        self.0.admission.finish_close();
+        result
     }
 
-    pub(crate) fn begin(&self, mode: Mode) -> Result<TxnView> {
-        TxnView::begin(&self.0.store, &self.0.admission, mode)
+    /// Take a snapshot of lifecycle and contention metrics.
+    pub fn stats(&self) -> DatabaseStats {
+        self.0.admission.stats()
+    }
+
+    /// Verify logical catalog, row, primary key, secondary index and constraint consistency.
+    pub fn check_integrity(&self) -> Result<IntegrityReport> {
+        let mut tx = self.begin(Mode::ReadOnly, WriteWait::NoWait, None, None)?;
+        match crate::exec::verify(&tx) {
+            Ok(report) => {
+                tx.commit()?;
+                Ok(report)
+            }
+            Err(error) => {
+                let error = tx.fail(error);
+                Err(error.after_rollback(tx.rollback()))
+            }
+        }
+    }
+
+    /// Return the current database file size in bytes.
+    pub fn file_size(&self) -> Result<u64> {
+        self.0.store.file_size()
+    }
+
+    /// Publish a cold, verified file copy. Active connections cause InUse.
+    pub fn backup(&self, destination: &Path) -> std::result::Result<(), BackupError> {
+        self.backup_with_wait(destination, WriteWait::NoWait)
+    }
+
+    /// Stop admission and wait for the source's connections to drain before copying.
+    pub fn backup_with_wait(
+        &self,
+        destination: &Path,
+        wait: WriteWait,
+    ) -> std::result::Result<(), BackupError> {
+        let permit = self.0.admission.maintenance(wait).map_err(|error| {
+            let available = self.0.store.is_open()
+                && !matches!(error.kind(), ErrorKind::Closed | ErrorKind::Storage);
+            BackupError::before_close(error, available)
+        })?;
+        let result = self.0.store.cold_copy(&self.0.options, |source| {
+            crate::storage::backup::backup_file(source, destination)
+        });
+        permit.resume(self.0.store.is_open());
+        result.finish()
+    }
+
+    /// Verify a cold backup on a work copy and publish it to a fresh path.
+    pub fn restore(backup: &Path, target: &Path, options: DatabaseOptions) -> Result<Self> {
+        let file = crate::storage::backup::restore_file(backup, target)?;
+        let mut verification_options = options.clone();
+        verification_options.check_integrity_on_open = true;
+        let work = Self::open(file.path(), verification_options)?;
+        work.check_integrity()?;
+        work.close()?;
+        let published = crate::storage::backup::publish_restored(file, target)?;
+        Self::open(&published, options)
+    }
+
+    /// Compact the native file after the last connection has been released.
+    pub fn compact(&self) -> Result<bool> {
+        let permit = self.0.admission.maintenance(WriteWait::NoWait)?;
+        let result = self.0.store.compact();
+        permit.resume(result.is_ok());
+        result
+    }
+
+    pub(crate) fn register(&self) -> Result<ConnectionPermit> {
+        self.0.admission.register_connection()
+    }
+
+    pub(crate) fn default_wait(&self) -> WriteWait {
+        self.0.options.write_wait
+    }
+
+    pub(crate) fn begin(
+        &self,
+        mode: Mode,
+        wait: WriteWait,
+        cancellation: Option<&CancellationToken>,
+        connection: Option<&ConnectionPermit>,
+    ) -> Result<TxnView> {
+        TxnView::begin(
+            &self.0.store,
+            &self.0.admission,
+            mode,
+            wait,
+            cancellation,
+            (
+                self.0.options.statement_memory_limit,
+                self.0.options.undo_memory_limit,
+            ),
+            connection,
+        )
     }
 }
 

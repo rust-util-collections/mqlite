@@ -1,0 +1,480 @@
+use sqlparser::ast;
+
+use crate::catalog::Column;
+use crate::expr::{Binary, Expr, ExprKind, Is, Unary};
+use crate::types::SqlType;
+use crate::{Error, ErrorKind, Params, Result, Value, sql};
+
+#[derive(Debug, Clone)]
+pub(super) struct ScopedColumn {
+    name: String,
+    qualifier: String,
+    ty: SqlType,
+}
+
+#[derive(Default)]
+pub(super) struct Scope {
+    columns: Vec<ScopedColumn>,
+}
+
+impl Scope {
+    pub(super) fn add(&mut self, name: &str, columns: &[Column]) {
+        self.columns
+            .extend(columns.iter().map(|column| ScopedColumn {
+                name: column.name.clone(),
+                qualifier: name.to_owned(),
+                ty: column.ty,
+            }));
+    }
+
+    fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<Expr> {
+        let mut columns = self.columns.iter().enumerate().filter(|(_, column)| {
+            column.name == name && qualifier.is_none_or(|q| column.qualifier == q)
+        });
+        let (index, column) = columns.next().ok_or_else(|| {
+            Error::new(
+                ErrorKind::ColumnNotFound,
+                format!("column {name:?} does not exist"),
+            )
+        })?;
+        if columns.next().is_some() {
+            return Err(Error::new(
+                ErrorKind::AmbiguousColumn,
+                format!("column {name:?} is ambiguous"),
+            ));
+        }
+        Ok(Expr::column(index, column.ty))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct Projection {
+    pub(crate) name: String,
+    pub(crate) expr: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Aggregate {
+    Count(Option<Expr>),
+    Sum(Expr),
+}
+
+pub(super) struct Binder<'a> {
+    scope: &'a Scope,
+    params: Params<'a>,
+    pub(super) aggregates: Vec<Aggregate>,
+    allow_aggregate: bool,
+}
+
+impl<'a> Binder<'a> {
+    pub(super) fn new(scope: &'a Scope, params: Params<'a>) -> Self {
+        Self {
+            scope,
+            params,
+            aggregates: Vec::new(),
+            allow_aggregate: false,
+        }
+    }
+
+    pub(super) fn allow_aggregates(&mut self, allow: bool) {
+        self.allow_aggregate = allow;
+    }
+
+    pub(super) fn predicate(&mut self, expr: &ast::Expr) -> Result<Expr> {
+        let bound = self.bind(expr)?;
+        require_boolean(bound.ty)?;
+        Ok(bound)
+    }
+
+    pub(super) fn project(&mut self, items: &[ast::SelectItem]) -> Result<Vec<Projection>> {
+        let mut result = Vec::new();
+        for item in items {
+            match item {
+                ast::SelectItem::UnnamedExpr(expr) => {
+                    let name = match expr {
+                        ast::Expr::Identifier(i) => sql::identifier(i),
+                        ast::Expr::CompoundIdentifier(ids) => sql::identifier(ids.last().unwrap()),
+                        _ => expr.to_string(),
+                    };
+                    result.push(Projection {
+                        name,
+                        expr: self.bind(expr)?,
+                    });
+                }
+                ast::SelectItem::ExprWithAlias { expr, alias } => {
+                    result.push(Projection {
+                        name: sql::identifier(alias),
+                        expr: self.bind(expr)?,
+                    });
+                }
+                ast::SelectItem::Wildcard(options) if *options == Default::default() => {
+                    self.expand(&mut result, None)?;
+                }
+                ast::SelectItem::QualifiedWildcard(
+                    ast::SelectItemQualifiedWildcardKind::ObjectName(name),
+                    options,
+                ) if *options == Default::default() => {
+                    self.expand(&mut result, Some(&sql::object_name(name)?))?;
+                }
+                _ => return Err(Error::not_implemented("projection syntax")),
+            }
+        }
+        Ok(result)
+    }
+
+    fn expand(&self, output: &mut Vec<Projection>, qualifier: Option<&str>) -> Result<()> {
+        let old_len = output.len();
+        for (index, column) in self.scope.columns.iter().enumerate() {
+            if qualifier.is_none_or(|q| q == column.qualifier) {
+                output.push(Projection {
+                    name: column.name.clone(),
+                    expr: Expr::column(index, column.ty),
+                });
+            }
+        }
+        if output.len() == old_len {
+            return Err(Error::new(
+                ErrorKind::ColumnNotFound,
+                "wildcard has no source columns",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind(&mut self, expr: &ast::Expr) -> Result<Expr> {
+        use ast::Expr as A;
+        let (kind, ty) = match expr {
+            A::Identifier(ident) => return self.scope.resolve(None, &sql::identifier(ident)),
+            A::CompoundIdentifier(ids) if ids.len() == 2 => {
+                return self
+                    .scope
+                    .resolve(Some(&sql::identifier(&ids[0])), &sql::identifier(&ids[1]));
+            }
+            A::Nested(child) => return self.bind(child),
+            A::Value(value) => return self.literal(&value.value),
+            A::TypedString(value) => {
+                let child = self.literal(&value.value.value)?;
+                let ty = sql_type(&value.data_type)?;
+                (ExprKind::Cast(Box::new(child), ty), Some(ty))
+            }
+            A::UnaryOp { op, expr } => {
+                if *op == ast::UnaryOperator::Minus
+                    && let A::Value(value) = expr.as_ref()
+                    && let ast::Value::Number(number, _) = &value.value
+                    && let Ok(value) = format!("-{number}").parse::<i64>()
+                {
+                    return Ok(integer_literal(value));
+                }
+                let child = self.bind(expr)?;
+                let op = match op {
+                    ast::UnaryOperator::Plus => Unary::Plus,
+                    ast::UnaryOperator::Minus => Unary::Minus,
+                    ast::UnaryOperator::Not => Unary::Not,
+                    _ => return Err(Error::not_implemented("unary operator")),
+                };
+                let ty = if op == Unary::Not {
+                    require_boolean(child.ty)?;
+                    Some(SqlType::Boolean)
+                } else {
+                    require_numeric(child.ty)?;
+                    child.ty
+                };
+                (ExprKind::Unary(op, Box::new(child)), ty)
+            }
+            A::BinaryOp { left, op, right } => {
+                let left = self.bind(left)?;
+                let right = self.bind(right)?;
+                let op = binary_operator(op)?;
+                let ty = binary_type(op, left.ty, right.ty)?;
+                (ExprKind::Binary(op, Box::new(left), Box::new(right)), ty)
+            }
+            A::IsNull(child) => return self.bind_is(Is::Null, false, child),
+            A::IsNotNull(child) => return self.bind_is(Is::Null, true, child),
+            A::IsTrue(child) => return self.bind_is(Is::True, false, child),
+            A::IsNotTrue(child) => return self.bind_is(Is::True, true, child),
+            A::IsFalse(child) => return self.bind_is(Is::False, false, child),
+            A::IsNotFalse(child) => return self.bind_is(Is::False, true, child),
+            A::IsUnknown(child) => return self.bind_is(Is::Unknown, false, child),
+            A::IsNotUnknown(child) => return self.bind_is(Is::Unknown, true, child),
+            A::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let value = self.bind(expr)?;
+                let low = self.bind(low)?;
+                let high = self.bind(high)?;
+                binary_type(Binary::Ge, value.ty, low.ty)?;
+                binary_type(Binary::Le, value.ty, high.ty)?;
+                let ge = Expr {
+                    kind: ExprKind::Binary(Binary::Ge, Box::new(value.clone()), Box::new(low)),
+                    ty: Some(SqlType::Boolean),
+                };
+                let le = Expr {
+                    kind: ExprKind::Binary(Binary::Le, Box::new(value), Box::new(high)),
+                    ty: Some(SqlType::Boolean),
+                };
+                let both = Expr {
+                    kind: ExprKind::Binary(Binary::And, Box::new(ge), Box::new(le)),
+                    ty: Some(SqlType::Boolean),
+                };
+                return Ok(if *negated {
+                    Expr {
+                        kind: ExprKind::Unary(Unary::Not, Box::new(both)),
+                        ty: Some(SqlType::Boolean),
+                    }
+                } else {
+                    both
+                });
+            }
+            A::Cast {
+                kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
+                expr,
+                data_type,
+                format: None,
+                ..
+            } => {
+                let ty = sql_type(data_type)?;
+                (ExprKind::Cast(Box::new(self.bind(expr)?), ty), Some(ty))
+            }
+            A::Function(function) => return self.aggregate(function),
+            _ => return Err(Error::not_implemented("SQL expression")),
+        };
+        Ok(Expr { kind, ty })
+    }
+
+    fn bind_is(&mut self, op: Is, negated: bool, child: &ast::Expr) -> Result<Expr> {
+        let child = self.bind(child)?;
+        if op != Is::Null {
+            require_boolean(child.ty)?;
+        }
+        Ok(Expr {
+            kind: ExprKind::Is(op, negated, Box::new(child)),
+            ty: Some(SqlType::Boolean),
+        })
+    }
+
+    fn literal(&self, value: &ast::Value) -> Result<Expr> {
+        use ast::Value as A;
+        let value = match value {
+            A::Null => Value::Null,
+            A::Boolean(value) => Value::Boolean(*value),
+            A::SingleQuotedString(value) | A::EscapedStringLiteral(value) => {
+                Value::Text(value.clone())
+            }
+            A::DollarQuotedString(value) => Value::Text(value.value.clone()),
+            A::Number(number, _) => {
+                return Ok(integer_literal(number.parse::<i64>().map_err(|_| {
+                    if number.contains(['.', 'e', 'E']) {
+                        Error::not_implemented("non-integer numeric literals")
+                    } else {
+                        Error::new(
+                            ErrorKind::NumericOverflow,
+                            "integer literal is out of range",
+                        )
+                    }
+                })?));
+            }
+            A::Placeholder(name) => {
+                let index = sql::parameter_index(name)?;
+                let param = self.params.get(index).ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidParameter, "parameter is missing")
+                })?;
+                return Ok(Expr {
+                    kind: ExprKind::Parameter(index),
+                    ty: param.sql_type(),
+                });
+            }
+            _ => return Err(Error::not_implemented("literal kind")),
+        };
+        if matches!(&value, Value::Text(text) if text.contains('\0')) {
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "TEXT cannot contain a NUL byte",
+            ));
+        }
+        Ok(Expr::literal(value))
+    }
+
+    fn aggregate(&mut self, f: &ast::Function) -> Result<Expr> {
+        if !self.allow_aggregate {
+            return Err(Error::not_implemented("aggregate in this expression"));
+        }
+        let ast::FunctionArguments::List(args) = &f.args else {
+            return Err(Error::not_implemented("function argument form"));
+        };
+        if !matches!(f.parameters, ast::FunctionArguments::None)
+            || f.filter.is_some()
+            || f.over.is_some()
+            || f.null_treatment.is_some()
+            || !f.within_group.is_empty()
+            || args.duplicate_treatment.is_some()
+            || !args.clauses.is_empty()
+        {
+            return Err(Error::not_implemented("aggregate modifiers"));
+        }
+        let name = sql::object_name(&f.name)?;
+        self.allow_aggregate = false;
+        let aggregate = match (name.as_str(), args.args.as_slice()) {
+            ("count", [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard)]) => {
+                Aggregate::Count(None)
+            }
+            ("count", [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))]) => {
+                Aggregate::Count(Some(self.bind(expr)?))
+            }
+            ("sum", [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))]) => {
+                let expr = self.bind(expr)?;
+                if !matches!(expr.ty, Some(SqlType::Integer) | None) {
+                    return Err(Error::not_implemented("SUM requires INTEGER input"));
+                }
+                Aggregate::Sum(expr)
+            }
+            _ => return Err(Error::not_implemented("SQL function")),
+        };
+        self.allow_aggregate = true;
+        let index = self.aggregates.len();
+        self.aggregates.push(aggregate);
+        Ok(Expr {
+            kind: ExprKind::Aggregate(index),
+            ty: Some(SqlType::BigInt),
+        })
+    }
+}
+
+fn integer_literal(value: i64) -> Expr {
+    Expr::literal(
+        i32::try_from(value)
+            .map(Value::Integer)
+            .unwrap_or(Value::BigInt(value)),
+    )
+}
+
+pub(super) fn sql_type(ty: &ast::DataType) -> Result<SqlType> {
+    use ast::DataType::*;
+    Ok(match ty {
+        Bool | Boolean => SqlType::Boolean,
+        Int(None) | Int4(None) | Integer(None) => SqlType::Integer,
+        Int8(None) | BigInt(None) => SqlType::BigInt,
+        Text => SqlType::Text,
+        Bytea => SqlType::Bytea,
+        _ => return Err(Error::not_implemented(&format!("SQL type {ty}"))),
+    })
+}
+
+fn require_boolean(ty: Option<SqlType>) -> Result<()> {
+    if ty.is_none_or(|ty| ty == SqlType::Boolean) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::TypeMismatch,
+            "predicate must have Boolean type",
+        ))
+    }
+}
+
+fn require_numeric(ty: Option<SqlType>) -> Result<()> {
+    if ty.is_none_or(SqlType::numeric) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::TypeMismatch,
+            "expected a numeric operand",
+        ))
+    }
+}
+
+fn binary_operator(op: &ast::BinaryOperator) -> Result<Binary> {
+    use ast::BinaryOperator as A;
+    Ok(match op {
+        A::Eq => Binary::Eq,
+        A::NotEq => Binary::Ne,
+        A::Lt => Binary::Lt,
+        A::LtEq => Binary::Le,
+        A::Gt => Binary::Gt,
+        A::GtEq => Binary::Ge,
+        A::Plus => Binary::Add,
+        A::Minus => Binary::Sub,
+        A::Multiply => Binary::Mul,
+        A::Divide => Binary::Div,
+        A::Modulo => Binary::Rem,
+        A::And => Binary::And,
+        A::Or => Binary::Or,
+        A::StringConcat => Binary::Concat,
+        _ => return Err(Error::not_implemented("binary operator")),
+    })
+}
+
+fn binary_type(
+    op: Binary,
+    left: Option<SqlType>,
+    right: Option<SqlType>,
+) -> Result<Option<SqlType>> {
+    use Binary::*;
+    if matches!(op, And | Or) {
+        require_boolean(left)?;
+        require_boolean(right)?;
+        return Ok(Some(SqlType::Boolean));
+    }
+    if op.is_comparison() {
+        if let (Some(a), Some(b)) = (left, right)
+            && a != b
+            && !(a.numeric() && b.numeric())
+        {
+            return Err(Error::new(
+                ErrorKind::TypeMismatch,
+                "incompatible comparison operands",
+            ));
+        }
+        return Ok(Some(SqlType::Boolean));
+    }
+    if op == Concat {
+        let ty = left.or(right).unwrap_or(SqlType::Text);
+        if matches!(ty, SqlType::Text | SqlType::Bytea)
+            && [left, right].iter().all(|t| t.is_none_or(|t| t == ty))
+        {
+            return Ok(Some(ty));
+        }
+        return Err(Error::new(
+            ErrorKind::TypeMismatch,
+            "incompatible concatenation operands",
+        ));
+    }
+    require_numeric(left)?;
+    require_numeric(right)?;
+    Ok(
+        if left == Some(SqlType::BigInt) || right == Some(SqlType::BigInt) {
+            Some(SqlType::BigInt)
+        } else {
+            left.or(right)
+        },
+    )
+}
+
+pub(super) fn grouped(expr: &Expr, group: &[Expr]) -> bool {
+    if group.contains(expr) {
+        return true;
+    }
+    match &expr.kind {
+        ExprKind::Column(_) => false,
+        ExprKind::Unary(_, child) | ExprKind::Cast(child, _) | ExprKind::Is(_, _, child) => {
+            grouped(child, group)
+        }
+        ExprKind::Binary(_, left, right) => grouped(left, group) && grouped(right, group),
+        _ => true,
+    }
+}
+
+pub(super) fn assignment(expr: &Expr, ty: SqlType) -> Result<()> {
+    if expr
+        .ty
+        .is_none_or(|from| from == ty || (from.numeric() && ty.numeric()))
+    {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::TypeMismatch,
+            format!("value cannot be assigned to {ty:?}"),
+        ))
+    }
+}

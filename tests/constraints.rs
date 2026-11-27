@@ -1,0 +1,262 @@
+//! SQL constraints and atomic maintenance of persistent index entries.
+
+use mqldb::{Database, ErrorKind, Result, Value};
+
+#[test]
+fn composite_keys_nullable_unique_foreign_keys_and_conflict_target() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE parent (a INTEGER NOT NULL, b INTEGER, PRIMARY KEY(a,b))",
+        &[],
+    )?;
+    c.execute("INSERT INTO parent VALUES (1,2)", &[])?;
+    c.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, tag TEXT, UNIQUE (tag), FOREIGN KEY(x,y) REFERENCES parent(a,b) ON DELETE RESTRICT)", &[])?;
+    c.execute(
+        "INSERT INTO child VALUES (1,1,2,'a'),(2,NULL,2,NULL),(3,NULL,NULL,NULL)",
+        &[],
+    )?;
+    assert_eq!(
+        c.execute("INSERT INTO child VALUES(4,2,1,'b')", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ForeignKeyViolation
+    );
+    assert_eq!(
+        c.execute("DELETE FROM parent WHERE a=1 AND b=2", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ForeignKeyViolation
+    );
+    assert_eq!(
+        c.execute("UPDATE parent SET b=3 WHERE a=1 AND b=2", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ForeignKeyViolation
+    );
+    assert_eq!(
+        c.execute("DROP TABLE parent", &[]).unwrap_err().kind(),
+        ErrorKind::Dependency
+    );
+    assert_eq!(
+        c.execute(
+            "INSERT INTO child VALUES(1,1,2,'unshared') ON CONFLICT(id) DO NOTHING",
+            &[]
+        )?,
+        0
+    );
+    assert_eq!(
+        c.execute(
+            "INSERT INTO child VALUES(4,1,2,'a') ON CONFLICT(id) DO NOTHING",
+            &[]
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::UniqueViolation
+    );
+    assert_eq!(
+        c.execute(
+            "INSERT INTO child VALUES(4,1,2,'a') ON CONFLICT(tag) DO NOTHING",
+            &[]
+        )?,
+        0
+    );
+    c.execute("DELETE FROM child WHERE id=1", &[])?;
+    assert_eq!(c.execute("DELETE FROM parent WHERE a=1 AND b=2", &[])?, 1);
+    c.execute("DROP TABLE child, parent", &[])?;
+    Ok(())
+}
+
+#[test]
+fn index_key_moves_update_once_and_unchanged_indexes_are_not_rewritten() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, bucket INTEGER, code TEXT UNIQUE, note TEXT)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX bucket_index ON t(bucket)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES (1,1,'a','x'),(2,2,'b','x'),(3,3,'c','x')",
+        &[],
+    )?;
+    assert_eq!(c.execute("UPDATE t SET note = 'y' WHERE id=2", &[])?, 1);
+    let stats = c.last_statement_stats();
+    assert_eq!(stats.row_writes, 1);
+    assert_eq!((stats.index_writes, stats.unique_writes), (0, 0));
+    assert_eq!(c.execute("UPDATE t SET note = 'y' WHERE id=2", &[])?, 1);
+    assert_eq!(c.last_statement_stats().row_writes, 0);
+    assert_eq!(
+        c.execute(
+            "UPDATE t SET bucket=bucket+1 WHERE bucket>=1 AND bucket<=3",
+            &[]
+        )?,
+        3
+    );
+    let mut rows = c.query("SELECT bucket FROM t ORDER BY bucket", &[])?;
+    for expected in 2..=4 {
+        assert_eq!(
+            rows.next()?.unwrap().to_owned().values(),
+            &[Value::Integer(expected)]
+        );
+    }
+    rows.close()?;
+    c.execute("UPDATE t SET id=20 WHERE id=2", &[])?;
+    assert_eq!(
+        c.query_optional("SELECT id FROM t WHERE code='b'", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(20)]
+    );
+    assert!(
+        c.query_optional("SELECT id FROM t WHERE id=2", &[])?
+            .is_none()
+    );
+    assert_eq!(c.execute("DELETE FROM t WHERE bucket=3", &[])?, 1);
+    assert!(
+        c.query_optional("SELECT id FROM t WHERE code='b'", &[])?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_unique_index_build_leaves_no_catalog_entry() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)", &[])?;
+    c.execute("INSERT INTO t VALUES(1,7),(2,7),(3,NULL),(4,NULL)", &[])?;
+    assert_eq!(
+        c.execute("CREATE UNIQUE INDEX by_v ON t(v)", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UniqueViolation
+    );
+    c.execute("DELETE FROM t WHERE id=2", &[])?;
+    c.execute("CREATE UNIQUE INDEX by_v ON t(v)", &[])?;
+    assert_eq!(
+        c.execute("INSERT INTO t VALUES(5,7)", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UniqueViolation
+    );
+    c.execute("INSERT INTO t VALUES(5,NULL)", &[])?;
+    assert_eq!(
+        c.query_optional("SELECT COUNT(*) FROM t WHERE v IS NULL", &[])?
+            .unwrap()
+            .values(),
+        &[Value::BigInt(3)]
+    );
+    Ok(())
+}
+
+#[test]
+fn writer_serialization_prevents_a_child_parent_race() -> Result<()> {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)", &[])?;
+    c.execute(
+        "CREATE TABLE q(id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id))",
+        &[],
+    )?;
+    c.execute("INSERT INTO p VALUES(1)", &[])?;
+    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    tx.execute("INSERT INTO q VALUES(1,1)", &[])?;
+    let (started, wait) = mpsc::channel();
+    let other = db.clone();
+    let worker = std::thread::spawn(move || {
+        let mut c = other.connect().unwrap();
+        started.send(()).unwrap();
+        c.execute("DELETE FROM p WHERE id=1", &[])
+            .unwrap_err()
+            .kind()
+    });
+    wait.recv().unwrap();
+    tx.commit()?;
+    assert_eq!(worker.join().unwrap(), ErrorKind::ForeignKeyViolation);
+    Ok(())
+}
+
+#[test]
+fn partially_bound_composite_unique_index_remains_a_range_scan() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)",
+        &[],
+    )?;
+    c.execute("CREATE UNIQUE INDEX u ON t(b,c)", &[])?;
+    c.execute("INSERT INTO t VALUES (1,10,20), (2,10,30)", &[])?;
+    let mut rows = c.query("SELECT a FROM t WHERE b=10 ORDER BY a", &[])?;
+    assert_eq!(
+        rows.next()?.unwrap().to_owned().values(),
+        &[Value::Integer(1)]
+    );
+    assert_eq!(
+        rows.next()?.unwrap().to_owned().values(),
+        &[Value::Integer(2)]
+    );
+    assert!(rows.next()?.is_none());
+    rows.close()?;
+    assert_eq!(
+        c.query_optional("SELECT a FROM t WHERE b=10 AND c=30", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(2)]
+    );
+    assert_eq!(c.execute("UPDATE t SET c=c+1 WHERE b=10", &[])?, 2);
+    assert_eq!(c.execute("DELETE FROM t WHERE b=10", &[])?, 2);
+    Ok(())
+}
+
+#[test]
+fn immediate_unique_constraints_and_targeted_conflicts_follow_the_documented_subset() -> Result<()>
+{
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY,b INTEGER UNIQUE,c INTEGER UNIQUE)",
+        &[],
+    )?;
+    c.execute("INSERT INTO t VALUES (1,10,20),(2,30,40)", &[])?;
+    assert_eq!(
+        c.execute(
+            "INSERT INTO t VALUES (3,10,40) ON CONFLICT(c) DO NOTHING",
+            &[]
+        )?,
+        0
+    );
+    assert_eq!(
+        c.execute(
+            "INSERT INTO t VALUES (3,10,50) ON CONFLICT(c) DO NOTHING",
+            &[]
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::UniqueViolation
+    );
+    assert_eq!(
+        c.execute("UPDATE t SET b=40-b", &[]).unwrap_err().kind(),
+        ErrorKind::UniqueViolation
+    );
+    assert_eq!(
+        c.query_optional("SELECT b FROM t WHERE a=1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(10)]
+    );
+    assert_eq!(
+        c.query_optional("SELECT b FROM t WHERE a=2", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(30)]
+    );
+    Ok(())
+}

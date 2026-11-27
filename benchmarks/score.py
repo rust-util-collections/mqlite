@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Validate a paired three-engine release report and evaluate both baselines."""
+
+import collections
+import hashlib
+import json
+import math
+import pathlib
+import random
+import statistics
+import sys
+
+FAMILIES = (
+    "point",
+    "range",
+    "single_write",
+    "batch_write",
+    "read_heavy",
+    "transfer_mix",
+)
+ENGINES = ("mqldb", "sqlite", "turso")
+MODES = ("throughput", "latency")
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def positive(value, label):
+    if not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
+        fail(f"invalid {label}: {value!r}")
+    return value
+
+
+def score(directory):
+    path = directory / "manifest.json"
+    contents = path.read_bytes()
+    manifest_hash = hashlib.sha256(contents).hexdigest()
+    manifest = json.loads(contents)
+    environment = json.loads((directory / "environment.json").read_text())
+    if manifest.get("purpose") != "release":
+        fail("only a calibrated release manifest can establish a release pass")
+    if not environment.get("platform") or not environment.get("sqlite") or not environment.get("turso"):
+        fail("missing platform or baseline identity")
+    if environment.get("worktree_state") != "":
+        fail("release measurements need a clean, identified code revision")
+    if environment.get("revision") in ("", "unavailable", None):
+        fail("missing code revision")
+    rounds = manifest["rounds"]
+    if rounds < 2:
+        fail("paired confidence analysis needs at least two complete rounds")
+
+    def scenario_key(scenario):
+        return scenario["family"], scenario["connections"], scenario["workset"]
+
+    scenarios = {scenario_key(s): s for s in manifest["scenarios"]}
+    matrix = {
+        (family, connections, workset)
+        for family in FAMILIES
+        for connections in (1, 2, 4, 8, 16)
+        for workset in ("resident", "large")
+    }
+    if scenarios.keys() != matrix or len(scenarios) != len(manifest["scenarios"]):
+        fail("release manifest must cover the 60 distinct registered scenarios")
+    expected = {
+        (round_number, *scenario, mode, engine)
+        for round_number in range(rounds)
+        for scenario in scenarios
+        for mode in MODES
+        for engine in ENGINES
+    }
+    observed = {}
+    dataset_hash = None
+    pair_seeds = {}
+    with (directory / "samples.jsonl").open() as source:
+        for line in source:
+            record = json.loads(line)
+            scenario = scenario_key(record["scenario"])
+            key = (record["round"], *scenario, record["measurement"], record["engine"])
+            if key not in expected or key in observed:
+                fail(f"unexpected or duplicate trial {key}")
+            if record["manifest_sha256"] != manifest_hash:
+                fail(f"manifest mismatch in {key}")
+            if record["scenario"] != scenarios[scenario]:
+                fail(f"scenario mismatch in {key}")
+            if dataset_hash is None:
+                dataset_hash = record.get("dataset_sha256")
+            if not dataset_hash or record.get("dataset_sha256") != dataset_hash:
+                fail(f"dataset mismatch in {key}")
+            pair_key = key[:-1]
+            seed = pair_seeds.setdefault(pair_key, record["seed"])
+            if record["seed"] != seed:
+                fail(f"request seed mismatch in {key}")
+    
+            sample = record.get("sample")
+            if record.get("error") is not None or sample is None or not sample.get("verified"):
+                fail(f"invalid or unreconciled trial {key}")
+            for phase in ("warmup", "measured"):
+                counts = sample[phase]
+                if counts["requests"] != counts["successes"] or any(
+                    counts[field] != 0 for field in ("failed", "late", "unknown", "omitted")
+                ):
+                    fail(f"unsuccessful or omitted business requests in {key}/{phase}")
+                if counts["attempts"] != counts["requests"] + counts["retries"]:
+                    fail(f"inconsistent attempt count in {key}/{phase}")
+            counts = sample["measured"]
+            if counts["successes"] < scenarios[scenario]["minimum_requests"]:
+                fail(f"insufficient business requests in {key}")
+            wall = positive(sample["wall_ns"], "elapsed wall time")
+            if record["measurement"] == "throughput":
+                value = counts["successes"] * 1e9 / wall
+            else:
+                samples = counts["latency_ns"]
+                expected_count = math.ceil(
+                    scenarios[scenario]["offered_rate"] * manifest["measure_seconds"]
+                )
+                if len(samples) != counts["requests"] or counts["requests"] != expected_count:
+                    fail(f"open-loop schedule or latency samples incomplete in {key}")
+                if any(x <= 0 for x in samples):
+                    fail(f"invalid latency observation in {key}")
+                samples.sort()
+                value = samples[math.ceil(0.99 * len(samples)) - 1]
+            observed[key] = positive(value, "metric")
+    if observed.keys() != expected:
+        counts = len(expected - observed.keys())
+        fail(f"incomplete paired matrix, missing {counts} trials")
+
+    # The registered matrix has the same ten scenarios for each of six
+    # workload families, and equally weights throughput and p99.
+    cells = [(family, connections, workset, mode) for family, connections, workset in sorted(matrix) for mode in MODES]
+    rng = random.Random(20261127)
+    bootstrap = [rng.choices(range(rounds), k=rounds) for _ in range(10_000)]
+    results = {}
+    for baseline in ("sqlite", "turso"):
+        log_by_round = []
+        log_by_cell = collections.defaultdict(list)
+        detail = []
+        for round_number in range(rounds):
+            logs = []
+            for cell in cells:
+                mq = observed[(round_number, *cell, "mqldb")]
+                other = observed[(round_number, *cell, baseline)]
+                gain = mq / other if cell[-1] == "throughput" else other / mq
+                logged = math.log(gain)
+                log_by_cell[cell].append(logged)
+                logs.append(logged)
+            log_by_round.append(statistics.fmean(logs))
+        samples = sorted(
+            math.exp(statistics.fmean(log_by_round[i] for i in indices))
+            for indices in bootstrap
+        )
+        lower = samples[math.ceil(0.05 * len(samples)) - 1]
+        regressions = 0
+        violations = []
+        for cell, logs in log_by_cell.items():
+            gain = math.exp(statistics.fmean(logs))
+            regressions += gain < 1.0
+            threshold = 0.95 if cell[-1] == "throughput" else 1.0 / 1.05
+            absolute = {
+                engine: math.exp(
+                    statistics.fmean(
+                        math.log(observed[(i, *cell, engine)]) for i in range(rounds)
+                    )
+                )
+                for engine in ("mqldb", baseline)
+            }
+            item = {
+                "family": cell[0],
+                "connections": cell[1],
+                "workset": cell[2],
+                "metric": cell[3],
+                "absolute_geometric_means": absolute,
+                "gain": gain,
+                "within_limit": gain >= threshold,
+            }
+            detail.append(item)
+            if gain < threshold:
+                violations.append(item)
+        results[baseline] = {
+            "overall_gain": math.exp(statistics.fmean(log_by_round)),
+            "lower_95_one_sided": lower,
+            "regressions": regressions,
+            "allowed_regressions": len(cells) // 10,
+            "violations": violations,
+            "cells": detail,
+            "pass": lower > 1.0 and regressions <= len(cells) // 10 and not violations,
+        }
+    return {
+        "platform": environment["platform"],
+        "manifest_sha256": manifest_hash,
+        "dataset_sha256": dataset_hash,
+        "baselines": results,
+        "pass": all(result["pass"] for result in results.values()),
+        "scope": "throughput and tail latency, separate correctness and release resource gates also apply",
+    }
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) != 2:
+            fail("usage: score.py RESULT_DIRECTORY")
+        report = score(pathlib.Path(sys.argv[1]))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(json.dumps({"pass": False, "error": str(error)}, indent=2))
+        sys.exit(1)
+    print(json.dumps(report, indent=2))
+    sys.exit(0 if report["pass"] else 1)

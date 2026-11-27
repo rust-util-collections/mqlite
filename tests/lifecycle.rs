@@ -1,34 +1,106 @@
-//! Public file lifecycle contracts, first exercised by M0.
+//! Public file lifecycle and exclusive file identity.
 
-use mqldb::{Database, DatabaseOptions, ErrorKind};
+use mqldb::{Database, DatabaseOptions, ErrorKind, Mode};
 
 #[test]
-fn unfinished_create_leaves_the_requested_name_available() {
+fn repeated_creation_never_overwrites_the_existing_file() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("new.mqldb");
-    let err = Database::create_new(&path, DatabaseOptions::default())
-        .expect_err("create_new is a scaffold");
-    assert_eq!(err.kind(), ErrorKind::NotImplemented);
-    assert!(!path.exists());
+    let path = dir.path().join("db");
+    let db = Database::create_new(&path, DatabaseOptions::default()).unwrap();
+    db.close().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let error = Database::create_new(&path, Default::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
 #[test]
-fn unfinished_open_preserves_existing_bytes() {
+fn opening_unknown_file_preserves_bytes_and_missing_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("existing");
     let original = b"existing data";
     std::fs::write(&path, original).unwrap();
-    let err = Database::open(&path, DatabaseOptions::default()).expect_err("open is a scaffold");
-    assert_eq!(err.kind(), ErrorKind::NotImplemented);
+    assert_eq!(
+        Database::open(&path, Default::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidDatabase
+    );
     assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    let missing = dir.path().join("missing");
+    assert_eq!(
+        Database::open(&missing, Default::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert!(!missing.exists());
 }
 
 #[test]
-#[ignore = "M0: implement the mqldb file header and native database lifecycle"]
-fn newly_created_database_closes_and_reopens() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
+fn newly_created_database_closes_and_reopens() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.mqldb");
-    Database::create_new(&path, DatabaseOptions::default())?.close()?;
-    Database::open(&path, DatabaseOptions::default())?.close()?;
-    Ok(())
+    Database::create_new(&path, Default::default())?.close()?;
+    Database::open(&path, Default::default())?.close()
+}
+
+#[test]
+fn close_requires_drained_connections_and_invalidates_shared_handles() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.mqldb");
+    let db = Database::create_new(&path, Default::default())?;
+    let clone = db.clone();
+    let mut conn = db.connect()?;
+    assert_eq!(db.close().unwrap_err().kind(), ErrorKind::InUse);
+    conn.transaction(Mode::ReadOnly)?.commit()?;
+    drop(conn);
+    db.close()?;
+    assert_eq!(clone.connect().err().unwrap().kind(), ErrorKind::Closed);
+    Database::open(&path, Default::default())?.close()
+}
+
+#[test]
+fn concurrent_exclusive_create_has_one_winner() {
+    use std::sync::{Arc, Barrier};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                Database::create_new(&path, Default::default())
+            })
+        })
+        .collect();
+    let mut winner = None;
+    for handle in handles {
+        match handle.join().unwrap() {
+            Ok(db) => assert!(winner.replace(db).is_none()),
+            Err(error) => assert_eq!(error.kind(), ErrorKind::AlreadyExists),
+        }
+    }
+    winner.unwrap().close().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_cannot_open_the_same_database_twice() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let alias = dir.path().join("alias");
+    let db = Database::create_new(&path, Default::default())?;
+    std::fs::hard_link(&path, &alias).unwrap();
+    assert_eq!(
+        Database::open(&alias, Default::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InUse
+    );
+    db.close()?;
+    Database::open(&alias, Default::default())?.close()
 }

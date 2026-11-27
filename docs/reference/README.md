@@ -5,7 +5,7 @@
 | Author and date | `ktmlm <hui.fan@mail.ru>`, 2026-11-27 |
 | Specification | [System design 0.2](../design.md), redb 5.0.0, multiple connections in one process |
 | Purpose | Define each implementation stage, its inputs and outputs, and the evidence needed to verify it |
-| Current status | The [library and test scaffold](../../tests/README.md) builds and tests API and borrowing contracts. Native storage probes and a savepoint model have been exercised independently. Engine functionality and performance acceptance are planned for M0 through M3. |
+| Current status | The [engine and test suite](../../tests/README.md) now implement the redb-backed SQL path and most M0-M2 acceptance cases. Native snapshots, SQL constraints, savepoints, recovery and PostgreSQL 18 differential cases have been exercised. The release performance comparison remains open. |
 
 ## Where to start
 

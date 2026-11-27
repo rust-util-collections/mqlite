@@ -1,5 +1,23 @@
 //! SQL values at the API boundary. Physical row encoding belongs to storage.
 
+use crate::{Error, ErrorKind, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) enum SqlType {
+    Boolean,
+    Integer,
+    BigInt,
+    Text,
+    Bytea,
+}
+
+impl SqlType {
+    pub(crate) fn numeric(self) -> bool {
+        matches!(self, Self::Integer | Self::BigInt)
+    }
+}
+
 /// A value that borrows variable-length data from a caller or the current row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -16,7 +34,7 @@ pub enum ValueRef<'a> {
 pub type Params<'a> = &'a [ValueRef<'a>];
 
 /// A value whose contents can outlive the caller's buffer or cursor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Value {
     Null,
@@ -25,6 +43,80 @@ pub enum Value {
     BigInt(i64),
     Text(String),
     Bytea(Vec<u8>),
+}
+
+impl ValueRef<'_> {
+    pub(crate) fn sql_type(self) -> Option<SqlType> {
+        Some(match self {
+            Self::Null => return None,
+            Self::Boolean(_) => SqlType::Boolean,
+            Self::Integer(_) => SqlType::Integer,
+            Self::BigInt(_) => SqlType::BigInt,
+            Self::Text(_) => SqlType::Text,
+            Self::Bytea(_) => SqlType::Bytea,
+        })
+    }
+}
+
+impl Value {
+    pub(crate) fn sql_type(&self) -> Option<SqlType> {
+        ValueRef::from(self).sql_type()
+    }
+
+    pub(crate) fn owned_size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Text(text) => text.capacity(),
+                Self::Bytea(bytes) => bytes.capacity(),
+                _ => 0,
+            }
+    }
+
+    pub(crate) fn integer(&self) -> Result<i64> {
+        match self {
+            Self::Integer(value) => Ok(i64::from(*value)),
+            Self::BigInt(value) => Ok(*value),
+            _ => Err(Error::new(ErrorKind::TypeMismatch, "expected an integer")),
+        }
+    }
+
+    pub(crate) fn truth(&self) -> Result<Option<bool>> {
+        match self {
+            Self::Null => Ok(None),
+            Self::Boolean(value) => Ok(Some(*value)),
+            _ => Err(Error::new(
+                ErrorKind::TypeMismatch,
+                "expected a Boolean expression",
+            )),
+        }
+    }
+
+    /// Assignment conversion permits lossless or checked integer-width changes.
+    pub(crate) fn assign(self, ty: SqlType) -> Result<Self> {
+        let value = match (self, ty) {
+            (Self::Null, _) => Self::Null,
+            (Self::Integer(value), SqlType::BigInt) => Self::BigInt(value.into()),
+            (Self::BigInt(value), SqlType::Integer) => {
+                Self::Integer(i32::try_from(value).map_err(|_| {
+                    Error::new(ErrorKind::NumericOverflow, "INTEGER is out of range")
+                })?)
+            }
+            (value, ty) if value.sql_type() == Some(ty) => value,
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::TypeMismatch,
+                    format!("expected {ty:?}"),
+                ));
+            }
+        };
+        if matches!(&value, Self::Text(text) if text.contains('\0')) {
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "TEXT cannot contain a NUL byte",
+            ));
+        }
+        Ok(value)
+    }
 }
 
 impl From<ValueRef<'_>> for Value {
@@ -66,6 +158,10 @@ impl<'a> From<&'a [Value]> for RowRef<'a> {
 }
 
 impl<'a> RowRef<'a> {
+    pub fn get(&self, index: usize) -> Option<ValueRef<'a>> {
+        self.values.get(index).map(ValueRef::from)
+    }
+
     /// Iterate over the columns, borrowing text and bytes in place.
     pub fn values(&self) -> impl ExactSizeIterator<Item = ValueRef<'a>> + 'a {
         self.values.iter().map(ValueRef::from)
@@ -84,6 +180,10 @@ pub struct OwnedRow {
 }
 
 impl OwnedRow {
+    pub fn get(&self, index: usize) -> Option<ValueRef<'_>> {
+        self.values.get(index).map(ValueRef::from)
+    }
+
     pub fn values(&self) -> &[Value] {
         &self.values
     }

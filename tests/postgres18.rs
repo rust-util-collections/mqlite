@@ -1,0 +1,305 @@
+//! Differential tests against an isolated PostgreSQL 18 process with C collation.
+//! Set MQLDB_PG18_BIN to the directory containing initdb, pg_ctl and psql,
+//! then run cargo test --test postgres18 -- --ignored.
+
+#[cfg(unix)]
+mod postgres18 {
+    use mqldb::{Connection, Database, ValueRef};
+    use std::{
+        path::{Path, PathBuf},
+        process::{Command, Output, Stdio},
+    };
+
+    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    struct Reference {
+        bin: PathBuf,
+        dir: tempfile::TempDir,
+    }
+
+    impl Reference {
+        fn start() -> Result<Self> {
+            let bin = PathBuf::from(
+                std::env::var_os("MQLDB_PG18_BIN")
+                    .ok_or("set MQLDB_PG18_BIN to PostgreSQL 18 bin directory")?,
+            );
+            let version = Command::new(bin.join("psql")).arg("--version").output()?;
+            assert!(version.status.success());
+            assert!(String::from_utf8_lossy(&version.stdout).contains(" 18."));
+            let dir = tempfile::Builder::new()
+                .prefix("mqpg-")
+                .tempdir_in("/tmp")?;
+            let init = Command::new(bin.join("initdb"))
+                .arg("-D")
+                .arg(dir.path().join("data"))
+                .args([
+                    "--locale=C",
+                    "--encoding=UTF8",
+                    "--auth=trust",
+                    "--username=reference",
+                ])
+                .stdout(Stdio::null())
+                .output()?;
+            if !init.status.success() {
+                return Err(String::from_utf8_lossy(&init.stderr).into_owned().into());
+            }
+            let options = format!("-h '' -k {} -p 5432", dir.path().display());
+            let start = Command::new(bin.join("pg_ctl"))
+                .arg("-D")
+                .arg(dir.path().join("data"))
+                .arg("-l")
+                .arg(dir.path().join("server.log"))
+                .arg("-o")
+                .arg(options)
+                .args(["-w", "start"])
+                .output()?;
+            if !start.status.success() {
+                return Err(String::from_utf8_lossy(&start.stderr).into_owned().into());
+            }
+            Ok(Self { bin, dir })
+        }
+
+        fn sql(&self, sql: &str) -> Result<Output> {
+            Ok(Command::new(self.bin.join("psql"))
+                .arg("-h")
+                .arg(self.dir.path())
+                .args([
+                    "-p",
+                    "5432",
+                    "-U",
+                    "reference",
+                    "-d",
+                    "postgres",
+                    "-X",
+                    "-q",
+                    "-A",
+                    "-t",
+                    "-F",
+                    "\t",
+                    "-P",
+                    "null=\\N",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-v",
+                    "VERBOSITY=verbose",
+                    "-c",
+                    sql,
+                ])
+                .output()?)
+        }
+    }
+
+    impl Drop for Reference {
+        fn drop(&mut self) {
+            let _ = Command::new(self.bin.join("pg_ctl"))
+                .arg("-D")
+                .arg(self.dir.path().join("data"))
+                .args(["-m", "fast", "-w", "stop"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    fn create(path: &Path) -> Result<(Database, Connection)> {
+        let db = Database::create_new(path, Default::default())?;
+        let connection = db.connect()?;
+        Ok((db, connection))
+    }
+
+    fn execute_both(reference: &Reference, connection: &mut Connection, sql: &str) -> Result<()> {
+        let pg = reference.sql(sql)?;
+        assert!(
+            pg.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&pg.stderr)
+        );
+        connection.execute(sql, &[])?;
+        Ok(())
+    }
+
+    fn assert_error(
+        reference: &Reference,
+        connection: &mut Connection,
+        sql: &str,
+        state: &str,
+    ) -> Result<()> {
+        let pg = reference.sql(sql)?;
+        assert!(!pg.status.success(), "reference accepted {sql}");
+        assert!(
+            String::from_utf8_lossy(&pg.stderr).contains(&format!("{state}:")),
+            "reference: {}",
+            String::from_utf8_lossy(&pg.stderr)
+        );
+        assert_eq!(
+            connection.execute(sql, &[]).unwrap_err().sqlstate(),
+            Some(state),
+            "{sql}"
+        );
+        Ok(())
+    }
+
+    fn render(value: ValueRef<'_>) -> String {
+        match value {
+            ValueRef::Null => "\\N".into(),
+            ValueRef::Boolean(v) => if v { "t" } else { "f" }.into(),
+            ValueRef::Integer(v) => v.to_string(),
+            ValueRef::BigInt(v) => v.to_string(),
+            ValueRef::Text(v) => v.to_owned(),
+            ValueRef::Bytea(v) => {
+                use std::fmt::Write;
+                let mut result = String::from("\\x");
+                for byte in v {
+                    write!(result, "{byte:02x}").unwrap();
+                }
+                result
+            }
+            _ => panic!("unexpected value variant"),
+        }
+    }
+
+    fn compare(
+        reference: &Reference,
+        connection: &mut Connection,
+        sql: &str,
+        ordered: bool,
+    ) -> Result<()> {
+        let pg = reference.sql(sql)?;
+        assert!(
+            pg.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&pg.stderr)
+        );
+        let text = String::from_utf8(pg.stdout)?;
+        let mut expected = text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let mut actual = Vec::new();
+        let mut rows = connection.query(sql, &[])?;
+        while let Some(row) = rows.next()? {
+            actual.push(row.values().map(render).collect::<Vec<_>>().join("\t"));
+        }
+        if !ordered {
+            expected.sort();
+            actual.sort();
+        }
+        assert_eq!(actual, expected, "{sql}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an isolated PostgreSQL 18 installation; set MQLDB_PG18_BIN"]
+    fn shared_sql_results_and_constraint_outcomes_match_postgres18() -> Result<()> {
+        let reference = Reference::start()?;
+        let local = tempfile::tempdir()?;
+        let (_db, mut conn) = create(&local.path().join("db"))?;
+        for sql in [
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, title TEXT UNIQUE)",
+            "CREATE TABLE tasks (id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), value INTEGER CHECK(value>=0), flag BOOLEAN NOT NULL, payload BYTEA)",
+            "CREATE INDEX by_project ON tasks(project_id)",
+            "INSERT INTO projects VALUES (7,'alpha'),(8,'beta'),(9,'gamma')",
+            "INSERT INTO tasks VALUES (10,7,1,false,'\\x00ff'::bytea),(20,7,2,false,'\\x'::bytea),(25,8,3,true,NULL),(30,7,4,true,'\\x01'::bytea),(40,7,NULL,true,NULL),(50,NULL,9,true,NULL)",
+            "CREATE TABLE unique_test(a INTEGER PRIMARY KEY,b INTEGER UNIQUE,c INTEGER UNIQUE)",
+            "INSERT INTO unique_test VALUES (1,10,20),(2,30,40)",
+        ] {
+            execute_both(&reference, &mut conn, sql)?;
+        }
+        for (sql, ordered) in [
+            (
+                "SELECT id FROM tasks WHERE project_id=7 ORDER BY id LIMIT 2",
+                true,
+            ),
+            (
+                "SELECT id FROM tasks WHERE project_id=7 AND flag=TRUE ORDER BY id LIMIT 2",
+                true,
+            ),
+            (
+                "SELECT id,value FROM tasks ORDER BY value DESC NULLS LAST,id",
+                true,
+            ),
+            (
+                "SELECT id,payload FROM tasks WHERE id>=20 AND id<50 ORDER BY id DESC",
+                true,
+            ),
+            (
+                "SELECT id FROM tasks WHERE project_id IS NULL OR value IS NULL ORDER BY id",
+                true,
+            ),
+            (
+                "SELECT p.title,t.id FROM projects p INNER JOIN tasks t ON p.id=t.project_id ORDER BY t.id",
+                true,
+            ),
+            (
+                "SELECT project_id, COUNT(*), COUNT(value), SUM(value) FROM tasks GROUP BY project_id ORDER BY project_id",
+                true,
+            ),
+            ("SELECT COUNT(*), SUM(value) FROM tasks WHERE id=0", true),
+            (
+                "SELECT NULL AND FALSE, NULL OR TRUE, NULL = NULL, '42'::INTEGER, -2147483648::BIGINT, 'a' || 'b'",
+                true,
+            ),
+            ("SELECT id FROM tasks WHERE value BETWEEN 2 AND 9", false),
+            (
+                "UPDATE tasks SET value=value+1 WHERE id=10 RETURNING value",
+                true,
+            ),
+        ] {
+            compare(&reference, &mut conn, sql, ordered)?;
+        }
+        // A targeted conflict can skip a row that would also hit another
+        // unique index. A conflict solely on a different index still fails.
+        execute_both(
+            &reference,
+            &mut conn,
+            "INSERT INTO unique_test VALUES (3,10,40) ON CONFLICT(c) DO NOTHING",
+        )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "INSERT INTO unique_test VALUES(3,10,50) ON CONFLICT(c) DO NOTHING",
+            "23505",
+        )?;
+        // Nondeferrable PostgreSQL uniqueness is checked during row changes.
+        assert_error(
+            &reference,
+            &mut conn,
+            "UPDATE unique_test SET b=40-b",
+            "23505",
+        )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "INSERT INTO tasks VALUES (51,77,1,true,NULL)",
+            "23503",
+        )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "DELETE FROM projects WHERE id=7",
+            "23503",
+        )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "INSERT INTO tasks VALUES (51,7,-1,true,NULL)",
+            "23514",
+        )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "INSERT INTO tasks VALUES (51,7,1,NULL,NULL)",
+            "23502",
+        )?;
+        compare(
+            &reference,
+            &mut conn,
+            "SELECT * FROM unique_test ORDER BY a",
+            true,
+        )?;
+        compare(
+            &reference,
+            &mut conn,
+            "SELECT id,value FROM tasks ORDER BY id",
+            true,
+        )?;
+        Ok(())
+    }
+}

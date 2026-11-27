@@ -1,0 +1,265 @@
+//! The logical key and row format is independent of redb's file format.
+
+use crate::types::SqlType;
+use crate::{Error, ErrorKind, Result, Value};
+
+const ROW_VERSION: u32 = 1;
+
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|byte| *byte != 0xff)?;
+    let mut upper = prefix[..=last].to_vec();
+    upper[last] += 1;
+    Some(upper)
+}
+
+pub(crate) fn push_key(out: &mut Vec<u8>, value: &Value) {
+    use Value::*;
+    if *value == Null {
+        out.push(1);
+        return;
+    }
+    out.push(0);
+    match value {
+        Boolean(value) => out.push(u8::from(*value)),
+        Integer(value) => out.extend_from_slice(&((*value as u32) ^ (1 << 31)).to_be_bytes()),
+        BigInt(value) => out.extend_from_slice(&((*value as u64) ^ (1 << 63)).to_be_bytes()),
+        Text(value) => escaped(out, value.as_bytes()),
+        Bytea(value) => escaped(out, value),
+        Null => unreachable!(),
+    }
+}
+
+fn escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &byte in bytes {
+        out.push(byte);
+        if byte == 0 {
+            out.push(0xff);
+        }
+    }
+    out.extend_from_slice(&[0, 0]);
+}
+
+fn corrupt() -> Error {
+    Error::new(ErrorKind::Corrupt, "malformed logical row or index key")
+}
+
+fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
+    let (value, remaining) = data.split_at_checked(count).ok_or_else(corrupt)?;
+    *data = remaining;
+    Ok(value)
+}
+
+pub(crate) fn read_key(data: &mut &[u8], ty: SqlType) -> Result<Value> {
+    use SqlType::*;
+    match take(data, 1)?[0] {
+        1 => return Ok(Value::Null),
+        0 => {}
+        _ => return Err(corrupt()),
+    }
+    Ok(match ty {
+        Boolean => Value::Boolean(read_bool(data)?),
+        Integer => Value::Integer(
+            (u32::from_be_bytes(take(data, 4)?.try_into().unwrap()) ^ (1 << 31)) as i32,
+        ),
+        BigInt => Value::BigInt(
+            (u64::from_be_bytes(take(data, 8)?.try_into().unwrap()) ^ (1 << 63)) as i64,
+        ),
+        Text | Bytea => {
+            let mut decoded = Vec::new();
+            loop {
+                let byte = take(data, 1)?[0];
+                if byte != 0 {
+                    decoded.push(byte);
+                    continue;
+                }
+                match take(data, 1)?[0] {
+                    0 => break,
+                    0xff => decoded.push(0),
+                    _ => return Err(corrupt()),
+                }
+            }
+            if ty == Text {
+                Value::Text(String::from_utf8(decoded).map_err(|_| corrupt())?)
+            } else {
+                Value::Bytea(decoded)
+            }
+        }
+    })
+}
+
+pub(crate) fn encode_row(values: &[Value]) -> Result<Vec<u8>> {
+    let bitmap_size = values.len().div_ceil(8);
+    let mut out = Vec::with_capacity(
+        4 + bitmap_size
+            + values
+                .iter()
+                .map(|v| match v {
+                    Value::Null => 0,
+                    Value::Boolean(_) => 1,
+                    Value::Integer(_) => 4,
+                    Value::BigInt(_) => 8,
+                    Value::Text(text) => 4 + text.len(),
+                    Value::Bytea(bytes) => 4 + bytes.len(),
+                })
+                .sum::<usize>(),
+    );
+    out.extend_from_slice(&ROW_VERSION.to_be_bytes());
+    out.resize(4 + bitmap_size, 0);
+    for (i, value) in values.iter().enumerate() {
+        match value {
+            Value::Null => out[4 + i / 8] |= 1 << (i % 8),
+            Value::Boolean(value) => out.push(u8::from(*value)),
+            Value::Integer(value) => out.extend_from_slice(&value.to_be_bytes()),
+            Value::BigInt(value) => out.extend_from_slice(&value.to_be_bytes()),
+            Value::Text(value) => push_bytes(&mut out, value.as_bytes())?,
+            Value::Bytea(value) => push_bytes(&mut out, value)?,
+        }
+    }
+    Ok(out)
+}
+
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let size = u32::try_from(bytes.len()).map_err(|_| {
+        Error::new(
+            ErrorKind::ResourceLimit,
+            "column exceeds the logical row format",
+        )
+    })?;
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn read_bool(data: &mut &[u8]) -> Result<bool> {
+    match take(data, 1)?[0] {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(corrupt()),
+    }
+}
+
+fn read_bytes<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let length = u32::from_be_bytes(take(data, 4)?.try_into().unwrap());
+    take(data, length as usize)
+}
+
+pub(crate) fn decode_row(bytes: &[u8], types: &[SqlType]) -> Result<Vec<Value>> {
+    let mut values = Vec::with_capacity(types.len());
+    decode_row_into(bytes, types, &mut values)?;
+    Ok(values)
+}
+
+pub(crate) fn decode_row_into(
+    mut bytes: &[u8],
+    types: &[SqlType],
+    values: &mut Vec<Value>,
+) -> Result<()> {
+    if take(&mut bytes, 4)? != ROW_VERSION.to_be_bytes() {
+        return Err(corrupt());
+    }
+    let bitmap = take(&mut bytes, types.len().div_ceil(8))?;
+    values.clear();
+    values.reserve(types.len());
+    for (i, ty) in types.iter().enumerate() {
+        let value = if bitmap[i / 8] & (1 << (i % 8)) != 0 {
+            Value::Null
+        } else {
+            match ty {
+                SqlType::Boolean => Value::Boolean(read_bool(&mut bytes)?),
+                SqlType::Integer => {
+                    Value::Integer(i32::from_be_bytes(take(&mut bytes, 4)?.try_into().unwrap()))
+                }
+                SqlType::BigInt => {
+                    Value::BigInt(i64::from_be_bytes(take(&mut bytes, 8)?.try_into().unwrap()))
+                }
+                SqlType::Text => Value::Text(
+                    std::str::from_utf8(read_bytes(&mut bytes)?)
+                        .map_err(|_| corrupt())?
+                        .to_owned(),
+                ),
+                SqlType::Bytea => Value::Bytea(read_bytes(&mut bytes)?.to_vec()),
+            }
+        };
+        values.push(value);
+    }
+    if !bytes.is_empty() {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_vectors_and_prefixes_match_logical_order() {
+        let mut bytes = Vec::new();
+        push_key(&mut bytes, &Value::Integer(i32::MIN));
+        assert_eq!(bytes, [0, 0, 0, 0, 0]);
+        bytes.clear();
+        push_key(&mut bytes, &Value::Integer(7));
+        assert_eq!(bytes, [0, 0x80, 0, 0, 7]);
+        assert_eq!(prefix_successor(&[0, 255, 255]), Some(vec![1]));
+        assert_eq!(prefix_successor(&[255, 255]), None);
+
+        for (ty, values) in [
+            (
+                SqlType::BigInt,
+                vec![
+                    Value::BigInt(i64::MIN),
+                    Value::BigInt(-1),
+                    Value::BigInt(0),
+                    Value::BigInt(i64::MAX),
+                    Value::Null,
+                ],
+            ),
+            (
+                SqlType::Bytea,
+                vec![
+                    Value::Bytea(vec![]),
+                    Value::Bytea(vec![0]),
+                    Value::Bytea(vec![0, 0]),
+                    Value::Bytea(vec![0, 255]),
+                    Value::Bytea(vec![1]),
+                    Value::Bytea(vec![255, 255]),
+                    Value::Null,
+                ],
+            ),
+        ] {
+            let mut previous = Vec::new();
+            for value in values {
+                let mut encoded = Vec::new();
+                push_key(&mut encoded, &value);
+                assert!(previous < encoded);
+                let mut remaining = encoded.as_slice();
+                assert_eq!(read_key(&mut remaining, ty).unwrap(), value);
+                assert!(remaining.is_empty());
+                previous = encoded;
+            }
+        }
+    }
+
+    #[test]
+    fn row_codec_round_trips_and_rejects_truncation() {
+        let types = [
+            SqlType::Integer,
+            SqlType::Text,
+            SqlType::BigInt,
+            SqlType::Boolean,
+            SqlType::Bytea,
+        ];
+        let row = [
+            Value::Integer(-7),
+            Value::Text("abc".into()),
+            Value::Null,
+            Value::Boolean(true),
+            Value::Bytea(vec![0xff, 0]),
+        ];
+        let encoded = encode_row(&row).unwrap();
+        assert_eq!(decode_row(&encoded, &types).unwrap(), row);
+        for prefix in 0..encoded.len() {
+            assert!(decode_row(&encoded[..prefix], &types).is_err());
+        }
+    }
+}

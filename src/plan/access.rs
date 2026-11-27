@@ -1,0 +1,432 @@
+//! Index selection and parameterized byte bounds for the shared physical tables.
+
+use super::Order;
+use crate::catalog::{Index, Table};
+use crate::expr::{Binary, Expr, ExprKind, Is};
+use crate::storage::codec::{prefix_successor, push_key};
+use crate::{Error, ErrorKind, Params, Result, Value};
+
+#[derive(Debug, Clone)]
+pub(crate) enum AccessPath {
+    PrimaryPoint,
+    UniquePoint(Index),
+    RowRange,
+    IndexRange(Index),
+}
+
+#[derive(Debug, Clone)]
+struct Equality {
+    value: Expr,
+    allow_null: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Interval {
+    op: Binary,
+    value: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Access {
+    pub(crate) path: AccessPath,
+    pub(crate) ordered: bool,
+    pub(crate) reverse: bool,
+    pub(crate) covered: bool,
+    pub(crate) exact_predicate: bool,
+    equality: Vec<Equality>,
+    intervals: Vec<Interval>,
+    columns: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum KeyRange {
+    Empty,
+    Point(Vec<u8>),
+    Range {
+        lower: Vec<u8>,
+        upper: Option<Vec<u8>>,
+    },
+}
+
+fn key_source(expr: &Expr, offset: usize) -> bool {
+    match expr.kind {
+        ExprKind::Column(index) => index < offset,
+        ExprKind::Literal(_) | ExprKind::Parameter(_) => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug)]
+struct Condition {
+    column: usize,
+    op: Binary,
+    value: Expr,
+    allow_null: bool,
+}
+
+fn conditions(expr: &Expr, offset: usize, width: usize, into: &mut Vec<Condition>) {
+    let belongs = |index: usize| index >= offset && index - offset < width;
+    match &expr.kind {
+        ExprKind::Binary(Binary::And, a, b) => {
+            conditions(a, offset, width, into);
+            conditions(b, offset, width, into);
+        }
+        ExprKind::Binary(op, a, b)
+            if matches!(
+                op,
+                Binary::Eq | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge
+            ) =>
+        {
+            if let ExprKind::Column(index) = a.kind
+                && belongs(index)
+                && key_source(b, offset)
+            {
+                into.push(Condition {
+                    column: index - offset,
+                    op: *op,
+                    value: b.as_ref().clone(),
+                    allow_null: false,
+                });
+                return;
+            }
+            if let ExprKind::Column(index) = b.kind
+                && belongs(index)
+                && key_source(a, offset)
+            {
+                into.push(Condition {
+                    column: index - offset,
+                    op: op.flip_comparison(),
+                    value: a.as_ref().clone(),
+                    allow_null: false,
+                });
+            }
+        }
+        ExprKind::Is(Is::Null, false, child) => {
+            if let ExprKind::Column(index) = child.kind
+                && belongs(index)
+            {
+                into.push(Condition {
+                    column: index - offset,
+                    op: Binary::Eq,
+                    value: Expr::literal(Value::Null),
+                    allow_null: true,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+// An equality prefix proves only the matching conjuncts that are actually
+// encoded into the bound. In particular a shorter unique guard does not prove
+// predicates on the primary-key suffix, and wider numeric ranges can fall back.
+fn exact_equality(expr: &Expr, columns: &[usize], equality: &[Equality], offset: usize) -> bool {
+    let matches = |column: &Expr, value: &Expr, allow_null| {
+        if let ExprKind::Column(index) = column.kind {
+            columns.iter().zip(equality).any(|(col, eq)| {
+                index == col + offset && eq.allow_null == allow_null && eq.value == *value
+            })
+        } else {
+            false
+        }
+    };
+    match &expr.kind {
+        ExprKind::Binary(Binary::And, left, right) => {
+            exact_equality(left, columns, equality, offset)
+                && exact_equality(right, columns, equality, offset)
+        }
+        ExprKind::Binary(Binary::Eq, left, right) => {
+            matches(left, right, false) || matches(right, left, false)
+        }
+        ExprKind::Is(Is::Null, false, child) => matches(child, &Expr::literal(Value::Null), true),
+        _ => false,
+    }
+}
+
+fn ordered(
+    table: &Table,
+    columns: &[usize],
+    fixed: usize,
+    order: &[Order],
+    offset: usize,
+) -> Option<bool> {
+    let mut remaining = order.iter().filter(|term| {
+        !matches!(term.expr.kind, ExprKind::Column(c) if c >= offset && columns[..fixed].contains(&(c-offset)))
+    });
+    let Some(first) = remaining.next() else {
+        return Some(false);
+    };
+    let reverse = !first.ascending;
+    let mut ordered_columns = columns[fixed..]
+        .iter()
+        .filter(|index| !columns[..fixed].contains(index));
+    let mut seen = Vec::new();
+    for term in std::iter::once(first).chain(remaining) {
+        let ExprKind::Column(index) = term.expr.kind else {
+            return None;
+        };
+        let index = index.checked_sub(offset)?;
+        if seen.contains(&index) {
+            continue;
+        }
+        let column = table.columns.get(index)?;
+        if reverse == term.ascending || (column.nullable && term.nulls_first != reverse) {
+            return None;
+        }
+        let next = ordered_columns.find(|c| !seen.contains(c));
+        if next != Some(&index) {
+            return None;
+        }
+        seen.push(index);
+    }
+    Some(reverse)
+}
+
+pub(super) fn choose(
+    table: &Table,
+    offset: usize,
+    predicate: Option<&Expr>,
+    order: &[Order],
+    required: &[&Expr],
+    allow_cover: bool,
+    joining: bool,
+) -> Access {
+    let mut terms = Vec::new();
+    if let Some(predicate) = predicate {
+        conditions(predicate, offset, table.columns.len(), &mut terms);
+    }
+    let mut best = None;
+    for index in table.all_indexes() {
+        let mut columns = index.columns.clone();
+        if !index.primary {
+            columns.extend(table.primary.columns.iter().copied());
+        }
+        let mut equality = Vec::new();
+        for column in &columns {
+            let Some(eq) = terms
+                .iter()
+                .find(|term| term.column == *column && term.op == Binary::Eq)
+            else {
+                break;
+            };
+            equality.push(Equality {
+                value: eq.value.clone(),
+                allow_null: eq.allow_null,
+            });
+        }
+        let point = index.primary && equality.len() == columns.len();
+        let unique = !index.primary
+            && index.unique
+            && equality.len() >= index.columns.len()
+            && equality[..index.columns.len()]
+                .iter()
+                .all(|eq| !eq.allow_null);
+        let intervals = if let Some(next) = columns.get(equality.len()) {
+            terms
+                .iter()
+                .filter(|condition| condition.column == *next && condition.op != Binary::Eq)
+                .map(|condition| Interval {
+                    op: condition.op,
+                    value: condition.value.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let coverage = columns.iter().map(|c| c + offset).collect::<Vec<_>>();
+        let covered =
+            !index.primary && allow_cover && required.iter().all(|expr| expr.covered(&coverage));
+        let ordering = if point || unique {
+            Some(false)
+        } else {
+            ordered(table, &columns, equality.len(), order, offset)
+        };
+        let useful = index.primary
+            || point
+            || unique
+            || !equality.is_empty()
+            || !intervals.is_empty()
+            || (!order.is_empty() && ordering.is_some())
+            || (covered && !joining);
+        if !useful {
+            continue;
+        }
+        let path = if point {
+            AccessPath::PrimaryPoint
+        } else if unique {
+            AccessPath::UniquePoint(index.clone())
+        } else if index.primary {
+            AccessPath::RowRange
+        } else {
+            AccessPath::IndexRange(index.clone())
+        };
+        // Prefer a point lookup, then bounded access. A compatible order or
+        // covering index avoids more work on reads with comparable bounds.
+        let score = (
+            if point {
+                3
+            } else if unique {
+                2
+            } else if !equality.is_empty() || !intervals.is_empty() {
+                1
+            } else {
+                0
+            },
+            equality.len(),
+            !intervals.is_empty(),
+            !order.is_empty() && ordering.is_some(),
+            covered,
+            index.primary,
+        );
+        let fixed = if unique {
+            index.columns.len()
+        } else {
+            equality.len()
+        };
+        let exact_predicate = !joining
+            && predicate.is_none_or(|predicate| {
+                exact_equality(predicate, &columns[..fixed], &equality[..fixed], offset)
+            });
+        if best.as_ref().is_none_or(|(old, _)| score > *old) {
+            best = Some((
+                score,
+                Access {
+                    path,
+                    ordered: ordering.is_some(),
+                    reverse: ordering.unwrap_or(false),
+                    covered,
+                    exact_predicate,
+                    columns,
+                    equality,
+                    intervals,
+                },
+            ));
+        }
+    }
+    best.expect("every table has a primary index").1
+}
+
+impl Access {
+    pub(crate) fn range(
+        &self,
+        table: &Table,
+        outer: &[Value],
+        params: Params<'_>,
+    ) -> Result<KeyRange> {
+        let (id, eq_len) = match &self.path {
+            AccessPath::PrimaryPoint | AccessPath::RowRange => (table.id, self.equality.len()),
+            AccessPath::UniquePoint(index) => (index.id, index.columns.len()),
+            AccessPath::IndexRange(index) => (index.id, self.equality.len()),
+        };
+        let mut prefix = id.to_be_bytes().to_vec();
+        for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
+            let value = eq.value.eval(outer, params, &[])?;
+            if value == Value::Null && !eq.allow_null {
+                return Ok(KeyRange::Empty);
+            }
+            let value = match value.assign(table.types[*column]) {
+                Ok(value) => value,
+                Err(error) if error.kind() == ErrorKind::NumericOverflow => {
+                    return Ok(KeyRange::Empty);
+                }
+                Err(error) => return Err(error),
+            };
+            push_key(&mut prefix, &value);
+        }
+        if matches!(
+            self.path,
+            AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
+        ) {
+            return Ok(KeyRange::Point(prefix));
+        }
+        let mut lower = prefix.clone();
+        let mut upper = prefix_successor(&prefix);
+        if let Some(next) = self.columns.get(eq_len) {
+            for interval in &self.intervals {
+                let value = interval.value.eval(outer, params, &[])?;
+                if value == Value::Null {
+                    return Ok(KeyRange::Empty);
+                }
+                let value = match value.assign(table.types[*next]) {
+                    Ok(value) => value,
+                    // A wider integer bound may lie outside this column's domain.
+                    // Scan the equality prefix and allow the residual comparison to decide.
+                    Err(error) if error.kind() == ErrorKind::NumericOverflow => continue,
+                    Err(error) => return Err(error),
+                };
+                let mut bound = prefix.clone();
+                push_key(&mut bound, &value);
+                match interval.op {
+                    Binary::Ge => {
+                        if bound > lower {
+                            lower = bound;
+                        }
+                    }
+                    Binary::Gt => {
+                        let Some(successor) = prefix_successor(&bound) else {
+                            return Ok(KeyRange::Empty);
+                        };
+                        if successor > lower {
+                            lower = successor;
+                        }
+                    }
+                    Binary::Lt | Binary::Le => {
+                        let new = if interval.op == Binary::Lt {
+                            Some(bound)
+                        } else {
+                            prefix_successor(&bound)
+                        };
+                        if let Some(new) = new
+                            && upper.as_ref().is_none_or(|old| new < *old)
+                        {
+                            upper = Some(new);
+                        }
+                    }
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidState,
+                            "invalid range operator",
+                        ));
+                    }
+                }
+            }
+        }
+        if upper.as_ref().is_some_and(|upper| lower >= *upper) {
+            Ok(KeyRange::Empty)
+        } else {
+            Ok(KeyRange::Range { lower, upper })
+        }
+    }
+
+    pub(crate) fn description(&self, table: &Table) -> String {
+        let name = match &self.path {
+            AccessPath::PrimaryPoint => format!("PrimaryKeyLookup({})", table.name),
+            AccessPath::UniquePoint(index) => {
+                let kind = if self.covered {
+                    "UniqueIndexOnlyLookup"
+                } else {
+                    "UniqueLookup"
+                };
+                format!("{kind}({}.{})", table.name, index.name)
+            }
+            AccessPath::RowRange if self.equality.is_empty() && self.intervals.is_empty() => {
+                format!("TableScan({})", table.name)
+            }
+            AccessPath::RowRange => format!("PrimaryKeyRange({})", table.name),
+            AccessPath::IndexRange(index) => {
+                let kind = if self.covered {
+                    "IndexOnlyScan"
+                } else {
+                    "IndexScan"
+                };
+                format!("{kind}({}.{})", table.name, index.name)
+            }
+        };
+        format!(
+            "{name}[equality_prefix={}, range={}, {}]",
+            self.equality.len(),
+            !self.intervals.is_empty(),
+            if self.reverse { "reverse" } else { "forward" }
+        )
+    }
+}

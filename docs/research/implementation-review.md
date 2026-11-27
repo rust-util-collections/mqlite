@@ -1,0 +1,38 @@
+# Implementation reviews and verification
+
+The implementation checkpoints use independent local CLI sessions. Each session received a frozen source packet and a short English review prompt. Reviewers were asked to identify concrete defects and did not run tests or edit repository files. The project verified or reproduced claims independently.
+
+## M0: File lifecycle and transaction admission
+
+Clients: Grok Build 1.0.92 (`grok-4.7-build-fast`), Claude Code 2.1.332 (`moonshotai/kimi-k3.1-pro[1m]`), and OpenCode 2.4.2 (`omm/deepseek/deepseek-v4.1-flash`).
+
+The initial common packet contained the storage adapter, database lifecycle, writer admission, transaction entry and native lifetime tests. Its SHA-256 was `66dbd9e45315866176ad562bb7d307edbfb0cc1d50e3d23725b5efbc4bc16f54`. Claude Code and OpenCode completed normally. Grok's initial nonstreaming request timed out without a public answer. A second review of the critical lifecycle and admission source (SHA-256 `2cd23c6562b0f2deb9fd57a57a99fe3ae3fef2b0c011580e094a4496681cd35a`) completed normally.
+
+| Finding | Disposition and evidence |
+|---|---|
+| Claude Code: a pathname replacement between identity registration and redb open could associate two different inodes. | Adopted. Existing paths are opened without create/truncate, the nonempty descriptor supplies the identity, and that descriptor is passed to redb. The pathname identity is checked again. redb 5.0.0 initializes an empty backend only. See `src/storage/redb_store.rs` and the [native entry points](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/db.rs#L2390-L2498). |
+| Claude Code: remove the newly created file on any initialization or synchronization failure. | Rejected for uncertain publication. The lifecycle contract preserves a potentially committed file for reconciliation. Opening an incomplete file reports an error; repeated explicit creation never overwrites it. |
+| OpenCode: the writer permit might drop before native ownership on an error. | Verified against native signatures. Both native terminal methods consume the write transaction. Rust destroys that ownership before returning their Result. Fault status is published before mqldb releases the permit. Tests inject actual native commit errors and verify that subsequent writers cannot enter. |
+| OpenCode: native close with a live transaction might release file registration too early. | The public lifecycle rejects close before consuming the native handle while any connection, request, reader or writer remains. Cold maintenance keeps registration through close, copy and reopen. Lifecycle tests cover InUse, aliases and shared handle invalidation. |
+| Grok: the reviewed cancellation notification and registration ordering do not lose the wakeup, and the native store drops before its file registration. | Confirmed. Cancellation publishes its flag and coordinates notifications with the state mutex. FIFO, timeout, cancellation, fatal wakeup and maintenance drain have deterministic tests. |
+
+## SQL and relational consistency
+
+The common packet covered savepoint frames, access-path selection, scans and mutation execution, with SHA-256 `b519027e1505eeadcb3740e5a4528cac6b8fe28b1103d619b26e03a64e9837b6`. All three clients returned public reviews successfully, with the same configured models as at M0.
+
+| Finding | Disposition and evidence |
+|---|---|
+| Grok and Claude Code: a unique-value swap involving two rows should succeed when its final keys are distinct. | Rejected. The design implements nondeferrable PostgreSQL uniqueness, which can reject a conflicting intermediate row update. An actual PostgreSQL 18.1 reference process returns SQLSTATE 23505 for the tested swap. mqldb returns the same state and restores the original rows. |
+| Claude Code: a conflict on both the specified DO NOTHING target and a different unique index must fail. | Rejected after differential verification. PostgreSQL 18.1 skips this row when the specified arbiter conflicts, and returns 23505 for a conflict solely on another index. mqldb matches both observations. |
+| Grok: self-referential foreign keys and references to a non-primary unique key could be checked against the wrong row image. | These features are outside the first-release contract. The binder permits immediate references to the primary key of another table, and orders child components to match the parent key. Composite references and concurrent deletion/insertion have public SQL tests. |
+| OpenCode: a leading prefix of a composite unique index could be selected as a unique point lookup. | The predicate already requires all index columns to have non-NULL equalities before choosing UniquePoint. Added an end-to-end regression for partial and complete keys, UPDATE and DELETE on the prefix. |
+| OpenCode: releasing multiple savepoint frames should preserve the youngest before-image. | The retained ancestor needs the earliest image from the oldest released descendant when it has no previous image. The integration test releases an older marker with a younger descendant and restores rows and unique entries to the outer marker. Replay now processes frames individually in reverse order, reducing transient undo allocations. |
+
+The reference process was built from the official PostgreSQL 18.1 distribution with C collation and exercised the shared query and constraint cases through `tests/postgres18.rs`. These reviews and regressions do not establish release performance or physical power-loss guarantees.
+
+## Read-path concurrency optimization
+
+The shared native-root and per-connection activity changes were reviewed independently by the same three CLI clients. Packet SHA-256: `a1daacd4ea2d2747f1c5295c54e8af19f6801441ad264c84bc4abe2e653d8f83`.
+
+- Claude Code and Grok identified that an internal read permit retained only the activity slot while the connection registration could be dropped independently. The public borrowing contract prevented this through existing session calls, but the underlying lifecycle was made stronger: read leases now retain a reference-counted connection registration until release. A test drops the independent connection handle, verifies that maintenance and close remain InUse, then releases the lease and verifies close can start.
+- OpenCode suggested holding a write lock through native commit so every overlapping read would receive the new root. This would block snapshot readers for the duration of synchronization and is unnecessary for linearizability. A reader overlapping the writer may legitimately observe the preceding committed state. The cache generation is published after native commit and before acknowledgment. A concurrent acknowledgment test requires every later read to see at least the acknowledged version, while a preexisting read-only transaction retains its original value.

@@ -1,6 +1,6 @@
 //! Backend-independent errors returned through the public API.
 
-use std::{error, fmt};
+use std::{error, fmt, io};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -10,6 +10,39 @@ pub enum ErrorKind {
     NotImplemented,
     WrongConnection,
     RollbackFailed,
+    AlreadyExists,
+    NotFound,
+    InvalidDatabase,
+    UnsupportedFormat,
+    InUse,
+    Closed,
+    Busy,
+    Cancelled,
+    ReadOnly,
+    FailedTransaction,
+    RolledBack,
+    CommitUnknown,
+    InvalidSavepoint,
+    InvalidState,
+    Syntax,
+    InvalidParameter,
+    TypeMismatch,
+    TableNotFound,
+    ColumnNotFound,
+    AmbiguousColumn,
+    DuplicateObject,
+    UniqueViolation,
+    NotNullViolation,
+    CheckViolation,
+    ForeignKeyViolation,
+    Dependency,
+    NumericOverflow,
+    DivisionByZero,
+    ResourceLimit,
+    Cardinality,
+    Corrupt,
+    Storage,
+    InvalidArgument,
 }
 
 #[derive(Debug)]
@@ -17,21 +50,59 @@ pub struct Error(Detail);
 
 #[derive(Debug)]
 enum Detail {
-    NotImplemented(&'static str),
-    WrongConnection,
+    Message {
+        kind: ErrorKind,
+        message: String,
+        source: Option<Box<dyn error::Error + Send + Sync>>,
+    },
     RollbackFailed(Box<(Error, Error)>),
 }
 
 impl Error {
-    pub(crate) fn not_implemented(operation: &'static str) -> Self {
-        Self(Detail::NotImplemented(operation))
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self(Detail::Message {
+            kind,
+            message: message.into(),
+            source: None,
+        })
+    }
+
+    pub(crate) fn caused_by(
+        kind: ErrorKind,
+        source: impl error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self(Detail::Message {
+            kind,
+            message: source.to_string(),
+            source: Some(Box::new(source)),
+        })
+    }
+
+    pub(crate) fn io(source: io::Error) -> Self {
+        let kind = match source.kind() {
+            io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
+            io::ErrorKind::NotFound => ErrorKind::NotFound,
+            io::ErrorKind::InvalidData => ErrorKind::InvalidDatabase,
+            _ => ErrorKind::Storage,
+        };
+        Self::caused_by(kind, source)
+    }
+
+    pub(crate) fn not_implemented(operation: &str) -> Self {
+        Self::new(
+            ErrorKind::NotImplemented,
+            format!("{operation} is not supported"),
+        )
     }
 
     pub(crate) fn wrong_connection() -> Self {
-        Self(Detail::WrongConnection)
+        Self::new(
+            ErrorKind::WrongConnection,
+            "prepared statement belongs to another connection",
+        )
     }
 
-    /// Keep the operation error when aborting its transaction.
+    /// Preserve both causes when aborting a failed transaction also fails.
     pub(crate) fn after_rollback(self, rollback: Result<()>) -> Self {
         match rollback {
             Ok(()) => self,
@@ -40,9 +111,8 @@ impl Error {
     }
 
     pub fn kind(&self) -> ErrorKind {
-        match self.0 {
-            Detail::NotImplemented(_) => ErrorKind::NotImplemented,
-            Detail::WrongConnection => ErrorKind::WrongConnection,
+        match &self.0 {
+            Detail::Message { kind, .. } => *kind,
             Detail::RollbackFailed(_) => ErrorKind::RollbackFailed,
         }
     }
@@ -57,9 +127,46 @@ impl Error {
 
     /// A SQLSTATE code, when the error has a SQL counterpart.
     pub fn sqlstate(&self) -> Option<&'static str> {
-        match self.0 {
-            Detail::NotImplemented(_) => Some("0A000"),
-            Detail::WrongConnection | Detail::RollbackFailed(_) => None,
+        Some(match self.kind() {
+            ErrorKind::NotImplemented => "0A000",
+            ErrorKind::Busy => "55P03",
+            ErrorKind::Cancelled => "57014",
+            ErrorKind::ReadOnly => "25006",
+            ErrorKind::FailedTransaction => "25P02",
+            ErrorKind::RolledBack => "40000",
+            ErrorKind::CommitUnknown => "40003",
+            ErrorKind::InvalidSavepoint => "3B001",
+            ErrorKind::InvalidState => "25000",
+            ErrorKind::Syntax => "42601",
+            ErrorKind::InvalidParameter => "22023",
+            ErrorKind::TypeMismatch => "42804",
+            ErrorKind::TableNotFound => "42P01",
+            ErrorKind::ColumnNotFound => "42703",
+            ErrorKind::AmbiguousColumn => "42702",
+            ErrorKind::DuplicateObject => "42710",
+            ErrorKind::UniqueViolation => "23505",
+            ErrorKind::NotNullViolation => "23502",
+            ErrorKind::CheckViolation => "23514",
+            ErrorKind::ForeignKeyViolation => "23503",
+            ErrorKind::Dependency => "2BP01",
+            ErrorKind::NumericOverflow => "22003",
+            ErrorKind::DivisionByZero => "22012",
+            ErrorKind::ResourceLimit => "54000",
+            ErrorKind::Cardinality => "21000",
+            ErrorKind::Corrupt => "XX001",
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn requires_reopen(&self) -> bool {
+        match self.kind() {
+            ErrorKind::Storage | ErrorKind::Corrupt | ErrorKind::CommitUnknown => true,
+            ErrorKind::RollbackFailed => {
+                self.rollback_errors().is_some_and(|(operation, rollback)| {
+                    operation.requires_reopen() || rollback.requires_reopen()
+                })
+            }
+            _ => false,
         }
     }
 }
@@ -67,10 +174,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            Detail::NotImplemented(operation) => write!(f, "{operation} is not implemented"),
-            Detail::WrongConnection => {
-                f.write_str("prepared statement belongs to another connection")
-            }
+            Detail::Message { message, .. } => f.write_str(message),
             Detail::RollbackFailed(errors) => write!(
                 f,
                 "operation failed ({}), then rollback failed ({})",
@@ -82,8 +186,10 @@ impl fmt::Display for Error {
 
 impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        let (_, rollback) = self.rollback_errors()?;
-        Some(rollback)
+        match &self.0 {
+            Detail::Message { source, .. } => source.as_deref().map(|e| e as &dyn error::Error),
+            Detail::RollbackFailed(errors) => Some(&errors.1),
+        }
     }
 }
 
