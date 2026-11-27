@@ -45,10 +45,16 @@ pub(crate) fn query(
     txn: &mut TxnView,
 ) -> Result<Cursor> {
     let cursor = match plan.as_ref() {
-        PhysicalPlan::Explain(description) => Cursor::buffered(
-            vec![vec![Value::Text(description.clone())]],
-            StatementStats::default(),
-        ),
+        PhysicalPlan::Explain(description) => {
+            budget(
+                description.len().saturating_add(size_of::<Value>()),
+                txn.statement_limit(),
+            )?;
+            Cursor::buffered(
+                vec![vec![Value::Text(description.clone())]],
+                StatementStats::default(),
+            )
+        }
         PhysicalPlan::Select {
             statement,
             access,

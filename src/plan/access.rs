@@ -475,11 +475,98 @@ impl Access {
                 format!("{kind}({}.{})", table.name, index.name)
             }
         };
+        let effective_equalities = match &self.path {
+            AccessPath::UniquePoint(index) => index.columns.len(),
+            _ => self.equality.len(),
+        };
+        let column_names = |columns: &[usize]| {
+            columns
+                .iter()
+                .map(|&column| table.columns[column].name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let equality = self
+            .columns
+            .iter()
+            .zip(&self.equality[..effective_equalities])
+            .map(|(&column, eq)| {
+                let column = &table.columns[column].name;
+                if eq.allow_null {
+                    format!("{column} IS NULL")
+                } else {
+                    format!("{column} = {}", describe_input(&eq.value))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        // A unique guard is addressed by the unique tuple, not by the
+        // appended primary key columns of the corresponding query index.
+        let intervals = if matches!(self.path, AccessPath::RowRange | AccessPath::IndexRange(_)) {
+            self.columns
+                .get(effective_equalities)
+                .map(|&column| {
+                    self.intervals
+                        .iter()
+                        .map(|interval| {
+                            format!(
+                                "{} {} {}",
+                                table.columns[column].name,
+                                match interval.op {
+                                    Binary::Lt => "<",
+                                    Binary::Le => "<=",
+                                    Binary::Gt => ">",
+                                    Binary::Ge => ">=",
+                                    _ => unreachable!("bound comparison"),
+                                },
+                                describe_input(&interval.value)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let available = match self.path {
+            AccessPath::UniquePoint(_) | AccessPath::IndexRange(_) => column_names(&self.columns),
+            _ => table
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        };
+        let key_columns = match &self.path {
+            AccessPath::UniquePoint(index) => &self.columns[..index.columns.len()],
+            _ => self.columns.as_slice(),
+        };
         format!(
-            "{name}[equality_prefix={}, range={}, {}]",
-            self.equality.len(),
-            !self.intervals.is_empty(),
-            if self.reverse { "reverse" } else { "forward" }
+            "{name}[keys=({}), equality_prefix={effective_equalities}, equality=({equality}), range=({intervals}), available=({available}), fetch={}, direction={}]",
+            column_names(key_columns),
+            if self.covered {
+                "index_only"
+            } else {
+                "base_row"
+            },
+            if self.reverse { "reverse" } else { "forward" },
         )
+    }
+}
+
+// Key bounds are bound literals or parameter/outer-column references; do not
+// turn EXPLAIN into an execution step or expand large text/binary literals.
+fn describe_input(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Parameter(index) => format!("${}", index + 1),
+        ExprKind::Column(index) => format!("outer_column#{}", index + 1),
+        ExprKind::Literal(Value::Null) => "NULL".into(),
+        ExprKind::Literal(Value::Boolean(value)) => if *value { "TRUE" } else { "FALSE" }.into(),
+        ExprKind::Literal(Value::Integer(value)) => value.to_string(),
+        ExprKind::Literal(Value::BigInt(value)) => value.to_string(),
+        ExprKind::Literal(Value::Text(value)) => format!("TEXT_LITERAL({} bytes)", value.len()),
+        ExprKind::Literal(Value::Bytea(value)) => format!("BYTEA_LITERAL({} bytes)", value.len()),
+        _ => "expression".into(),
     }
 }

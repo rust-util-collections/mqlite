@@ -209,6 +209,78 @@ fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqldb::Result
 }
 
 #[test]
+fn explain_reports_effective_bounds_coverage_filters_and_safe_limit_position() -> mqldb::Result<()>
+{
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut conn = db.connect()?;
+    conn.execute("CREATE TABLE t(a INTEGER,b INTEGER,u INTEGER UNIQUE,bucket INTEGER,flag BOOLEAN,PRIMARY KEY(a,b))", &[])?;
+    conn.execute("CREATE INDEX bucket_idx ON t(bucket)", &[])?;
+    conn.execute("INSERT INTO t VALUES(1,2,3,4,TRUE),(5,6,7,8,FALSE)", &[])?;
+    let explain =
+        |c: &mut mqldb::Connection, sql: &str, args: mqldb::Params<'_>| -> mqldb::Result<String> {
+            let row = c.query_optional(sql, args)?.unwrap();
+            let Some(ValueRef::Text(plan)) = row.get(0) else {
+                panic!("expected plan text")
+            };
+            Ok(plan.to_owned())
+        };
+    let plan = explain(
+        &mut conn,
+        "EXPLAIN SELECT a FROM t WHERE u=$1 AND a=$2",
+        &[ValueRef::Integer(3), ValueRef::Integer(1)],
+    )?;
+    assert!(plan.contains("UniqueIndexOnlyLookup"));
+    assert!(
+        plan.contains("keys=(u), equality_prefix=1, equality=(u = $1)"),
+        "{plan}"
+    );
+    assert!(plan.contains("available=(u,a,b), fetch=index_only"));
+    assert!(plan.contains("ResidualFilter"));
+    assert!(
+        !plan.contains("a = $2"),
+        "primary suffix is not part of the unique guard bound: {plan}"
+    );
+    let plan = explain(
+        &mut conn,
+        "EXPLAIN SELECT b FROM t WHERE bucket >= $1 AND bucket < $2 ORDER BY bucket DESC,a DESC,b DESC LIMIT 2",
+        &[ValueRef::Integer(2), ValueRef::Integer(9)],
+    )?;
+    assert!(plan.contains("IndexOnlyScan(t.bucket_idx)"));
+    assert!(plan.contains("range=(bucket >= $1, bucket < $2)"));
+    assert!(plan.contains("fetch=index_only, direction=reverse"));
+    assert!(plan.contains("Limit[stop_after_qualifying_output]") && !plan.contains("Sort"));
+    let plan = explain(
+        &mut conn,
+        "EXPLAIN SELECT b FROM t WHERE bucket=$1 AND flag=TRUE ORDER BY a,b LIMIT 2",
+        &[ValueRef::Integer(4)],
+    )?;
+    assert!(plan.contains("IndexScan(t.bucket_idx)"));
+    assert!(plan.contains("fetch=base_row") && plan.contains("ResidualFilter"));
+    let plan = explain(
+        &mut conn,
+        "EXPLAIN SELECT COUNT(*) FROM t HAVING COUNT(*)>0 ORDER BY 1 LIMIT 1",
+        &[],
+    )?;
+    assert!(plan.contains("Aggregate -> HavingFilter -> Sort -> Limit[after_materialization]"));
+    let plan = explain(
+        &mut conn,
+        "EXPLAIN UPDATE t SET flag=FALSE WHERE a=1 AND b=2",
+        &[],
+    )?;
+    assert!(plan.contains("PrimaryKeyLookup(t)") && plan.ends_with("Update"));
+    assert_eq!(conn.last_statement_stats().row_writes, 0);
+    assert_eq!(
+        conn.query_optional("SELECT flag FROM t WHERE a=1 AND b=2", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Boolean(true))
+    );
+    db.check_integrity()?;
+    Ok(())
+}
+
+#[test]
 fn typed_operators_bounds_and_null_ordering() -> mqldb::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;

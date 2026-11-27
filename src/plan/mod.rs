@@ -227,31 +227,50 @@ impl PhysicalPlan {
                 }
                 if parts.len() > 1 {
                     parts.push("NestedLoop".into());
+                    if statement.sources.iter().any(|source| source.on.is_some()) {
+                        parts.push("JoinFilter".into());
+                    }
                 }
-                if statement.predicate.is_some() {
+                if statement.predicate.is_some()
+                    && !(access.len() == 1 && access[0].exact_predicate)
+                {
                     parts.push("ResidualFilter".into());
                 }
-                if !statement.aggregates.is_empty() || !statement.group.is_empty() {
+                let grouped = !statement.aggregates.is_empty()
+                    || !statement.group.is_empty()
+                    || statement.having.is_some();
+                if grouped {
                     parts.push("Aggregate".into());
+                }
+                if statement.having.is_some() {
+                    parts.push("HavingFilter".into());
                 }
                 if *sort {
                     parts.push("Sort".into());
                 }
+                if statement.offset.is_some() {
+                    parts.push("Offset".into());
+                }
                 if statement.limit.is_some() {
-                    parts.push("Limit".into());
+                    parts.push(if grouped || *sort {
+                        "Limit[after_materialization]".into()
+                    } else {
+                        "Limit[stop_after_qualifying_output]".into()
+                    });
                 }
                 parts.join(" -> ")
             }
             Self::Modify { statement, access } => {
-                format!(
-                    "{} -> {}",
-                    access.description(&statement.target),
-                    if statement.assignments.is_some() {
-                        "Update"
-                    } else {
-                        "Delete"
-                    }
-                )
+                let mut parts = vec![access.description(&statement.target)];
+                if statement.predicate.is_some() && !access.exact_predicate {
+                    parts.push("ResidualFilter".into());
+                }
+                parts.push(if statement.assignments.is_some() {
+                    "Update".into()
+                } else {
+                    "Delete".into()
+                });
+                parts.join(" -> ")
             }
             Self::Insert(_) => "Insert".into(),
             Self::CreateTable(_) => "CreateTable".into(),
