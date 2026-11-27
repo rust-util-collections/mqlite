@@ -63,6 +63,15 @@ def classify(record, manifest, index, mode, dataset):
     seed = ((manifest["seed"] * 0x9E3779B97F4A7C15) & MASK) ^ index
     require(record["round"] == 0 and record["seed"] == seed, "calibration request seed mismatch")
     require(record["engine"] in ENGINES and record["measurement"] == mode and record["scenario"] == scenario, "calibration scenario mismatch")
+    configurations = {
+        "mqldb": "experimental MMDB WalSync; serializable validation and grouped commits" if manifest.get("mmdb_candidate") else "redb Immediate; FIFO bounded admission",
+        "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
+        "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
+    }
+    if manifest.get("baseline_fair_writes"):
+        for engine in ("sqlite", "turso"):
+            configurations[engine] += ", FIFO client writer admission"
+    require(record.get("baseline_configuration") == configurations[record["engine"]], "calibration engine configuration mismatch")
     require(record["dataset_sha256"] == dataset, "calibration dataset hash mismatch")
     sample = record.get("sample")
     require(record.get("error") is None and sample is not None, "calibration includes an engine or oracle error")

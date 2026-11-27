@@ -141,6 +141,8 @@ def score(directory):
             for field in ("maintenance_at_end", "maintenance_after_checkpoint", "maintenance_after_drain"):
                 if not isinstance(sample.get(field), dict):
                     fail(f"missing maintenance resource snapshot {field} in {key}")
+            if not isinstance(sample.get("worker_disconnect_ns"), int) or sample["worker_disconnect_ns"] < 0:
+                fail(f"missing worker disconnect duration in {key}")
             file_peak = record.get("file_peak_bytes")
             final_size = record.get("final_file_bytes")
             if not isinstance(file_peak, int) or not isinstance(final_size, int) or not 0 < final_size <= file_peak:

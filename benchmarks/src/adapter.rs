@@ -106,8 +106,7 @@ pub type Result<T> = std::result::Result<T, Failure>;
 #[derive(Default)]
 struct WriterState {
     occupied: bool,
-    ticket: u64,
-    pending: VecDeque<u64>,
+    pending: VecDeque<Arc<Condvar>>,
 }
 
 /// Optional application-side FIFO admission for both native single-writer
@@ -116,7 +115,6 @@ struct WriterState {
 #[derive(Default)]
 pub struct FairWriters {
     state: Mutex<WriterState>,
-    changed: Condvar,
 }
 
 pub struct FairPermit(Arc<FairWriters>);
@@ -124,30 +122,52 @@ pub struct FairPermit(Arc<FairWriters>);
 impl FairWriters {
     fn acquire(self: &Arc<Self>, deadline: Instant) -> Result<FairPermit> {
         let mut state = self.state.lock().unwrap();
-        let ticket = state.ticket;
-        state.ticket = state
-            .ticket
-            .checked_add(1)
-            .ok_or_else(|| Failure::invalid("writer ticket exhaustion"))?;
-        state.pending.push_back(ticket);
+        if Instant::now() >= deadline {
+            return Err(Self::expired());
+        }
+        if !state.occupied && state.pending.is_empty() {
+            state.occupied = true;
+            return Ok(FairPermit(self.clone()));
+        }
+        // Only the current head is signaled. Avoid waking every blocked
+        // baseline writer for each single native durable commit.
+        let waiter = Arc::new(Condvar::new());
+        state.pending.push_back(waiter.clone());
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                state.pending.retain(|queued| *queued != ticket);
-                self.changed.notify_all();
-                return Err(Failure {
-                    message: "client writer admission deadline expired".into(),
-                    retryable: true,
-                    uncertain: false,
-                    rolled_back: false,
-                });
+                state.pending.retain(|queued| !Arc::ptr_eq(queued, &waiter));
+                if !state.occupied {
+                    Self::wake_head(&state);
+                }
+                return Err(Self::expired());
             }
-            if !state.occupied && state.pending.front() == Some(&ticket) {
+            if !state.occupied
+                && state
+                    .pending
+                    .front()
+                    .is_some_and(|head| Arc::ptr_eq(head, &waiter))
+            {
                 state.pending.pop_front();
                 state.occupied = true;
                 return Ok(FairPermit(self.clone()));
             }
-            (state, _) = self.changed.wait_timeout(state, remaining).unwrap();
+            (state, _) = waiter.wait_timeout(state, remaining).unwrap();
+        }
+    }
+
+    fn expired() -> Failure {
+        Failure {
+            message: "client writer admission deadline expired".into(),
+            retryable: true,
+            uncertain: false,
+            rolled_back: false,
+        }
+    }
+
+    fn wake_head(state: &WriterState) {
+        if let Some(head) = state.pending.front() {
+            head.notify_one();
         }
     }
 }
@@ -156,7 +176,7 @@ impl Drop for FairPermit {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
         state.occupied = false;
-        self.0.changed.notify_all();
+        FairWriters::wake_head(&state);
     }
 }
 
@@ -293,6 +313,8 @@ pub enum Database {
         cache_kib: usize,
         timeout: Duration,
         writers: Option<Arc<FairWriters>>,
+        // Keep the WAL open while the measured worker connections disconnect.
+        keeper: Mutex<rusqlite::Connection>,
     },
     Turso {
         db: turso::Database,
@@ -355,11 +377,13 @@ impl Database {
                     conn.execute_batch(sql)?;
                 }
                 conn.execute_batch("CREATE TABLE ledger (id INTEGER PRIMARY KEY,source_id INTEGER NOT NULL,destination_id INTEGER NOT NULL)")?;
+                configure_sqlite(&conn, cache_kib.min(64), timeout)?;
                 Ok(Self::Sqlite {
                     path: path.to_path_buf(),
                     cache_kib,
                     timeout,
                     writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
+                    keeper: Mutex::new(conn),
                 })
             }
             Engine::Turso => {
@@ -417,12 +441,13 @@ impl Database {
                     path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
                 )?;
-                configure_sqlite(&conn, cache_kib, timeout)?;
+                configure_sqlite(&conn, cache_kib.min(64), timeout)?;
                 Ok(Self::Sqlite {
                     path: path.to_path_buf(),
                     cache_kib,
                     timeout,
                     writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
+                    keeper: Mutex::new(conn),
                 })
             }
             Engine::Turso => {
@@ -454,8 +479,14 @@ impl Database {
     }
 
     pub fn close(self) -> Result<()> {
-        if let Self::Mqldb(db) = self {
-            db.close()?;
+        match self {
+            Self::Mqldb(db) => db.close()?,
+            Self::Sqlite { keeper, .. } => keeper
+                .into_inner()
+                .map_err(|_| Failure::invalid("SQLite control connection mutex poisoned"))?
+                .close()
+                .map_err(|(_, error)| Failure::from(error))?,
+            Self::Turso { .. } => {}
         }
         Ok(())
     }
@@ -475,6 +506,7 @@ impl Database {
                 cache_kib,
                 timeout,
                 writers,
+                ..
             } => {
                 let conn = rusqlite::Connection::open(path)?;
                 configure_sqlite(&conn, *cache_kib, *timeout)?;
@@ -513,8 +545,10 @@ impl Database {
     pub fn checkpoint(&self) -> Result<()> {
         match self {
             Self::Mqldb(db) => Ok(db.checkpoint()?),
-            Self::Sqlite { path, .. } => {
-                let conn = rusqlite::Connection::open(path)?;
+            Self::Sqlite { keeper, .. } => {
+                let conn = keeper
+                    .lock()
+                    .map_err(|_| Failure::invalid("SQLite control connection mutex poisoned"))?;
                 conn.execute_batch("PRAGMA synchronous=FULL")?;
                 let busy: i64 =
                     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;

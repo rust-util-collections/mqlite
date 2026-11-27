@@ -17,6 +17,12 @@ class CalibrationTest(unittest.TestCase):
         self.assertTrue(report["verified"])
         self.assertEqual(report["offered_rates"], [1410])
 
+    def test_real_fifo_calibration(self):
+        fixture = FIXTURE.parent / "calibration-fair-smoke"
+        report = audit(fixture / "calibrated-subset.json", fixture)
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["offered_rates"], [1185])
+
     def test_modified_stage_manifest_is_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp) / "calibration"

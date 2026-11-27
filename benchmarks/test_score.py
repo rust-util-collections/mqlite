@@ -118,6 +118,7 @@ class GateTest(unittest.TestCase):
                             "maintenance_at_end": {},
                             "maintenance_after_checkpoint": {},
                             "maintenance_after_drain": {},
+                            "worker_disconnect_ns": 0,
                             "warmup": counts(0, []),
                             "measured": counts(n, latency),
                         },

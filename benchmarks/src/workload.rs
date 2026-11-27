@@ -620,6 +620,7 @@ struct WorkerResult {
     warmup: Counts,
     measured: Counts,
     finished: Instant,
+    disconnected: Instant,
 }
 
 fn run_phase(
@@ -824,6 +825,7 @@ pub struct Sample {
     pub actual_sum: i64,
     pub actual_ledger_count: i64,
     pub checkpoint_ns: u64,
+    pub worker_disconnect_ns: u64,
     pub maintenance_at_end: crate::adapter::MaintenanceStats,
     pub maintenance_after_checkpoint: crate::adapter::MaintenanceStats,
     pub forced_compaction_ns: Option<u64>,
@@ -840,114 +842,122 @@ pub fn measure(
     mode: Measurement,
     round_seed: u64,
 ) -> Result<Sample> {
-    let (warmup, counts, wall_ns, workers, writer_metrics) = thread::scope(|scope| -> Result<_> {
-        let (events_send, events) = mpsc::channel();
-        let mut controls = Vec::new();
-        let mut handles = Vec::new();
-        for id in 0..scenario.connections {
-            let events = events_send.clone();
-            let (send, receive) = mpsc::channel::<Phase>();
-            controls.push(send);
-            handles.push(scope.spawn(move || -> Result<WorkerResult> {
-                let outcome = database.worker(|worker| {
-                    events
-                        .send(Event::Ready)
-                        .map_err(|_| Failure::invalid("coordinator disconnected"))?;
-                    let phase = receive
-                        .recv()
-                        .map_err(|_| Failure::invalid("warmup cancelled"))?;
-                    let warmup = run_phase(
-                        worker,
-                        manifest,
-                        scenario,
-                        phase,
-                        round_seed ^ 0x12345678,
-                        id,
-                    );
-                    if warmup.unknown != 0 {
-                        return Err(Failure::invalid("unknown commit during warmup"));
+    let (warmup, counts, wall_ns, workers, writer_metrics, worker_disconnect_ns) =
+        thread::scope(|scope| -> Result<_> {
+            let (events_send, events) = mpsc::channel();
+            let mut controls = Vec::new();
+            let mut handles = Vec::new();
+            for id in 0..scenario.connections {
+                let events = events_send.clone();
+                let (send, receive) = mpsc::channel::<Phase>();
+                controls.push(send);
+                handles.push(scope.spawn(move || -> Result<WorkerResult> {
+                    let mut outcome = database.worker(|worker| {
+                        events
+                            .send(Event::Ready)
+                            .map_err(|_| Failure::invalid("coordinator disconnected"))?;
+                        let phase = receive
+                            .recv()
+                            .map_err(|_| Failure::invalid("warmup cancelled"))?;
+                        let warmup = run_phase(
+                            worker,
+                            manifest,
+                            scenario,
+                            phase,
+                            round_seed ^ 0x12345678,
+                            id,
+                        );
+                        if warmup.unknown != 0 {
+                            return Err(Failure::invalid("unknown commit during warmup"));
+                        }
+                        events
+                            .send(Event::Warmed)
+                            .map_err(|_| Failure::invalid("coordinator disconnected"))?;
+                        let phase = receive
+                            .recv()
+                            .map_err(|_| Failure::invalid("measurement cancelled"))?;
+                        let measured = run_phase(worker, manifest, scenario, phase, round_seed, id);
+                        Ok(WorkerResult {
+                            warmup,
+                            measured,
+                            finished: Instant::now(),
+                            disconnected: Instant::now(),
+                        })
+                    });
+                    if let Err(error) = &outcome {
+                        let _ = events.send(Event::Failed(error.message.clone()));
                     }
-                    events
-                        .send(Event::Warmed)
-                        .map_err(|_| Failure::invalid("coordinator disconnected"))?;
-                    let phase = receive
-                        .recv()
-                        .map_err(|_| Failure::invalid("measurement cancelled"))?;
-                    let measured = run_phase(worker, manifest, scenario, phase, round_seed, id);
-                    Ok(WorkerResult {
-                        warmup,
-                        measured,
-                        finished: Instant::now(),
+                    if let Ok(result) = &mut outcome {
+                        result.disconnected = Instant::now();
+                    }
+                    outcome
+                }));
+            }
+            drop(events_send);
+            let prepared = await_events(&events, scenario.connections, false);
+            if let Err(error) = prepared {
+                drop(controls);
+                return Err(error);
+            }
+            let start = Instant::now() + Duration::from_millis(20);
+            let end = start + Duration::from_secs_f64(manifest.warmup_seconds);
+            for control in &controls {
+                control
+                    .send(Phase {
+                        start,
+                        end,
+                        mode: Measurement::Latency,
+                        warmup: true,
                     })
-                });
-                if let Err(error) = &outcome {
-                    let _ = events.send(Event::Failed(error.message.clone()));
-                }
-                outcome
-            }));
-        }
-        drop(events_send);
-        let prepared = await_events(&events, scenario.connections, false);
-        if let Err(error) = prepared {
+                    .map_err(|_| Failure::invalid("warmup worker stopped"))?;
+            }
+            if let Err(error) = await_events(&events, scenario.connections, true) {
+                drop(controls);
+                return Err(error);
+            }
+            let before = database.writer_stats();
+            let start = Instant::now() + Duration::from_millis(20);
+            let end = start + Duration::from_secs_f64(manifest.measure_seconds);
+            for control in &controls {
+                control
+                    .send(Phase {
+                        start,
+                        end,
+                        mode,
+                        warmup: false,
+                    })
+                    .map_err(|_| Failure::invalid("measurement worker stopped"))?;
+            }
             drop(controls);
-            return Err(error);
-        }
-        let start = Instant::now() + Duration::from_millis(20);
-        let end = start + Duration::from_secs_f64(manifest.warmup_seconds);
-        for control in &controls {
-            control
-                .send(Phase {
-                    start,
-                    end,
-                    mode: Measurement::Latency,
-                    warmup: true,
-                })
-                .map_err(|_| Failure::invalid("warmup worker stopped"))?;
-        }
-        if let Err(error) = await_events(&events, scenario.connections, true) {
-            drop(controls);
-            return Err(error);
-        }
-        let before = database.writer_stats();
-        let start = Instant::now() + Duration::from_millis(20);
-        let end = start + Duration::from_secs_f64(manifest.measure_seconds);
-        for control in &controls {
-            control
-                .send(Phase {
-                    start,
-                    end,
-                    mode,
-                    warmup: false,
-                })
-                .map_err(|_| Failure::invalid("measurement worker stopped"))?;
-        }
-        drop(controls);
-        let mut warm = Counts::default();
-        let mut measured = Counts::default();
-        let mut workers = Vec::new();
-        let mut finished = start;
-        for handle in handles {
-            let result = handle
-                .join()
-                .map_err(|_| Failure::invalid("worker panicked"))??;
-            finished = finished.max(result.finished);
-            workers.push([result.warmup.requests, result.measured.requests]);
-            warm.merge(result.warmup);
-            measured.merge(result.measured);
-        }
-        measured.latency_histogram = measured.live_latency.buckets();
-        measured.live_latency = Latencies::default();
-        let writer_metrics = before
-            .zip(database.writer_stats())
-            .map(|(before, after)| WriterMetrics::between(&before, &after));
-        Ok((
-            warm,
-            measured,
-            finished.saturating_duration_since(start).as_nanos() as u64,
-            workers,
-            writer_metrics,
-        ))
-    })?;
+            let mut warm = Counts::default();
+            let mut measured = Counts::default();
+            let mut workers = Vec::new();
+            let mut finished = start;
+            let mut disconnected = start;
+            for handle in handles {
+                let result = handle
+                    .join()
+                    .map_err(|_| Failure::invalid("worker panicked"))??;
+                finished = finished.max(result.finished);
+                disconnected = disconnected.max(result.disconnected);
+                workers.push([result.warmup.requests, result.measured.requests]);
+                warm.merge(result.warmup);
+                measured.merge(result.measured);
+            }
+            measured.latency_histogram = measured.live_latency.buckets();
+            measured.live_latency = Latencies::default();
+            let writer_metrics = before
+                .zip(database.writer_stats())
+                .map(|(before, after)| WriterMetrics::between(&before, &after));
+            Ok((
+                warm,
+                measured,
+                finished.saturating_duration_since(start).as_nanos() as u64,
+                workers,
+                writer_metrics,
+                disconnected.saturating_duration_since(finished).as_nanos() as u64,
+            ))
+        })?;
     let peak_rss_kib = peak_rss_kib();
 
     // Observe and drain maintenance before the untimed full-data oracle can
@@ -987,6 +997,7 @@ pub fn measure(
         actual_sum: summary.1,
         actual_ledger_count: summary.2,
         checkpoint_ns,
+        worker_disconnect_ns,
         maintenance_at_end,
         maintenance_after_checkpoint,
         forced_compaction_ns,
