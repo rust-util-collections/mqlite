@@ -1,0 +1,36 @@
+# ADR 0001 - Use redb for the first release and preserve a path to the team's MMDB engine
+
+| Field | Decision |
+|---|---|
+| Date and author | 2026-11-27, `ktmlm <hui.fan@mail.ru>` |
+| Current engine | Maintain one redb backend for the first release, using native serializable transactions and Immediate durability. |
+| Long-term candidate | The project team developed and fully owns MMDB. It controls the engine's interfaces, file format, concurrency and recovery mechanisms, release schedule, and compatibility policy. |
+| Selection criteria | Short local transactions with multiple connections in one process. Priorities are performance, concurrency, and ease of use. Overall SQL performance must beat upstream SQLite and local Turso separately. Absolute application latency budgets are set separately. |
+
+## Initial benefits and long-term costs
+
+| Decision area | redb 5.0.0 | The team's MMDB 6.0.5 and potential extensions |
+|---|---|---|
+| Deliver the first SQL transactions | Native transactions provide fixed snapshots, read-your-own-writes, cross-table atomic commits, and full rollback. The team can concentrate on relational semantics and the embedded API. | Ordered KV, snapshots, and atomic write batches are available. Writers could initially serialize, but SQL still needs transaction-local point and range reads of its own writes, statement behavior, and savepoints. |
+| Change conflict handling and durability | Public interfaces expose cache configuration, an I/O backend, and repair policy. Changing the database-wide single-writer protocol requires upstream work or a maintained fork, including upgrade merges and failure regressions. | The team can integrate transaction validation directly with write ordering, admission, shared WAL sync, and visibility publication. This could let independent writers overlap. The implementation and its tests must establish the actual benefit. |
+| Tune for workload | Copy-on-write B+ trees, a single file, and snapshot reads suit local deployment. The SQL layer must observe contended writes and delays in page reuse caused by long readers. | SQL key layout can evolve alongside prefix filters, block-property filtering, cache and write buffers, compression, and compaction. Existing block filters see keys. Filtering on arbitrary columns in row values needs additional design. |
+| Own long-term maintenance | Track upstream transaction, error, and format support. Upstream maintains the core. mqldb pins and upgrades it and verifies compatibility and recovery. | The team can prioritize production fixes, performance changes, releases, and maintenance of older versions. It also owns the isolation argument, crash consistency, format migrations, performance regressions, and incident response. |
+
+MMDB 6.0.5 can amortize one WAL sync over a native write group. If a validator holds an outer mutex until sync completes for each request, subsequent requests cannot join that group. One candidate design would send read points, read ranges, and pending changes into the write-ordering path, validate each transaction against earlier accepted group members, sync accepted work together, and publish it after success. Merging an old snapshot with private changes, validating empty ranges, handling failures within a group, and retaining conflict history all require explicit protocols. Reproduce the observed lost-update and empty-range cases on the prototype and verify that it protects those decisions. [MMDB release write path](https://github.com/rust-util-collections/mmdb/blob/bbfd67e314a799f48863be8ad5bf6819d17f22e8/docs/architecture/writes.md), [MMDB tuning interfaces](https://github.com/rust-util-collections/mmdb/blob/bbfd67e314a799f48863be8ad5bf6819d17f22e8/src/options.rs), and [storage evaluation](../research/storage-evaluation.md).
+
+## When to reassess
+
+Any of the following warrants a bounded prototype evaluated with representative application transactions.
+
+1. The application requires writer B to commit a change to unrelated data while writer A is paused between statements. A native redb writer occupies the slot during that pause.
+2. Multiple reproducible runs show that writer wait or hold time prevents the application from meeting its release goal. Separate application pauses, executor cost, and device sync time, then evaluate shorter write transactions, index improvements, and explicit batching.
+3. Memory, disk amplification, backup, or crash recovery budgets require storage-layer changes. Use the same dataset and fault scripts to compare public redb tuning, a maintained redb fork, and direct MMDB development, including the ongoing engineering cost of each.
+
+Implementation simplicity cannot waive the [two-baseline performance gate](../reference/performance-acceptance.md). A replacement prototype must demonstrably address the issue that triggered reassessment. Compare the same SQL subset with equivalent isolation and durable acknowledgment guarantees. Record end-to-end p99, successful business transactions per second, retries, disk high-water mark, recovery time, and peak RSS. Run constraint, savepoint, empty-range, DDL, idempotent recovery, and backup/restore tests on both paths. Preservation of acknowledged application results and compatibility with existing data are release gates. Include the engineering flexibility of full ownership in cost estimates, and establish runtime performance on the candidate implementation. [redb transactions and page reclamation](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/docs/design.md).
+
+## What the first release preserves
+
+- Expose SQL types, connections, transactions, cursors, and meaningful errors through the public Rust API. Keep redb tables, guards, page addresses, and native transaction IDs inside the implementation. The binder uses logical object IDs. The executor reads and writes catalog entries, rows, indexes, and constraints through the active transaction. The first release may use concrete types and static dispatch for each KV access.
+- Exercise SQL semantics, transaction histories, and fault recovery through public interfaces. Version the logical encoding and catalog independently of the redb page format. A physical cold backup is specific to a compatible engine. A cross-engine migration needs a versioned logical export contract.
+- For a migration, stop and drain writes. Export schema, constraints, object IDs, allocation high-water marks, and typed rows from one source snapshot, along with format version, counts, and checksums. Import into a fresh offline destination, rebuild indexes, and verify uniqueness, foreign keys, counts, digests, and representative SQL results. Make the readiness marker durable and switch the application entry point only after verification. Keep exactly one authoritative writer throughout.
+- Until the first application write on the new engine, the old entry point can be restored. Once the destination acknowledges a write, the old store is stale. Rollback then requires another write pause and reverse migration of changes or of the complete logical dataset, or an explicit application choice of recovery point. Transparent cross-engine switching is outside the first-release contract.

@@ -1,0 +1,15 @@
+[package]
+name = "mqldb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+authors = ["ktmlm <hui.fan@mail.ru>"]
+description = "An embedded SQL database with PostgreSQL-style syntax"
+license = "MIT"
+repository = "https://github.com/rust-util-collections/mqlite"
+
+[dependencies]
+redb = "=5.0.0"
+
+[dev-dependencies]
+tempfile = "3"
