@@ -72,3 +72,46 @@ fn ddl_writer_hold_and_commit_metrics_are_separate_from_data_writes() -> mqldb::
     assert_eq!(db.check_integrity()?.index_entries, 1);
     Ok(())
 }
+
+#[test]
+fn offline_checkpoint_and_compaction_preserve_data_and_require_drained_connections()
+-> mqldb::Result<()> {
+    use mqldb::ValueRef;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let options = support::options();
+    let db = Database::create_new(&path, options.clone())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES(1,'first'),(2,'discard'),(3,'third')",
+        &[],
+    )?;
+    c.execute("DELETE FROM t WHERE id=2", &[])?;
+    assert_eq!(db.checkpoint().unwrap_err().kind(), ErrorKind::InUse);
+    assert_eq!(db.compact().unwrap_err().kind(), ErrorKind::InUse);
+    drop(c);
+    let before = db.check_integrity()?;
+    assert_eq!(before.rows, 2);
+    db.checkpoint()?;
+    db.compact()?;
+    assert_eq!(db.check_integrity()?, before);
+    assert!(db.file_size()? > 0);
+    db.close()?;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional("SELECT id FROM t WHERE v='third'", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(3))
+    );
+    assert!(
+        c.query_optional("SELECT id FROM t WHERE v='discard'", &[])?
+            .is_none()
+    );
+    c.execute("INSERT INTO t VALUES(4,'after maintenance')", &[])?;
+    assert_eq!(db.check_integrity()?.rows, 3);
+    drop(c);
+    db.close()
+}
