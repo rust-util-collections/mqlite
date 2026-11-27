@@ -182,3 +182,25 @@ Scratch-only native read experiments then separated index-leaf lookup from data-
 | Retained leaves, mapped 2 KiB blocks | 680,851 | 1,677,435 | 3.93 / 9.11 | 356,988 |
 
 Retaining the existing validated partitioned index is simpler and requires less metadata than flattening decoded index entries. The 2 KiB buffered path is the next measured candidate because it improves scalar throughput without requiring file mappings or the flattened metadata. The independent native experiment's commit `b27b963` implements an explicit whole-file index reservation and fallback, reconciles actual allocation sizes, and retains native CRC, structural validation and MVCC semantics. The downstream comparison reserves its index allowance within a common all-engine cache budget and records actual memory and retention coverage. None of these short studies is a formal M3 pass.
+
+### Bounded retained-index SQL results
+
+The local native revision `b27b963` and downstream revision `6511041` ran 12 selected million-row scenarios with a common 32 MiB requested cache budget, including a 12 MiB allowance for validated retained leaves subtracted from the candidate's ordinary cache budget. The SST block size was 2 KiB and file mapping was disabled. All 72 trials reconciled. See the [actual per-trial summary and resource data](results/retained-index-sql-summary.json), raw sample SHA-256 `c46e5b10962ef32f18807cab102ecbaf5cfabd71f9220835693777592917e54d`. The full raw samples remain at `/home/fh/mqldb-retained-sql-diag-kyMvfQdz/result/samples.jsonl`. The candidate reported approximately 11.1 MB of retained index and no capacity fallback in the one-reader point trial.
+
+| Workload | Connections | Candidate throughput | SQLite | Turso | Candidate / SQLite / Turso p99 (us) |
+|---|---:|---:|---:|---:|---:|
+| Large point | 1 | 309,802 | 251,722 | 328,858 | 7.29 / 7.05 / 5.84 |
+| Large point | 4 | 811,499 | 932,226 | 807,538 | 15.81 / 12.44 / 8.20 |
+| Large point | 16 | 2,355,863 | 381,745 | 914,578 | 18.40 / 22.37 / 12.11 |
+| Large covered range | 1 | 422,985 | 264,445 | 218,817 | 3.50 / 9.74 / 10.30 |
+| Large covered range | 4 | 1,184,667 | 1,104,532 | 702,301 | 5.97 / 14.70 / 11.07 |
+| Resident durable write | 1 | 2,218 | 2,131 | 2,025 | 1,271 / 1,893 / 2,012 |
+| Resident durable write | 16 | 16,491 | 1,660 | 1,611 | 1,659 / 1,193 / 1,165 |
+| Large read-heavy mix | 1 | 35,649 | 34,536 | 34,386 | 575 / 6,946 / 10,295 |
+| Large transfer mix | 1 | 3,965 | 3,702 | 3,631 | 1,068 / 18,977 / 18,018 |
+
+The selected regular read/write paths are closer to both baselines with much lower process residency than the full mapping configuration. Large point tail latency, some point-throughput cells and high-concurrency durable acknowledgment tails remain outside the strict individual cap. Subsequent candidate work avoids duplicate native cold-block validation/search work and hot shared read metrics/root acquisition overhead. Full-matrix diagnostics and independent calibration are still required.
+
+### Actual release journal interruption smoke
+
+An explicitly diagnostic, two-round journal smoke run with two workload scenarios terminated its own parent runner during the first round. The same frozen executable resumed with an external-interruption reason, retained the first two observations and their partial-round marker, repeated the full first round, and sealed both rounds. The actual independent auditor reported `verified=true`, two complete rounds, one interrupted attempt and final sample SHA-256 `30bfdaea79c333d763d0d9f3807204b13c9e5c4ae0fe285fcf90dd866fafd02f`. See [the archived journal and audit](results/release-journal-smoke); the full physical seed images and original output remain at `/home/fh/mqldb-journal-smoke-7W1M6yLy/result`. This demonstrates the infrastructure's recovery behavior, not a release comparison. The official scorer rejects the smoke purpose.

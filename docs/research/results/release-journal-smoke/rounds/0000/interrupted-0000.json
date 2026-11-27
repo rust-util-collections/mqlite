@@ -1,0 +1,8 @@
+{
+  "reason": "Intentional external interruption of the diagnostic journal runner",
+  "sha256": "ba16d77a4a3baf35b4afee594977d493b8a4320bb97629d48c419ff9375819f2",
+  "progress": {
+    "complete_records": 2,
+    "torn_tail": false
+  }
+}
