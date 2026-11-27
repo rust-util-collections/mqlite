@@ -424,7 +424,7 @@ impl Seeds {
                 .arg(manifest_path)
                 .arg(engine.name())
                 .arg(&path);
-            if manifest.purpose == "release" {
+            if matches!(manifest.purpose.as_str(), "release" | "journal_smoke") {
                 command.env(
                     "MQLDB_BENCH_CHILD_LOCK",
                     root.parent()
@@ -534,7 +534,7 @@ fn trial(
             .arg(seed.to_string())
             .arg(&path)
             .arg(&result_file);
-        if manifest.purpose == "release" {
+        if matches!(manifest.purpose.as_str(), "release" | "journal_smoke") {
             command.env(
                 "MQLDB_BENCH_CHILD_LOCK",
                 directory
@@ -904,7 +904,7 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
         return Err("calibrate the release manifest before formal measurement".into());
     }
     let registered = manifest_committed(manifest_path)?;
-    if manifest.purpose == "release" {
+    if matches!(manifest.purpose.as_str(), "release" | "journal_smoke") {
         return release::run(manifest_path, directory, None);
     }
     setup_output(directory, manifest_path, registered)?;

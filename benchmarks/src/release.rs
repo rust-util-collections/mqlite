@@ -478,31 +478,40 @@ struct Completion {
 
 pub(super) fn run(manifest_path: &Path, directory: &Path, reason: Option<&str>) -> Result<()> {
     let (manifest, hash) = read_manifest(manifest_path)?;
-    if manifest.purpose != "release" {
-        return Err("only registered release trials can resume".into());
+    let formal = manifest.purpose == "release";
+    if !formal && manifest.purpose != "journal_smoke" {
+        return Err(
+            "only release or explicitly labeled journal smoke trials can use the round journal"
+                .into(),
+        );
     }
-    manifest.validate_release().map_err(std::io::Error::other)?;
+    if formal {
+        manifest.validate_release().map_err(std::io::Error::other)?;
+    }
     let registered = manifest_committed(manifest_path)?;
     let parent = scratch_parent(directory, reason.is_some())?;
     let env = environment(&parent, registered);
-    let calibration = manifest
-        .calibration
-        .as_ref()
-        .ok_or("missing calibration evidence")?;
-    if !registered
-        || !env.worktree_state.is_empty()
-        || env.build_tree_state != "clean"
-        || env.build_profile != "release"
-        || env.binary_sha256 == "unavailable"
-        || env.build_revision != env.revision
-        || calibration.registered_config_sha256 != release_configuration_digest(&manifest)?
-        || calibration.platform_fingerprint != platform_fingerprint(&env)?
-        || calibration.accepted_latency_manifests.len() != manifest.scenarios.len()
-        || !calibration_source_matches(&calibration.source_revision, manifest_path)?
-    {
-        return Err(
-            "release trials require the registered calibrated manifest and matching build".into(),
-        );
+    if formal {
+        let calibration = manifest
+            .calibration
+            .as_ref()
+            .ok_or("missing calibration evidence")?;
+        if !registered
+            || !env.worktree_state.is_empty()
+            || env.build_tree_state != "clean"
+            || env.build_profile != "release"
+            || env.binary_sha256 == "unavailable"
+            || env.build_revision != env.revision
+            || calibration.registered_config_sha256 != release_configuration_digest(&manifest)?
+            || calibration.platform_fingerprint != platform_fingerprint(&env)?
+            || calibration.accepted_latency_manifests.len() != manifest.scenarios.len()
+            || !calibration_source_matches(&calibration.source_revision, manifest_path)?
+        {
+            return Err(
+                "release trials require the registered calibrated manifest and matching build"
+                    .into(),
+            );
+        }
     }
     if reason.is_none() {
         setup_output(directory, manifest_path, registered)?;
@@ -559,7 +568,12 @@ pub(super) fn run(manifest_path: &Path, directory: &Path, reason: Option<&str>) 
         let (marker, path) = ctx.round(round, reason)?;
         accepted.push(marker);
         paths.push(path);
-        eprintln!("Sealed release round {}/{}", round + 1, manifest.rounds);
+        eprintln!(
+            "Sealed {} round {}/{}",
+            manifest.purpose,
+            round + 1,
+            manifest.rounds
+        );
     }
     let seed_index: SeedIndex = read_json(&seeds.directory.join("index.json"))?;
     if seed_index != index_seeds(&seeds.directory, &hash, &dataset)? {
