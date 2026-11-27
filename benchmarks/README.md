@@ -40,3 +40,11 @@ By default the formal warm profiles pre-read the closed trial seed files into th
 Each business operation checks returned values or mutation counts. Payload bytes are deterministic from the seed and row ID. Explicit 16-row batches change both the stored value and its secondary-index key. After the timed phase, an independent request replay computes all expected task rows, secondary-index membership and ledger IDs, then checks every returned row and records a canonical digest. Confirmed writes and retries are accounted for separately. A terminal failure, omitted request, late completion or unknown commit invalidates the trial. Read and write workloads use the same generated schema and values. Resident and large profiles vary the active key set; both start from the same initial database. The manifest records cache configuration. The output records checkpoint drain, open, seed copy, close, process high-water RSS, periodic physical file high-water, and native mqldb writer counters separately.
 
 The scorer requires a release manifest, a matching clean source revision, complete and unique paired cells, matching hashes and seeds, identical oracle digests for identical open-loop schedules, successful checks, and sufficient samples. It reconstructs p99 from exact nanosecond histograms without quantization, compares throughput and reciprocal p99 against each baseline, resamples entire rounds, and applies the aggregate and individual-regression rules in [the performance contract](../docs/reference/performance-acceptance.md). Correctness, physical fault testing, and application-specific resource budgets remain separate release checks.
+
+## Native storage diagnosis
+
+```sh
+cargo run --release --locked --manifest-path benchmarks/Cargo.toml --features storage-study --bin storage-read-study -- /path/to/local/scratch 1000000 1.2
+```
+
+The raw study varies SST block size, key restart interval and native cache admission on a closed, verified MMDB dataset. It reports native point throughput and sampled tail latency. It is not a substitute for the public SQL comparison or the full release p99.

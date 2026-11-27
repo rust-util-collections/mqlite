@@ -81,3 +81,16 @@ Selected warm-run successful requests per second:
 | Transfer mix | 16 | Large | 31,503 | 1,553 | 3,943 |
 
 The warm diagnostic has an unweighted geometric mean gain across its 64 available throughput/p99 cells of about 2.04 against SQLite and 1.51 against Turso. These are **not** the registered six-family score or a confidence bound. Nineteen cells are below each baseline; 15 against SQLite and 17 against Turso exceed the individual regression magnitude caps. The large point and range cells and some mixed-workload tail observations remain substantial deficits. The next investigation isolates native SST block layout and admission policy under the same cache budget. The full M3 gate is unchanged.
+
+## Native MMDB SST point-read layout
+
+`storage-read-study` seeded and closed one million 280-byte rows and one million corresponding secondary-index keys, using native WalSync batches, a 4 MiB native cache and deterministic values. It pre-read the closed files, reopened each case, warmed for 0.5 s, and measured 1.2 s with one or four native snapshot readers. Every lookup checked the requested row ID and value size. This compares native I/O/layout and cache admission only, without SQL or the upper read cache. The tail samples cover every 16th lookup, so they are diagnostic rather than the release p99. All 60 samples are in [mmdb-block-layout.csv](results/mmdb-block-layout.csv), SHA-256 `bf140ffe8f30ccfaaf0e03fbe55d7765dbf710e46c54398f3fa5a722a6e3c0f0`.
+
+| Block size / restart interval / fill policy | 1 large reader, requests/s | 4 large readers, requests/s | 1-reader sampled p99 (us) | 4-reader sampled p99 (us) |
+|---|---:|---:|---:|---:|
+| 4 KiB / 16 / always (initial setting) | 112,916 | 183,985 | 41.6 | 158.2 |
+| 4 KiB / 16 / repeated-key admission | 131,166 | 416,810 | 28.2 | 41.1 |
+| 8 KiB / 4 / always | 203,094 | 275,068 | 19.4 | 131.4 |
+| 8 KiB / 4 / repeated-key admission | 256,532 | 811,088 | 7.2 | 13.3 |
+
+The larger blocks and reduced cache admission on one-pass random keys materially improve the native large-read path. Smaller blocks performed worse in this dataset, likely because of increased index and cache pressure; that explanation is a hypothesis rather than a profiler result. The layout is a candidate for SQL-level tuning, not an adopted release setting. Further tests must confirm behavior under the complete SQL workload, budget and durability requirements.

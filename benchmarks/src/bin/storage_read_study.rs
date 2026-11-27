@@ -5,12 +5,22 @@ use std::{
     fs,
     io::Read,
     path::Path,
-    sync::{Barrier, OnceLock},
+    sync::{
+        Barrier, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Clone, Copy, Debug)]
+enum Fill {
+    Always,
+    Repeated,
+    Never,
+}
 
 fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
@@ -89,25 +99,46 @@ fn measure(
     active: u32,
     workers: usize,
     seconds: f64,
+    fill: Fill,
 ) -> Result<(f64, u64)> {
     let db = DB::open(options(block, restart, false), path)?;
     let snapshot = db.arc_snapshot();
     let warm = Barrier::new(workers + 1);
     let ready = Barrier::new(workers + 1);
     let began = OnceLock::new();
+    let seen: Vec<_> = (0..8192).map(|_| AtomicU64::new(0)).collect();
     let (count, elapsed, mut latencies) = thread::scope(|scope| -> Result<_> {
         let mut handles = Vec::new();
         for id in 0..workers {
             let snapshot = &snapshot;
+            let db = &db;
+            let seen = &seen;
             let warm = &warm;
             let ready = &ready;
             let began = &began;
             handles.push(scope.spawn(move || -> Result<_> {
                 let mut rng = 20261127u64.wrapping_add(id as u64);
+                let fill_options = snapshot.read_options();
+                let no_fill_options = snapshot.read_options().with_fill_cache(false);
                 let mut lookup = || -> Result<()> {
                     let id = (next(&mut rng) % u64::from(active)) as u32 + 1;
-                    let pin = snapshot
-                        .get_pinned(&row_key(id))?
+                    let fill_cache = match fill {
+                        Fill::Always => true,
+                        Fill::Never => false,
+                        Fill::Repeated => {
+                            let mut hash_seed = u64::from(id);
+                            let hash = next(&mut hash_seed) | 1;
+                            seen[(hash >> 1) as usize % seen.len()].swap(hash, Ordering::Relaxed)
+                                == hash
+                        }
+                    };
+                    let read_options = if fill_cache {
+                        &fill_options
+                    } else {
+                        &no_fill_options
+                    };
+                    let pin = db
+                        .get_pinned_with_options(read_options, &row_key(id))?
                         .ok_or("seed row missing")?;
                     if pin.len() != 280 || pin[..4] != id.to_be_bytes() {
                         return Err("wrong seed value".into());
@@ -188,7 +219,7 @@ fn main() -> Result<()> {
         return Err("invalid study parameters".into());
     }
     println!(
-        "block_bytes,restart_interval,connections,active_rows,requests_per_s,sampled_p99_ns,file_bytes"
+        "block_bytes,restart_interval,fill_policy,connections,active_rows,requests_per_s,sampled_p99_ns,file_bytes"
     );
     for (block, restart) in [
         (4096, 16),
@@ -204,10 +235,20 @@ fn main() -> Result<()> {
             .tempdir_in(&scratch)?;
         let path = root.path().join("db");
         let size = seed(&path, rows, block, restart)?;
-        for workers in [1, 4] {
-            for active in [4096, rows] {
-                let (rate, p99) = measure(&path, block, restart, active, workers, seconds)?;
-                println!("{block},{restart},{workers},{active},{rate:.2},{p99},{size}");
+        let policies: &[Fill] = if block == 4096 && restart == 16 {
+            &[Fill::Always, Fill::Repeated, Fill::Never]
+        } else {
+            &[Fill::Always, Fill::Repeated]
+        };
+        for &policy in policies {
+            for workers in [1, 4] {
+                for active in [4096, rows] {
+                    let (rate, p99) =
+                        measure(&path, block, restart, active, workers, seconds, policy)?;
+                    println!(
+                        "{block},{restart},{policy:?},{workers},{active},{rate:.2},{p99},{size}"
+                    );
+                }
             }
         }
     }
