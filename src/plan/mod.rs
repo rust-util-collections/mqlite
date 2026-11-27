@@ -63,6 +63,8 @@ pub(crate) struct Modify {
     pub(crate) target: Arc<Table>,
     pub(crate) predicate: Option<Expr>,
     pub(crate) assignments: Option<Vec<(usize, Expr)>>,
+    /// An UPDATE that cannot change any primary, secondary or foreign key.
+    pub(crate) key_preserving: bool,
     pub(crate) incoming: Vec<Reference>,
     pub(crate) returning: Vec<Expr>,
 }
@@ -697,10 +699,19 @@ fn bind_update(
     } else {
         Vec::new()
     };
+    let key_preserving = target
+        .all_indexes()
+        .all(|index| index.columns.iter().all(|column| !columns.contains(column)))
+        && target.foreign_keys.iter().all(|key| {
+            key.child_columns
+                .iter()
+                .all(|column| !columns.contains(column))
+        });
     Ok(BoundStatement::Modify(Modify {
         target,
         predicate,
         assignments: Some(assignments),
+        key_preserving,
         incoming,
         returning,
     }))
@@ -740,6 +751,7 @@ fn bind_delete(
         target,
         predicate,
         assignments: None,
+        key_preserving: false,
         incoming,
         returning,
     }))

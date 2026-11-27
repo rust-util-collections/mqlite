@@ -4,6 +4,7 @@ use crate::types::SqlType;
 use crate::{Error, ErrorKind, Result, Value, ValueRef};
 
 pub(crate) type KeyBytes = smallvec::SmallVec<[u8; 32]>;
+type RowBytes = smallvec::SmallVec<[u8; 512]>;
 
 pub(crate) trait KeySink {
     fn byte(&mut self, value: u8);
@@ -116,22 +117,21 @@ pub(crate) fn read_key(data: &mut &[u8], ty: SqlType) -> Result<Value> {
     })
 }
 
-pub(crate) fn encode_row(values: &[Value]) -> Result<Vec<u8>> {
+pub(crate) fn encode_row(values: &[Value]) -> Result<RowBytes> {
     let bitmap_size = values.len().div_ceil(8);
-    let mut out = Vec::with_capacity(
-        4 + bitmap_size
-            + values
-                .iter()
-                .map(|v| match v {
-                    Value::Null => 0,
-                    Value::Boolean(_) => 1,
-                    Value::Integer(_) => 4,
-                    Value::BigInt(_) => 8,
-                    Value::Text(text) => 4 + text.len(),
-                    Value::Bytea(bytes) => 4 + bytes.len(),
-                })
-                .sum::<usize>(),
-    );
+    let capacity = values.iter().try_fold(4 + bitmap_size, |total, v| {
+        total
+            .checked_add(match v {
+                Value::Null => 0,
+                Value::Boolean(_) => 1,
+                Value::Integer(_) => 4,
+                Value::BigInt(_) => 8,
+                Value::Text(text) => 4usize.saturating_add(text.len()),
+                Value::Bytea(bytes) => 4usize.saturating_add(bytes.len()),
+            })
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "encoded row size overflow"))
+    })?;
+    let mut out = RowBytes::with_capacity(capacity);
     out.extend_from_slice(&ROW_VERSION.to_be_bytes());
     out.resize(4 + bitmap_size, 0);
     for (i, value) in values.iter().enumerate() {
@@ -147,7 +147,7 @@ pub(crate) fn encode_row(values: &[Value]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+fn push_bytes(out: &mut RowBytes, bytes: &[u8]) -> Result<()> {
     let size = u32::try_from(bytes.len()).map_err(|_| {
         Error::new(
             ErrorKind::ResourceLimit,
@@ -293,6 +293,37 @@ mod tests {
         let mut fixed = KeyBytes::new();
         push_key_ref(&mut fixed, ValueRef::BigInt(-7));
         assert!(!fixed.spilled());
+    }
+
+    #[test]
+    fn row_encoding_spills_without_changing_wide_payloads() {
+        let wide = Value::Text("wide payload".repeat(100));
+        let values = [
+            Value::Integer(-1),
+            wide,
+            Value::Bytea(vec![0, 255]),
+            Value::Null,
+        ];
+        let bytes = encode_row(&values).unwrap();
+        assert!(bytes.spilled());
+        assert_eq!(
+            decode_row(
+                bytes.as_slice(),
+                &[
+                    SqlType::Integer,
+                    SqlType::Text,
+                    SqlType::Bytea,
+                    SqlType::Boolean
+                ]
+            )
+            .unwrap(),
+            values
+        );
+        assert!(
+            !encode_row(&[Value::Integer(1), Value::Text("small".into())])
+                .unwrap()
+                .spilled()
+        );
     }
 
     #[test]
