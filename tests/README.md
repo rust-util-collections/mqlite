@@ -35,6 +35,6 @@ MQLDB_TEST_BACKEND=mmdb MQLDB_PG18_BIN=/path/to/postgresql18/bin \
   cargo test --locked --features mmdb-prototype --test postgres18 -- --ignored
 ```
 
-Tests that explicitly require native redb writer serialization or its I/O fault hooks remain redb-specific. The MMDB coordinator has separate conflict and worker-failure tests. Neither process termination nor an injected worker panic constitutes a physical power-loss test.
+Tests that explicitly require native redb writer serialization or its I/O fault hooks remain redb-specific. The MMDB coordinator has separate conflict, worker-panic and before-write/after-WalSync fault-injection tests. Neither process termination nor a coordinator injection constitutes a physical power-loss test. The [verification matrix](../docs/research/release-verification.md) records the current evidence and gaps.
 
 Performance evaluation is a separate package under `benchmarks/`. Its release gate requires a verified comparison against both upstream baselines.

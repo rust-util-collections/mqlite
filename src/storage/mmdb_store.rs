@@ -255,12 +255,21 @@ struct Core {
     history_limit: usize,
     #[cfg(test)]
     panic_gate: Mutex<Option<PanicGate>>,
+    #[cfg(test)]
+    commit_fault: Mutex<Option<CommitFault>>,
 }
 
 #[cfg(test)]
 struct PanicGate {
     entered: mpsc::SyncSender<()>,
     proceed: mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitFault {
+    BeforeNativeWrite,
+    AfterWalSync,
 }
 
 impl Core {
@@ -357,6 +366,8 @@ impl Core {
 
     fn commit_group(&self, group: Vec<Request>) {
         #[cfg(test)]
+        let injected_fault = self.commit_fault.lock().unwrap().take();
+        #[cfg(test)]
         let panic_this_group = if let Some(gate) = self.panic_gate.lock().unwrap().take() {
             gate.entered.send(()).unwrap();
             gate.proceed.recv().unwrap();
@@ -444,9 +455,31 @@ impl Core {
             }
             return;
         }
+        #[cfg(test)]
+        if injected_fault == Some(CommitFault::BeforeNativeWrite) {
+            self.faulted.store(true, Ordering::Release);
+            for reply in accepted {
+                let _ = reply.send(Err(Error::new(
+                    ErrorKind::Storage,
+                    "injected failure before native write",
+                )));
+            }
+            return;
+        }
         let options = WriteOptions::default().with_durability(DurabilityMode::WalSync);
         match self.db.write_with_options(&options, batch) {
             Ok(()) => {
+                #[cfg(test)]
+                if injected_fault == Some(CommitFault::AfterWalSync) {
+                    self.faulted.store(true, Ordering::Release);
+                    for reply in accepted {
+                        let _ = reply.send(Err(Error::new(
+                            ErrorKind::CommitUnknown,
+                            "injected failure after durable group write",
+                        )));
+                    }
+                    return;
+                }
                 let snapshot = self.db.arc_snapshot();
                 let mut state = self.state.lock().unwrap();
                 state.epoch += 1;
@@ -748,6 +781,8 @@ impl Store {
             history_limit: options.cache_size.saturating_mul(2).max(1024 * 1024),
             #[cfg(test)]
             panic_gate: Mutex::new(None),
+            #[cfg(test)]
+            commit_fault: Mutex::new(None),
         });
         let worker_core = core.clone();
         let worker = thread::Builder::new()
@@ -1288,6 +1323,97 @@ impl RangeCursor {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn request(txn: StorageTxn) -> (WriterLease, Request, mpsc::Receiver<Result<()>>) {
+        let StorageTxn::Write(txn) = txn else {
+            panic!("expected writer")
+        };
+        let WriteTxn {
+            lease,
+            published: _,
+            dependencies,
+            overlay,
+        } = *txn;
+        let (reply, receive) = mpsc::sync_channel(1);
+        let request = Request {
+            epoch: lease.epoch,
+            dependencies: dependencies.into_inner(),
+            overlay: overlay.into_inner(),
+            reply,
+        };
+        (lease, request, receive)
+    }
+
+    #[test]
+    fn group_faults_before_write_and_after_wal_sync_reconcile_on_reopen() -> Result<()> {
+        for fault in [CommitFault::BeforeNativeWrite, CommitFault::AfterWalSync] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let options = DatabaseOptions::default();
+            let store = Store::create_new(&path, &options)?;
+            let core = store.opened.read().unwrap().as_ref().unwrap().core.clone();
+            let old = store.begin_read()?;
+            let first = store.begin_write()?;
+            let second = store.begin_write()?;
+            first.put(PhysicalTable::Rows, b"a", b"first")?;
+            first.put(PhysicalTable::Indexes, b"idx-a", b"first-index")?;
+            second.put(PhysicalTable::Rows, b"b", b"second")?;
+            second.put(PhysicalTable::Indexes, b"idx-b", b"second-index")?;
+            let (lease_a, req_a, reply_a) = request(first);
+            let (lease_b, req_b, reply_b) = request(second);
+            *core.commit_fault.lock().unwrap() = Some(fault);
+            // The worker is idle. Invoke the exact group validation and native
+            // write path with an explicitly paired, disjoint commit group.
+            core.commit_group(vec![req_a, req_b]);
+            let expected_error = if fault == CommitFault::BeforeNativeWrite {
+                ErrorKind::Storage
+            } else {
+                ErrorKind::CommitUnknown
+            };
+            for reply in [reply_a, reply_b] {
+                assert_eq!(
+                    reply
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap()
+                        .unwrap_err()
+                        .kind(),
+                    expected_error
+                );
+            }
+            assert!(old.with_value(PhysicalTable::Rows, b"a", |value| Ok(value.is_none()))?);
+            assert_eq!(store.begin_read().unwrap_err().kind(), ErrorKind::Storage);
+            assert_eq!(store.begin_write().unwrap_err().kind(), ErrorKind::Storage);
+            drop(old);
+            drop(lease_a);
+            drop(lease_b);
+            store.close()?;
+            let store = Store::open(&path, &options)?;
+            let read = store.begin_read()?;
+            let committed = fault == CommitFault::AfterWalSync;
+            for (table, key, value) in [
+                (PhysicalTable::Rows, b"a".as_slice(), b"first".as_slice()),
+                (PhysicalTable::Rows, b"b".as_slice(), b"second".as_slice()),
+                (
+                    PhysicalTable::Indexes,
+                    b"idx-a".as_slice(),
+                    b"first-index".as_slice(),
+                ),
+                (
+                    PhysicalTable::Indexes,
+                    b"idx-b".as_slice(),
+                    b"second-index".as_slice(),
+                ),
+            ] {
+                read.with_value(table, key, |actual| {
+                    assert_eq!(actual, committed.then_some(value));
+                    Ok(())
+                })?;
+            }
+            drop(read);
+            store.close()?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn worker_panic_reports_every_pending_commit_and_allows_close() -> Result<()> {
