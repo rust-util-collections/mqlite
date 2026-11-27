@@ -61,6 +61,47 @@ impl CancellationToken {
     }
 }
 
+/// A bounded, cumulative base-two nanosecond distribution. Each bucket's
+/// upper bound is inclusive. Quantiles derived from these counts are upper
+/// bounds, not exact individual observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurationHistogram {
+    counts: [u64; 65],
+}
+
+impl Default for DurationHistogram {
+    fn default() -> Self {
+        Self { counts: [0; 65] }
+    }
+}
+
+impl DurationHistogram {
+    fn observe(&mut self, duration: Duration) {
+        let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+        let index = (64 - ns.leading_zeros()) as usize;
+        self.counts[index] = self.counts[index].saturating_add(1);
+    }
+
+    /// Iterate over inclusive nanosecond upper bounds and cumulative counts
+    /// for the lifetime of this histogram, including zero-count buckets.
+    pub fn buckets(&self) -> impl ExactSizeIterator<Item = (u64, u64)> + '_ {
+        self.counts.iter().enumerate().map(|(index, &count)| {
+            let upper = if index == 64 {
+                u64::MAX
+            } else {
+                (1u64 << index) - 1
+            };
+            (upper, count)
+        })
+    }
+
+    pub fn observations(&self) -> u64 {
+        self.counts
+            .iter()
+            .fold(0u64, |total, &count| total.saturating_add(count))
+    }
+}
+
 /// Lifetime counters and cumulative durations, measured with a monotonic clock.
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseStats {
@@ -81,6 +122,27 @@ pub struct DatabaseStats {
     pub writer_wait: Duration,
     pub writer_hold: Duration,
     pub writer_commit: Duration,
+    pub writer_admitted_waits: DurationHistogram,
+    pub writer_rejected_waits: DurationHistogram,
+    pub writer_cancelled_waits: DurationHistogram,
+    pub writer_hold_times: DurationHistogram,
+    pub writer_commit_times: DurationHistogram,
+}
+
+impl DatabaseStats {
+    fn record_wait(&mut self, duration: Duration, outcome: Option<ErrorKind>) {
+        self.writer_wait += duration;
+        match outcome {
+            None => self.writer_admitted_waits.observe(duration),
+            Some(ErrorKind::Busy) => self.writer_rejected_waits.observe(duration),
+            Some(ErrorKind::Cancelled) => self.writer_cancelled_waits.observe(duration),
+            _ => {}
+        }
+    }
+    fn record_hold(&mut self, duration: Duration) {
+        self.writer_hold += duration;
+        self.writer_hold_times.observe(duration);
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +339,7 @@ impl Permit {
         let mut state = admission.0.state.lock().unwrap();
         if commit {
             state.stats.writer_commit += duration;
+            state.stats.writer_commit_times.observe(duration);
         }
         match result {
             Ok(()) if commit => state.stats.committed_writes += 1,
@@ -319,7 +382,7 @@ impl Drop for Permit {
             } => {
                 let mut state = admission.0.state.lock().unwrap();
                 state.optimistic_writers.remove(ticket);
-                state.stats.writer_hold += granted.elapsed();
+                state.stats.record_hold(granted.elapsed());
                 if *started && !*finished {
                     state.stats.rolled_back_writes += 1;
                 }
@@ -334,7 +397,7 @@ impl Drop for Permit {
                 let mut state = admission.0.state.lock().unwrap();
                 state.writer = None;
                 state.prune_waiters();
-                state.stats.writer_hold += granted.elapsed();
+                state.stats.record_hold(granted.elapsed());
                 if *started && !*finished {
                     // Covers ordinary guard drop, including rollback by native Drop.
                     state.stats.rolled_back_writes += 1;
@@ -443,20 +506,24 @@ impl Admission {
         ready(&state)?;
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             state.stats.cancelled_writers += 1;
-            state.stats.writer_wait += start.elapsed();
+            state
+                .stats
+                .record_wait(start.elapsed(), Some(ErrorKind::Cancelled));
             return Err(cancelled_error());
         }
         if matches!(wait, WriteWait::Timeout(timeout) if !timeout.is_zero() && start.elapsed() >= timeout)
         {
             state.stats.rejected_writers += 1;
-            state.stats.writer_wait += start.elapsed();
+            state
+                .stats
+                .record_wait(start.elapsed(), Some(ErrorKind::Busy));
             return Err(busy(start));
         }
         let ticket = next_ticket(&mut state)?;
         let granted = Instant::now();
         state.optimistic_writers.insert(ticket, granted);
         state.stats.admitted_writers += 1;
-        state.stats.writer_wait += granted.duration_since(start);
+        state.stats.record_wait(granted.duration_since(start), None);
         Ok(Permit::Optimistic {
             admission: self.clone(),
             ticket,
@@ -486,7 +553,9 @@ impl Admission {
         ready(&state)?;
         if cancelled() {
             state.stats.cancelled_writers += 1;
-            state.stats.writer_wait += start.elapsed();
+            state
+                .stats
+                .record_wait(start.elapsed(), Some(ErrorKind::Cancelled));
             return Err(cancelled_error());
         }
         state.prune_waiters();
@@ -494,7 +563,9 @@ impl Admission {
             && wait != WriteWait::Timeout(Duration::ZERO)
         {
             state.stats.rejected_writers += 1;
-            state.stats.writer_wait += start.elapsed();
+            state
+                .stats
+                .record_wait(start.elapsed(), Some(ErrorKind::Busy));
             return Err(busy(start));
         }
         if state.writer.is_none() && state.queue.is_empty() {
@@ -502,7 +573,9 @@ impl Admission {
         }
         if matches!(wait, WriteWait::NoWait | WriteWait::Timeout(Duration::ZERO)) {
             state.stats.rejected_writers += 1;
-            state.stats.writer_wait += start.elapsed();
+            state
+                .stats
+                .record_wait(start.elapsed(), Some(ErrorKind::Busy));
             return Err(busy(start));
         }
         let ticket = next_ticket(&mut state)?;
@@ -525,7 +598,7 @@ impl Admission {
             };
             if let Some(error) = failure {
                 state.queue.retain(|queued| queued.ticket != ticket);
-                state.stats.writer_wait += start.elapsed();
+                state.stats.record_wait(start.elapsed(), Some(error.kind()));
                 self.0.changed.notify_all();
                 return Err(error);
             }
@@ -551,7 +624,7 @@ impl Admission {
         let granted = Instant::now();
         state.writer = Some(granted);
         state.stats.admitted_writers += 1;
-        state.stats.writer_wait += granted.duration_since(start);
+        state.stats.record_wait(granted.duration_since(start), None);
         Permit::Write {
             admission: self.clone(),
             granted,

@@ -784,21 +784,44 @@ fn await_events(events: &mpsc::Receiver<Event>, workers: usize, stage: Stage) ->
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WriterMetrics {
     pub admitted: u64,
+    pub rejected: u64,
+    pub cancelled: u64,
     pub committed: u64,
     pub rolled_back: u64,
     pub unknown: u64,
     pub wait_ns: u64,
     pub hold_ns: u64,
     pub commit_ns: u64,
+    pub admitted_wait_histogram: Vec<[u64; 2]>,
+    pub rejected_wait_histogram: Vec<[u64; 2]>,
+    pub cancelled_wait_histogram: Vec<[u64; 2]>,
+    pub hold_histogram: Vec<[u64; 2]>,
+    pub commit_histogram: Vec<[u64; 2]>,
 }
 
 impl WriterMetrics {
     fn between(before: &mqldb::DatabaseStats, after: &mqldb::DatabaseStats) -> Self {
         let ns = |duration: Duration| duration.as_nanos().min(u64::MAX as u128) as u64;
+        let histogram = |before: &mqldb::DurationHistogram, after: &mqldb::DurationHistogram| {
+            before
+                .buckets()
+                .zip(after.buckets())
+                .filter_map(|((_, a), (upper, b))| {
+                    let count = b.saturating_sub(a);
+                    (count != 0).then_some([upper, count])
+                })
+                .collect()
+        };
         Self {
             admitted: after
                 .admitted_writers
                 .saturating_sub(before.admitted_writers),
+            rejected: after
+                .rejected_writers
+                .saturating_sub(before.rejected_writers),
+            cancelled: after
+                .cancelled_writers
+                .saturating_sub(before.cancelled_writers),
             committed: after
                 .committed_writes
                 .saturating_sub(before.committed_writes),
@@ -809,6 +832,20 @@ impl WriterMetrics {
             wait_ns: ns(after.writer_wait.saturating_sub(before.writer_wait)),
             hold_ns: ns(after.writer_hold.saturating_sub(before.writer_hold)),
             commit_ns: ns(after.writer_commit.saturating_sub(before.writer_commit)),
+            admitted_wait_histogram: histogram(
+                &before.writer_admitted_waits,
+                &after.writer_admitted_waits,
+            ),
+            rejected_wait_histogram: histogram(
+                &before.writer_rejected_waits,
+                &after.writer_rejected_waits,
+            ),
+            cancelled_wait_histogram: histogram(
+                &before.writer_cancelled_waits,
+                &after.writer_cancelled_waits,
+            ),
+            hold_histogram: histogram(&before.writer_hold_times, &after.writer_hold_times),
+            commit_histogram: histogram(&before.writer_commit_times, &after.writer_commit_times),
         }
     }
 }

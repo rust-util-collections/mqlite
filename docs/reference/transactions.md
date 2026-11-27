@@ -51,6 +51,8 @@ With a shared condition variable, broadcast on head removal and permit release a
 
 Maintenance stops new admissions and wakes waiters before draining granted transactions and snapshots. Ordinary close may report InUse. A persistent storage fault marks the database as requiring reopen before clearing the owner ticket and broadcasting, all in one critical section. Measure wait, hold, and commit with a monotonic clock. Hold includes commit. The FIFO is an mqldb facility. [redb native writer wait](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/transaction_tracker.rs#L273-L345)
 
+`DatabaseStats` includes bounded cumulative timing histograms for admission success, Busy rejection, cancellation, granted-writer hold and commit attempts. The histograms preserve exact event counts in inclusive base-two nanosecond buckets and expose quantile upper bounds independently of the exact cumulative durations. Snapshot metrics before and after a completed measurement window to obtain the window's distribution. The performance harness retains these histograms; they do not replace exact end-to-end business-request latency.
+
 ## Session state and result delivery
 
 ```mermaid

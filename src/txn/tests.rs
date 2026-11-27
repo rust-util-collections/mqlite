@@ -69,6 +69,10 @@ fn native_snapshots_keep_old_rows_across_durable_commit() -> Result<()> {
     let stats = admission.stats();
     assert_eq!(stats.active_readers, 0);
     assert_eq!(stats.committed_writes, 2);
+    assert_eq!(stats.writer_admitted_waits.observations(), 2);
+    assert_eq!(stats.writer_rejected_waits.observations(), 1);
+    assert_eq!(stats.writer_hold_times.observations(), 2);
+    assert_eq!(stats.writer_commit_times.observations(), 2);
     store.close()?;
 
     let reopened = Store::open(&path, &Default::default())?;
