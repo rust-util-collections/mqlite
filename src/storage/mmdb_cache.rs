@@ -53,32 +53,48 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     where
         K: Borrow<Q>,
     {
-        let shard = self.shard(key).read().ok()?;
+        self.get_hashed(key, self.hash.hash_one(key), valid)
+    }
+
+    fn get_hashed<Q: Hash + Eq + ?Sized>(
+        &self,
+        key: &Q,
+        hash: u64,
+        valid: impl FnOnce() -> bool,
+    ) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let shard = self.shards[hash as usize % SHARDS].read().ok()?;
         if !valid() {
             return None;
         }
         shard.entries.get(key).map(|entry| entry.value.clone())
     }
 
-    fn insert(&self, key: K, value: V, charge: usize, valid: impl FnOnce() -> bool) {
+    fn insert(&self, key: K, value: V, charge: usize, valid: impl FnOnce() -> bool) -> bool {
         if charge > self.shard_limit {
-            return;
+            return false;
         }
         let Ok(mut shard) = self.shard(&key).write() else {
-            return;
+            return false;
         };
-        if !valid() || shard.entries.contains_key(&key) {
-            return;
+        if !valid() {
+            return false;
+        }
+        if shard.entries.contains_key(&key) {
+            return true;
         }
         while shard.bytes.saturating_add(charge) > self.shard_limit {
             let Some(victim) = shard.entries.keys().next().cloned() else {
-                return;
+                return false;
             };
             let entry = shard.entries.remove(&victim).expect("selected cache entry");
             shard.bytes -= entry.charge;
         }
         shard.entries.insert(key, Entry { value, charge });
         shard.bytes += charge;
+        true
     }
 
     fn remove<Q: Hash + Eq + ?Sized>(&self, key: &Q)
@@ -228,16 +244,20 @@ pub(super) struct ReadCache {
     epoch: AtomicU64,
     points: Cache<Vec<u8>, Arc<[u8]>>,
     seen: Box<[AtomicU64]>,
+    point_hints: Box<[AtomicU64]>,
     ranges: Cache<RangeKey, Arc<PackedRange>>,
     seen_ranges: Box<[AtomicU64]>,
 }
 
 impl ReadCache {
     pub(super) fn new(budget: usize) -> Self {
+        let point_budget = budget / 8;
+        let hint_entries = (point_budget / 64).clamp(64, 32768);
         Self {
             epoch: AtomicU64::new(0),
-            points: Cache::new(budget / 8),
+            points: Cache::new(point_budget.saturating_sub(hint_entries * size_of::<AtomicU64>())),
             seen: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
+            point_hints: (0..hint_entries).map(|_| AtomicU64::new(0)).collect(),
             ranges: Cache::new(budget / 16 * 5),
             seen_ranges: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
         }
@@ -251,16 +271,44 @@ impl ReadCache {
         self.points
             .charged_bytes()
             .saturating_add(self.ranges.charged_bytes())
+            .saturating_add(
+                ((self.seen.len() + self.seen_ranges.len() + self.point_hints.len())
+                    * size_of::<AtomicU64>()) as u64,
+            )
     }
 
-    pub(super) fn point(&self, epoch: u64, key: &[u8]) -> Option<Arc<[u8]>> {
+    /// A hint only avoids likely absent shard lookups. Collisions, stale
+    /// hints and eviction may cause a miss, never a returned value: the
+    /// actual entry and snapshot epoch still need an exact locked match.
+    pub(super) fn probe_point(&self, epoch: u64, key: &[u8]) -> (Option<Arc<[u8]>>, bool) {
+        if !self.current(epoch) {
+            return (None, false);
+        }
+        let hash = self.points.hash.hash_one(key);
+        let fingerprint = hash | 1;
+        let hint = &self.point_hints[(fingerprint >> 1) as usize % self.point_hints.len()];
+        if hint.load(Ordering::Relaxed) == fingerprint
+            && let Some(value) = self.points.get_hashed(key, hash, || self.current(epoch))
+        {
+            return (Some(value), false);
+        }
+        let seen = &self.seen[(fingerprint >> 1) as usize % self.seen.len()];
+        (
+            None,
+            self.current(epoch) && seen.swap(fingerprint, Ordering::Relaxed) == fingerprint,
+        )
+    }
+
+    #[cfg(test)]
+    fn point(&self, epoch: u64, key: &[u8]) -> Option<Arc<[u8]>> {
         if !self.current(epoch) {
             return None;
         }
         self.points.get(key, || self.current(epoch))
     }
 
-    pub(super) fn admit_point(&self, epoch: u64, key: &[u8]) -> bool {
+    #[cfg(test)]
+    fn admit_point(&self, epoch: u64, key: &[u8]) -> bool {
         if !self.current(epoch) {
             return false;
         }
@@ -273,11 +321,17 @@ impl ReadCache {
 
     pub(super) fn insert_point(&self, epoch: u64, key: &[u8], data: &[u8]) {
         let charge = key.len().saturating_add(data.len()).saturating_add(96);
-        if self.current(epoch) && charge <= self.points.shard_limit / 2 {
-            self.points
+        if self.current(epoch)
+            && charge <= self.points.shard_limit / 2
+            && self
+                .points
                 .insert(key.to_vec(), Arc::from(data), charge, || {
                     self.current(epoch)
-                });
+                })
+        {
+            let fingerprint = self.points.hash.hash_one(key) | 1;
+            self.point_hints[(fingerprint >> 1) as usize % self.point_hints.len()]
+                .store(fingerprint, Ordering::Relaxed);
         }
     }
 
@@ -352,6 +406,26 @@ impl ReadCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_hints_never_grant_stale_or_colliding_values() {
+        let cache = ReadCache::new(1024 * 1024);
+        cache.insert_point(0, b"alpha", b"old");
+        assert_eq!(&*cache.probe_point(0, b"alpha").0.unwrap(), b"old");
+        // An absent key can have a positive hint. Only an exact map entry
+        // can produce bytes, regardless of the fingerprint value.
+        let hash = cache.points.hash.hash_one(b"absent".as_slice()) | 1;
+        cache.point_hints[(hash >> 1) as usize % cache.point_hints.len()]
+            .store(hash, Ordering::Relaxed);
+        assert!(cache.probe_point(0, b"absent").0.is_none());
+        cache.publish(1, std::iter::once(b"alpha".as_slice()));
+        assert!(cache.probe_point(0, b"alpha").0.is_none());
+        assert!(cache.probe_point(1, b"alpha").0.is_none());
+        cache.insert_point(0, b"alpha", b"stale");
+        assert!(cache.probe_point(1, b"alpha").0.is_none());
+        cache.insert_point(1, b"alpha", b"new");
+        assert_eq!(&*cache.probe_point(1, b"alpha").0.unwrap(), b"new");
+    }
 
     #[test]
     fn packed_ranges_keep_exact_owned_bytes_and_reject_oversize_atomically() {

@@ -57,17 +57,18 @@ impl TxnView {
             Mode::ReadWrite if optimistic => admission.optimistic_write(wait, cancellation)?,
             Mode::ReadWrite => admission.write(wait, cancellation)?,
         };
-        let before = admission.schema_generation();
+        let before = (!optimistic).then(|| admission.schema_generation());
         let native = match mode {
             Mode::ReadOnly => store.begin_read(),
             Mode::ReadWrite => store.begin_write(),
         };
         let native = native.inspect_err(|error| admission.report_error(error))?;
         permit.started();
-        let after = admission.schema_generation();
-        let catalog_generation = native
-            .schema_hint()?
-            .or_else(|| (before == after && before & 1 == 0).then_some(before));
+        let catalog_generation = native.schema_hint()?.or_else(|| {
+            let before = before?;
+            let after = admission.schema_generation();
+            (before == after && before & 1 == 0).then_some(before)
+        });
         Ok(Self {
             native: Some(native),
             permit: Some(permit),
@@ -156,6 +157,18 @@ impl TxnView {
         let Some(native) = self.native.take() else {
             return Ok(());
         };
+        if self.mode == Mode::ReadOnly {
+            let result = if commit {
+                native.commit()
+            } else {
+                native.rollback()
+            };
+            if let Err(error) = &result {
+                self.admission.report_error(error);
+            }
+            self.permit.take();
+            return result;
+        }
         let start = Instant::now();
         // An odd generation spans the native DDL commit. A reader that overlaps
         // it binds from its actual snapshot and does not publish a cached plan.
