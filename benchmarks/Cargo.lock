@@ -1305,6 +1305,8 @@ dependencies = [
 name = "mqldb"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
+ "mmdb",
  "postcard",
  "redb",
  "rustix 1.1.6",

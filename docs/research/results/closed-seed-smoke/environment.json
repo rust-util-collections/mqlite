@@ -1,0 +1,13 @@
+{
+  "platform": "linux-x86_64",
+  "kernel": "6.18.63-gentoo",
+  "cpu": "model name\t: AMD EPYC 9474F 48-Core Processor",
+  "filesystem": "/dev/nvme0n1 btrfs rw,noatime,compress=zstd:3,ssd,discard=async,noacl,space_cache=v2,subvolid=5,subvol=/",
+  "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "revision": "8006861b895e69c7b795c5505e327e31ac909aaa",
+  "worktree_state": "M Cargo.lock\n M Cargo.toml\n M benchmarks/Cargo.lock\n M benchmarks/Cargo.toml\n M benchmarks/score.py\n M benchmarks/src/adapter.rs\n M benchmarks/src/main.rs\n M benchmarks/src/workload.rs\n M benchmarks/test_score.py\n M src/database.rs\n M src/error.rs\n M src/lib.rs\n M src/storage/backup.rs\n M src/storage/mod.rs\n M src/txn/admission.rs\n M src/txn/mod.rs\n M tests/backup.rs\n M tests/constraints.rs\n M tests/postgres18.rs\n M tests/queries.rs\n M tests/recovery.rs\n M tests/transactions.rs\n?? benchmarks/build.rs\n?? src/storage/dispatch.rs\n?? src/storage/mmdb_store.rs\n?? tests/mmdb_prototype.rs\n?? tests/savepoint_sequences.rs\n?? tests/support/",
+  "build_revision": "8006861b895e69c7b795c5505e327e31ac909aaa",
+  "build_tree_state": "dirty",
+  "sqlite": "3.54.1",
+  "turso": "turso 0.8.4, local WAL, FULL, mimalloc; FTS disabled"
+}

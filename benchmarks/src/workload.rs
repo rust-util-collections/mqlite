@@ -12,7 +12,47 @@ use serde::{Deserialize, Serialize};
 pub const ROWS_PER_BUCKET: usize = 64;
 pub const PAYLOAD_SIZE: usize = 256;
 const INITIAL_VALUE: i32 = 100_000;
-const PAYLOAD: &str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+pub(crate) fn payload(seed: u64, id: i32) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(PAYLOAD_SIZE);
+    write!(out, "{:08x}", id as u32).unwrap();
+    let mut rng = Rng(seed ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    while out.len() < PAYLOAD_SIZE {
+        let mut bits = rng.next();
+        for _ in 0..10 {
+            if out.len() == PAYLOAD_SIZE {
+                break;
+            }
+            out.push(ALPHABET[(bits & 63) as usize] as char);
+            bits >>= 6;
+        }
+    }
+    out
+}
+
+fn payload_matches(value: &str, seed: u64, id: i32) -> bool {
+    if value.len() != PAYLOAD_SIZE
+        || value
+            .get(..8)
+            .and_then(|prefix| u32::from_str_radix(prefix, 16).ok())
+            != Some(id as u32)
+    {
+        return false;
+    }
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut rng = Rng(seed ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15));
+    for bytes in value.as_bytes()[8..].chunks(10) {
+        let mut bits = rng.next();
+        for &byte in bytes {
+            if byte != ALPHABET[(bits & 63) as usize] {
+                return false;
+            }
+            bits >>= 6;
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,8 +103,16 @@ pub struct Manifest {
     pub rounds: usize,
     pub request_timeout_ms: u64,
     pub retry_limit: u32,
+    #[serde(default = "default_trial_timeout")]
+    pub trial_timeout_seconds: u64,
     pub scenarios: Vec<Scenario>,
     pub purpose: String,
+    #[serde(default)]
+    pub mmdb_candidate: bool,
+}
+
+fn default_trial_timeout() -> u64 {
+    1_800
 }
 
 impl Manifest {
@@ -74,6 +122,8 @@ impl Manifest {
             || self.cache_bytes == 0
             || self.rounds == 0
             || self.request_timeout_ms == 0
+            || self.trial_timeout_seconds == 0
+            || self.trial_timeout_seconds > 86_400
             || !self.measure_seconds.is_finite()
             || self.measure_seconds <= 0.0
             || self.measure_seconds > 86400.0
@@ -90,7 +140,8 @@ impl Manifest {
                     || s.connections > 256
                     || !s.offered_rate.is_finite()
                     || s.offered_rate <= 0.0
-                    || (s.offered_rate * self.measure_seconds) > 100_000_000.0
+                    || (s.offered_rate * self.measure_seconds / s.connections as f64)
+                        >= (1_u64 << 47) as f64
                     || !keys.insert((s.family, s.connections, s.workset))
             })
         {
@@ -105,6 +156,22 @@ impl Manifest {
 pub enum Measurement {
     Throughput,
     Latency,
+}
+
+impl Measurement {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Throughput => "throughput",
+            Self::Latency => "latency",
+        }
+    }
+    pub fn parse(name: &str) -> std::result::Result<Self, String> {
+        match name {
+            "throughput" => Ok(Self::Throughput),
+            "latency" => Ok(Self::Latency),
+            _ => Err(format!("unknown measurement {name:?}")),
+        }
+    }
 }
 
 struct Rng(u64);
@@ -141,6 +208,8 @@ struct Effect {
 impl Operation {
     fn generate(family: Family, rng: &mut Rng, active_rows: usize, ledger: i64) -> Self {
         let key = |rng: &mut Rng| (rng.next() % active_rows as u64 + 1) as i32;
+        // Stagger exact request-count mixes across connections.
+        let slot = ((ledger as u64 & ((1_u64 << 47) - 1)) + ((ledger as u64) >> 48)) as usize;
         match family {
             Family::Point => Self::Read(key(rng)),
             Family::Range => {
@@ -148,9 +217,9 @@ impl Operation {
             }
             Family::SingleWrite => Self::Increment(key(rng)),
             Family::BatchWrite => Self::Batch(std::array::from_fn(|_| key(rng))),
-            Family::ReadHeavy if rng.next() % 100 < 95 => Self::Read(key(rng)),
+            Family::ReadHeavy if slot % 20 != 19 => Self::Read(key(rng)),
             Family::ReadHeavy => Self::Increment(key(rng)),
-            Family::TransferMix if rng.next() % 100 < 50 => Self::Read(key(rng)),
+            Family::TransferMix if slot.is_multiple_of(2) => Self::Read(key(rng)),
             Family::TransferMix => {
                 let source = key(rng);
                 let mut destination = key(rng);
@@ -166,7 +235,7 @@ impl Operation {
         }
     }
 
-    fn run(&self, worker: &mut dyn Worker, total_rows: usize) -> Result<Effect> {
+    fn run(&self, worker: &mut dyn Worker, total_rows: usize, seed: u64) -> Result<Effect> {
         let mut effect = Effect {
             rows: 0,
             delta: 0,
@@ -181,7 +250,9 @@ impl Operation {
                     true,
                     &mut |actual, payload| {
                         visited += 1;
-                        if actual != *id as i64 || payload != Some(PAYLOAD) {
+                        if actual != *id as i64
+                            || !payload.is_some_and(|value| payload_matches(value, seed, *id))
+                        {
                             Err(Failure::invalid(
                                 "primary-key query returned the wrong result",
                             ))
@@ -224,7 +295,10 @@ impl Operation {
             Self::Batch(ids) => {
                 transaction(worker, |worker| {
                     for id in ids {
-                        require_count(worker.execute(Stmt::Increment, &[Arg::Integer(*id)])?, 1)?;
+                        require_count(
+                            worker.execute(Stmt::BatchIncrement, &[Arg::Integer(*id)])?,
+                            1,
+                        )?;
                     }
                     Ok(())
                 })?;
@@ -292,13 +366,13 @@ fn transaction(
     match worker.execute(Stmt::Commit, &[]) {
         Ok(_) => Ok(()),
         Err(mut error) => {
-            if error.retryable && !error.uncertain {
+            if error.retryable && !error.uncertain && !error.rolled_back {
                 if let Err(rollback) = worker.execute(Stmt::Rollback, &[]) {
                     error.uncertain = true;
                     error.retryable = false;
                     error.message = format!("{}; rollback: {}", error.message, rollback.message);
                 }
-            } else {
+            } else if !error.rolled_back {
                 // Do not retry a commit with an indeterminate outcome.
                 error.uncertain = true;
                 error.retryable = false;
@@ -308,8 +382,7 @@ fn transaction(
     }
 }
 
-pub fn seed(database: &Database, rows: usize) -> Result<()> {
-    assert_eq!(PAYLOAD.len(), PAYLOAD_SIZE);
+pub fn seed(database: &Database, rows: usize, seed: u64) -> Result<()> {
     database.worker(|worker| {
         for first in (0..rows).step_by(1024) {
             transaction(worker, |worker| {
@@ -321,7 +394,7 @@ pub fn seed(database: &Database, rows: usize) -> Result<()> {
                                 Arg::Integer(ordinal as i32 + 1),
                                 Arg::Integer((ordinal / ROWS_PER_BUCKET) as i32),
                                 Arg::Integer(INITIAL_VALUE),
-                                Arg::Text(PAYLOAD),
+                                Arg::Text(&payload(seed, ordinal as i32 + 1)),
                             ],
                         )?,
                         1,
@@ -333,6 +406,58 @@ pub fn seed(database: &Database, rows: usize) -> Result<()> {
         Ok(())
     })?;
     database.checkpoint()
+}
+
+const DENSE_LATENCY_LIMIT: usize = 65_536;
+
+/// Exact nanosecond histogram. Short requests are counted without allocation,
+/// and longer observations retain their original duration.
+#[derive(Default, Debug)]
+struct Latencies {
+    dense: Vec<u64>,
+    sparse: std::collections::BTreeMap<u64, u64>,
+}
+
+impl Latencies {
+    fn new() -> Self {
+        Self {
+            dense: vec![0; DENSE_LATENCY_LIMIT],
+            sparse: Default::default(),
+        }
+    }
+
+    fn record(&mut self, ns: u64) {
+        if ns < DENSE_LATENCY_LIMIT as u64 {
+            self.dense[ns as usize] += 1;
+        } else {
+            *self.sparse.entry(ns).or_default() += 1;
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if !other.dense.is_empty() {
+            if self.dense.is_empty() {
+                self.dense = other.dense;
+            } else {
+                for (a, b) in self.dense.iter_mut().zip(other.dense) {
+                    *a += b;
+                }
+            }
+        }
+        for (ns, count) in other.sparse {
+            *self.sparse.entry(ns).or_default() += count;
+        }
+    }
+
+    fn buckets(&self) -> Vec<[u64; 2]> {
+        self.dense
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count != 0)
+            .map(|(ns, count)| [ns as u64, *count])
+            .chain(self.sparse.iter().map(|(ns, count)| [*ns, *count]))
+            .collect()
+    }
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -349,7 +474,9 @@ pub struct Counts {
     pub delta: i64,
     pub ledger: u64,
     pub errors: Vec<String>,
-    pub latency_ns: Vec<u64>,
+    pub latency_histogram: Vec<[u64; 2]>,
+    #[serde(skip)]
+    live_latency: Latencies,
 }
 
 impl Counts {
@@ -367,7 +494,7 @@ impl Counts {
         self.ledger += other.ledger;
         self.errors.extend(other.errors);
         self.errors.truncate(16);
-        self.latency_ns.extend(other.latency_ns);
+        self.live_latency.merge(other.live_latency);
     }
 
     fn error(&mut self, error: Failure) {
@@ -400,6 +527,7 @@ struct Phase {
 struct WorkerResult {
     warmup: Counts,
     measured: Counts,
+    finished: Instant,
 }
 
 fn run_phase(
@@ -411,6 +539,9 @@ fn run_phase(
     id: usize,
 ) -> Counts {
     let mut counts = Counts::default();
+    if phase.mode == Measurement::Latency && !phase.warmup {
+        counts.live_latency = Latencies::new();
+    }
     let active_rows = if scenario.workset == Workset::Resident {
         manifest.hot_rows
     } else {
@@ -453,7 +584,7 @@ fn run_phase(
         let mut retries = 0;
         loop {
             counts.attempts += 1;
-            match operation.run(worker, manifest.rows) {
+            match operation.run(worker, manifest.rows, manifest.seed) {
                 Ok(effect) => {
                     counts.successes += 1;
                     counts.confirmed_rows += effect.rows;
@@ -462,8 +593,10 @@ fn run_phase(
                     if Instant::now() > deadline {
                         counts.late += 1;
                     }
-                    if phase.mode == Measurement::Latency {
-                        counts.latency_ns.push(arrival.elapsed().as_nanos() as u64);
+                    if phase.mode == Measurement::Latency && !phase.warmup {
+                        counts
+                            .live_latency
+                            .record(arrival.elapsed().as_nanos().max(1) as u64);
                     }
                     break;
                 }
@@ -527,14 +660,61 @@ fn await_events(events: &mpsc::Receiver<Event>, workers: usize, warm: bool) -> R
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct WriterMetrics {
+    pub admitted: u64,
+    pub committed: u64,
+    pub rolled_back: u64,
+    pub unknown: u64,
+    pub wait_ns: u64,
+    pub hold_ns: u64,
+    pub commit_ns: u64,
+}
+
+impl WriterMetrics {
+    fn between(before: &mqldb::DatabaseStats, after: &mqldb::DatabaseStats) -> Self {
+        let ns = |duration: Duration| duration.as_nanos().min(u64::MAX as u128) as u64;
+        Self {
+            admitted: after
+                .admitted_writers
+                .saturating_sub(before.admitted_writers),
+            committed: after
+                .committed_writes
+                .saturating_sub(before.committed_writes),
+            rolled_back: after
+                .rolled_back_writes
+                .saturating_sub(before.rolled_back_writes),
+            unknown: after.unknown_commits.saturating_sub(before.unknown_commits),
+            wait_ns: ns(after.writer_wait.saturating_sub(before.writer_wait)),
+            hold_ns: ns(after.writer_hold.saturating_sub(before.writer_hold)),
+            commit_ns: ns(after.writer_commit.saturating_sub(before.writer_commit)),
+        }
+    }
+}
+
+fn peak_rss_kib() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?
+        .split_ascii_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Sample {
     pub wall_ns: u64,
+    pub peak_rss_kib: Option<u64>,
+    pub writer_metrics: Option<WriterMetrics>,
     pub warmup: Counts,
     pub measured: Counts,
     pub actual_row_count: i64,
     pub actual_sum: i64,
     pub actual_ledger_count: i64,
     pub checkpoint_ns: u64,
+    pub workers: Vec<[u64; 2]>,
+    pub oracle_sha256: Option<String>,
     pub verified: bool,
 }
 
@@ -545,7 +725,7 @@ pub fn measure(
     mode: Measurement,
     round_seed: u64,
 ) -> Result<Sample> {
-    let (warmup, counts, wall_ns) = thread::scope(|scope| -> Result<_> {
+    let (warmup, counts, wall_ns, workers, writer_metrics) = thread::scope(|scope| -> Result<_> {
         let (events_send, events) = mpsc::channel();
         let mut controls = Vec::new();
         let mut handles = Vec::new();
@@ -579,7 +759,11 @@ pub fn measure(
                         .recv()
                         .map_err(|_| Failure::invalid("measurement cancelled"))?;
                     let measured = run_phase(worker, manifest, scenario, phase, round_seed, id);
-                    Ok(WorkerResult { warmup, measured })
+                    Ok(WorkerResult {
+                        warmup,
+                        measured,
+                        finished: Instant::now(),
+                    })
                 });
                 if let Err(error) = &outcome {
                     let _ = events.send(Event::Failed(error.message.clone()));
@@ -600,7 +784,7 @@ pub fn measure(
                 .send(Phase {
                     start,
                     end,
-                    mode: Measurement::Throughput,
+                    mode: Measurement::Latency,
                     warmup: true,
                 })
                 .map_err(|_| Failure::invalid("warmup worker stopped"))?;
@@ -609,6 +793,7 @@ pub fn measure(
             drop(controls);
             return Err(error);
         }
+        let before = database.writer_stats();
         let start = Instant::now() + Duration::from_millis(20);
         let end = start + Duration::from_secs_f64(manifest.measure_seconds);
         for control in &controls {
@@ -624,53 +809,219 @@ pub fn measure(
         drop(controls);
         let mut warm = Counts::default();
         let mut measured = Counts::default();
+        let mut workers = Vec::new();
+        let mut finished = start;
         for handle in handles {
             let result = handle
                 .join()
                 .map_err(|_| Failure::invalid("worker panicked"))??;
+            finished = finished.max(result.finished);
+            workers.push([result.warmup.requests, result.measured.requests]);
             warm.merge(result.warmup);
             measured.merge(result.measured);
         }
+        measured.latency_histogram = measured.live_latency.buckets();
+        measured.live_latency = Latencies::default();
+        let writer_metrics = before
+            .zip(database.writer_stats())
+            .map(|(before, after)| WriterMetrics::between(&before, &after));
         Ok((
             warm,
             measured,
-            Instant::now().saturating_duration_since(start).as_nanos() as u64,
+            finished.saturating_duration_since(start).as_nanos() as u64,
+            workers,
+            writer_metrics,
         ))
     })?;
+    let peak_rss_kib = peak_rss_kib();
 
-    let summary = database.worker(|worker| {
-        let read = |worker: &mut dyn Worker, stmt| -> Result<i64> {
-            let mut value = None;
-            worker.query(stmt, &[], false, &mut |actual, _| {
-                if value.replace(actual).is_some() {
-                    return Err(Failure::invalid("summary returned multiple rows"));
-                }
-                Ok(())
-            })?;
-            value.ok_or_else(|| Failure::invalid("summary returned no rows"))
-        };
-        Ok((
-            read(worker, Stmt::RowCount)?,
-            read(worker, Stmt::Sum)?,
-            read(worker, Stmt::LedgerCount)?,
-        ))
-    })?;
+    let verified_counts = warmup.valid() && counts.valid();
+    let (summary, oracle_sha256) = if verified_counts {
+        verify(database, manifest, scenario, round_seed, &workers)?
+    } else {
+        ((0, 0, 0), None)
+    };
     let expected_sum =
         (manifest.rows as i64) * i64::from(INITIAL_VALUE) + warmup.delta + counts.delta;
     let expected_ledger = warmup.ledger + counts.ledger;
-    let verified = summary.0 == manifest.rows as i64
+    let verified = verified_counts
+        && oracle_sha256.is_some()
+        && summary.0 == manifest.rows as i64
         && summary.1 == expected_sum
         && summary.2 == expected_ledger as i64;
     let checkpoint = Instant::now();
     database.checkpoint()?;
     Ok(Sample {
         wall_ns,
+        peak_rss_kib,
+        writer_metrics,
         warmup,
         measured: counts,
         actual_row_count: summary.0,
         actual_sum: summary.1,
         actual_ledger_count: summary.2,
         checkpoint_ns: checkpoint.elapsed().as_nanos() as u64,
+        workers,
+        oracle_sha256,
         verified,
+    })
+}
+
+fn replay(
+    manifest: &Manifest,
+    scenario: &Scenario,
+    round_seed: u64,
+    worker: usize,
+    warmup: bool,
+    requests: u64,
+) -> impl Iterator<Item = Operation> {
+    let seed = if warmup {
+        round_seed ^ 0x12345678
+    } else {
+        round_seed
+    };
+    let mut rng = Rng(seed ^ (worker as u64).wrapping_mul(0xd6e8feb86659fd93));
+    let active_rows = if scenario.workset == Workset::Resident {
+        manifest.hot_rows
+    } else {
+        manifest.rows
+    };
+    let family = scenario.family;
+    (0..requests).map(move |ordinal| {
+        let ledger = ((worker as i64) << 48) | ((warmup as i64) << 47) | ordinal as i64;
+        Operation::generate(family, &mut rng, active_rows, ledger)
+    })
+}
+
+/// Reconstruct all acknowledged changes without charging an oracle table to
+/// the timed request path. Verify exact rows, moved index values and ledger IDs.
+fn verify(
+    database: &Database,
+    manifest: &Manifest,
+    scenario: &Scenario,
+    round_seed: u64,
+    workers: &[[u64; 2]],
+) -> Result<((i64, i64, i64), Option<String>)> {
+    use sha2::{Digest, Sha256};
+    let mut expected = vec![(0_i64, 0_i64); manifest.rows];
+    let operations = || {
+        workers.iter().enumerate().flat_map(|(worker, counts)| {
+            // Ledger keys order the measured phase before warmup within each worker.
+            [(false, counts[1]), (true, counts[0])]
+                .into_iter()
+                .flat_map(move |(warmup, count)| {
+                    replay(manifest, scenario, round_seed, worker, warmup, count)
+                })
+        })
+    };
+    let write_operations = !matches!(scenario.family, Family::Point | Family::Range);
+    for operation in operations().take_while(|_| write_operations) {
+        match operation {
+            Operation::Read(_) | Operation::Range(_) => {}
+            Operation::Increment(id) => expected[id as usize - 1].1 += 1,
+            Operation::Batch(ids) => {
+                for id in ids {
+                    expected[id as usize - 1].0 += 1;
+                    expected[id as usize - 1].1 += 1;
+                }
+            }
+            Operation::Transfer {
+                source,
+                destination,
+                ..
+            } => {
+                expected[source as usize - 1].1 -= 1;
+                expected[destination as usize - 1].1 += 1;
+            }
+        }
+    }
+    database.worker(|worker| {
+        let mut digest = Sha256::new();
+        let mut row_count = 0_usize;
+        let mut sum = 0_i64;
+        worker.verify_rows(Stmt::RowState, &mut |row, text| {
+            let Some((bucket_delta, value_delta)) = expected.get(row_count).copied() else {
+                return Err(Failure::invalid("oracle observed an extra task row"));
+            };
+            let id = row_count + 1;
+            let wanted = [
+                id as i64,
+                (row_count / ROWS_PER_BUCKET) as i64 + bucket_delta,
+                i64::from(INITIAL_VALUE) + value_delta,
+            ];
+            if row != wanted
+                || !text.is_some_and(|payload| payload_matches(payload, manifest.seed, id as i32))
+            {
+                return Err(Failure::invalid(format!(
+                    "oracle task {id}: expected {wanted:?}, observed {row:?}"
+                )));
+            }
+            for value in row {
+                digest.update(value.to_be_bytes());
+            }
+            digest.update(text.unwrap().as_bytes());
+            row_count += 1;
+            sum += row[2];
+            Ok(())
+        })?;
+        if row_count != expected.len() {
+            return Err(Failure::invalid("oracle is missing task rows"));
+        }
+
+        let mut expected_index = expected
+            .iter()
+            .enumerate()
+            .map(|(ordinal, &(delta, _))| {
+                [
+                    (ordinal / ROWS_PER_BUCKET) as i64 + delta,
+                    ordinal as i64 + 1,
+                    0_i64,
+                ]
+            })
+            .collect::<Vec<_>>();
+        expected_index.sort_unstable();
+        let mut index = expected_index.into_iter();
+        worker.verify_rows(Stmt::IndexState, &mut |row, _| {
+            if index.next() != Some(row) {
+                return Err(Failure::invalid(
+                    "index order or membership disagrees with committed rows",
+                ));
+            }
+            Ok(())
+        })?;
+        if index.next().is_some() {
+            return Err(Failure::invalid("index scan omitted rows"));
+        }
+
+        let mut ledger = operations()
+            .take_while(|_| scenario.family == Family::TransferMix)
+            .filter_map(|operation| match operation {
+                Operation::Transfer {
+                    source,
+                    destination,
+                    ledger,
+                } => Some([ledger, i64::from(source), i64::from(destination)]),
+                _ => None,
+            });
+        let mut ledger_count = 0_i64;
+        worker.verify_rows(Stmt::LedgerState, &mut |row, _| {
+            if ledger.next() != Some(row) {
+                return Err(Failure::invalid(
+                    "ledger data disagrees with the committed-request oracle",
+                ));
+            }
+            for value in row {
+                digest.update(value.to_be_bytes());
+            }
+            ledger_count += 1;
+            Ok(())
+        })?;
+        if ledger.next().is_some() {
+            return Err(Failure::invalid("oracle is missing ledger rows"));
+        }
+        Ok((
+            (row_count as i64, sum, ledger_count),
+            Some(format!("{:x}", digest.finalize())),
+        ))
     })
 }

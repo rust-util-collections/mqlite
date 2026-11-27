@@ -30,6 +30,7 @@ class GateTest(unittest.TestCase):
                 "purpose": "diagnostic" if diagnostic else "release",
                 "rounds": 2,
                 "measure_seconds": 1.0,
+                "warmup_seconds": 0.0,
                 "scenarios": scenarios,
             }
             content = json.dumps(manifest).encode()
@@ -41,6 +42,8 @@ class GateTest(unittest.TestCase):
                 "turso": "synthetic",
                 "revision": "test-revision",
                 "worktree_state": "",
+                "build_revision": "test-revision",
+                "build_tree_state": "clean",
             }))
 
             def counts(n, latency):
@@ -79,6 +82,7 @@ class GateTest(unittest.TestCase):
                         "error": None,
                         "sample": {
                             "verified": True,
+                            "oracle_sha256": "0" * 64,
                             "wall_ns": wall,
                             "warmup": counts(0, []),
                             "measured": counts(n, latency),
@@ -127,6 +131,31 @@ class GateTest(unittest.TestCase):
                 record["sample"]["measured"]["late"] = 1
         with self.assertRaisesRegex(ValueError, "unsuccessful"):
             self.run_case(change)
+
+    def test_exact_histogram_produces_nearest_rank(self):
+        def change(_, record):
+            if record["measurement"] == "latency":
+                measured = record["sample"]["measured"]
+                latency = measured.pop("latency_ns")[0]
+                measured["latency_histogram"] = [[latency - 1, 4], [latency, 1]]
+        report = self.run_case(change)
+        self.assertTrue(report["pass"])
+        cell = next(c for c in report["baselines"]["sqlite"]["cells"] if c["metric"] == "latency")
+        self.assertAlmostEqual(cell["absolute_geometric_means"]["mqldb"], 100)
+        self.assertAlmostEqual(cell["absolute_geometric_means"]["sqlite"], 120)
+
+    def test_histogram_and_open_loop_oracle_must_reconcile(self):
+        def incomplete(_, record):
+            if record["measurement"] == "latency":
+                record["sample"]["measured"]["latency_histogram"] = [[100, 4]]
+        with self.assertRaisesRegex(ValueError, "observations missing"):
+            self.run_case(incomplete)
+
+        def different(_, record):
+            if record["measurement"] == "latency" and record["engine"] == "sqlite":
+                record["sample"]["oracle_sha256"] = "1" * 64
+        with self.assertRaisesRegex(ValueError, "different data"):
+            self.run_case(different)
 
     def test_diagnostics_are_not_formal_acceptance(self):
         with self.assertRaisesRegex(ValueError, "release"):

@@ -46,6 +46,8 @@ def score(directory):
         fail("release measurements need a clean, identified code revision")
     if environment.get("revision") in ("", "unavailable", None):
         fail("missing code revision")
+    if environment.get("build_revision") != environment["revision"] or environment.get("build_tree_state") != "clean":
+        fail("release benchmark binary does not match the identified clean revision")
     rounds = manifest["rounds"]
     if rounds < 2:
         fail("paired confidence analysis needs at least two complete rounds")
@@ -72,6 +74,7 @@ def score(directory):
     observed = {}
     dataset_hash = None
     pair_seeds = {}
+    paired_oracles = {}
     with (directory / "samples.jsonl").open() as source:
         for line in source:
             record = json.loads(line)
@@ -91,7 +94,7 @@ def score(directory):
             seed = pair_seeds.setdefault(pair_key, record["seed"])
             if record["seed"] != seed:
                 fail(f"request seed mismatch in {key}")
-    
+
             sample = record.get("sample")
             if record.get("error") is not None or sample is None or not sample.get("verified"):
                 fail(f"invalid or unreconciled trial {key}")
@@ -103,6 +106,17 @@ def score(directory):
                     fail(f"unsuccessful or omitted business requests in {key}/{phase}")
                 if counts["attempts"] != counts["requests"] + counts["retries"]:
                     fail(f"inconsistent attempt count in {key}/{phase}")
+            warmup_expected = math.ceil(
+                scenarios[scenario]["offered_rate"] * manifest["warmup_seconds"]
+            )
+            if sample["warmup"]["requests"] != warmup_expected:
+                fail(f"warmup schedule incomplete in {key}")
+            oracle = sample.get("oracle_sha256")
+            if not isinstance(oracle, str) or len(oracle) != 64 or any(c not in "0123456789abcdef" for c in oracle):
+                fail(f"missing exact dataset oracle in {key}")
+            if record["measurement"] == "latency":
+                if paired_oracles.setdefault(pair_key, oracle) != oracle:
+                    fail(f"identical request schedules yielded different data in {key}")
             counts = sample["measured"]
             if counts["successes"] < scenarios[scenario]["minimum_requests"]:
                 fail(f"insufficient business requests in {key}")
@@ -110,16 +124,35 @@ def score(directory):
             if record["measurement"] == "throughput":
                 value = counts["successes"] * 1e9 / wall
             else:
-                samples = counts["latency_ns"]
                 expected_count = math.ceil(
                     scenarios[scenario]["offered_rate"] * manifest["measure_seconds"]
                 )
-                if len(samples) != counts["requests"] or counts["requests"] != expected_count:
-                    fail(f"open-loop schedule or latency samples incomplete in {key}")
-                if any(x <= 0 for x in samples):
-                    fail(f"invalid latency observation in {key}")
-                samples.sort()
-                value = samples[math.ceil(0.99 * len(samples)) - 1]
+                if counts["requests"] != expected_count:
+                    fail(f"open-loop schedule incomplete in {key}")
+                if "latency_histogram" in counts:
+                    histogram = counts["latency_histogram"]
+                    if any(
+                        len(bucket) != 2
+                        or not all(isinstance(v, int) and v > 0 for v in bucket)
+                        for bucket in histogram
+                    ):
+                        fail(f"invalid latency histogram in {key}")
+                    if any(a[0] >= b[0] for a, b in zip(histogram, histogram[1:])):
+                        fail(f"latency histogram is not strictly ordered in {key}")
+                    if sum(bucket[1] for bucket in histogram) != expected_count:
+                        fail(f"latency observations missing in {key}")
+                    rank = math.ceil(0.99 * expected_count)
+                    for ns, count in histogram:
+                        rank -= count
+                        if rank <= 0:
+                            value = ns
+                            break
+                else:
+                    samples = counts["latency_ns"]
+                    if len(samples) != expected_count or any(x <= 0 for x in samples):
+                        fail(f"invalid latency observations in {key}")
+                    samples.sort()
+                    value = samples[math.ceil(0.99 * len(samples)) - 1]
             observed[key] = positive(value, "metric")
     if observed.keys() != expected:
         counts = len(expected - observed.keys())
@@ -187,6 +220,7 @@ def score(directory):
         }
     return {
         "platform": environment["platform"],
+        "backend": "mmdb_candidate" if manifest.get("mmdb_candidate") else "redb",
         "manifest_sha256": manifest_hash,
         "dataset_sha256": dataset_hash,
         "baselines": results,

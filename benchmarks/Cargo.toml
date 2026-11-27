@@ -16,6 +16,7 @@ tempfile = "3"
 
 [features]
 storage-study = ["dep:mmdb", "dep:redb"]
+mmdb-candidate = ["mqldb/mmdb-prototype"]
 
 [dependencies.mmdb]
 version = "=6.0.5"

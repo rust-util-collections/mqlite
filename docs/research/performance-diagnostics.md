@@ -35,3 +35,24 @@ Each writer performs independent blind updates on its own key with 256-byte valu
 | 16 | 1,492 | 15,187 | 1,320 | 1,958 |
 
 MMDB's concurrent raw batches share synchronization work, and redb's native writer serializes entire transactions. MMDB's raw results cannot substitute for SQL isolation or tail latency under an equal offered load. They justify the storage decision's next prototype stage: exercise a snapshot plus serializable validation and durable grouped commits through the same SQL workloads, while retaining the verified redb implementation. Neither backend is declared a release winner here.
+
+## MMDB comparison through public SQL
+
+A 72-trial diagnostic with closed seed databases, isolated child processes, a 4,096-row database, a 1,024-row active set, one and four connections, and 0.8 s measurements completed all business-state checks. It used the experimental MMDB adapter and the same SQLite and Turso versions. Full raw data, the input manifest and environment are retained in [closed-seed-smoke](results/closed-seed-smoke). The sample file SHA-256 is `570f03bae6ba842d5c1ff73e191e65596d4120616a77eb99638ce5e70bc34e80`. This was deliberately a dirty-tree development run, before the full payload/index oracle and borrowed-row optimization; its binary is not a release candidate.
+
+| Family | Connections | MMDB SQL requests/s | SQLite requests/s | Turso requests/s |
+|---|---:|---:|---:|---:|
+| Point | 1 | 803,483 | 419,291 | 849,872 |
+| Point | 4 | 981,088 | 696,741 | 1,361,331 |
+| Covered range | 1 | 232,560 | 264,304 | 257,990 |
+| Covered range | 4 | 561,903 | 662,462 | 869,151 |
+| Single-row durable write | 1 | 2,282 | 2,314 | 2,401 |
+| Single-row durable write | 4 | 4,883 | 1,687 | 1,954 |
+| 16-row indexed batch | 1 | 1,757 | 1,397 | 1,402 |
+| 16-row indexed batch | 4 | 2,916 | 1,101 | 1,382 |
+| 95:5 read/write mix | 1 | 47,070 | 41,932 | 46,202 |
+| 95:5 read/write mix | 4 | 104,809 | 39,722 | 41,123 |
+| 50:50 read/transfer mix | 1 | 4,307 | 4,656 | 4,421 |
+| 50:50 read/transfer mix | 4 | 8,043 | 3,583 | 3,349 |
+
+The write-concurrency benefit persists through SQL, while resident reads and single-connection transfers need further work. The matching latency trials offered only 100 requests/s for every family and lasted 0.8 s; they contain too few tail observations to support a release comparison. Subsequent calibration must use independent data and sustainable workload-specific offered rates, not these smoke defaults. The candidate is not a release replacement for redb.

@@ -17,6 +17,21 @@ pub enum Engine {
 
 impl Engine {
     pub const ALL: [Self; 3] = [Self::Mqldb, Self::Sqlite, Self::Turso];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mqldb => "mqldb",
+            Self::Sqlite => "sqlite",
+            Self::Turso => "turso",
+        }
+    }
+
+    pub fn parse(name: &str) -> std::result::Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|engine| engine.name() == name)
+            .ok_or_else(|| format!("unknown benchmark engine {name:?}"))
+    }
 }
 
 #[derive(Debug)]
@@ -24,6 +39,7 @@ pub struct Failure {
     pub message: String,
     pub retryable: bool,
     pub uncertain: bool,
+    pub rolled_back: bool,
 }
 
 impl Failure {
@@ -32,6 +48,7 @@ impl Failure {
             message: message.into(),
             retryable: false,
             uncertain: false,
+            rolled_back: false,
         }
     }
 }
@@ -46,8 +63,15 @@ impl std::error::Error for Failure {}
 impl From<mqldb::Error> for Failure {
     fn from(e: mqldb::Error) -> Self {
         Self {
-            retryable: e.kind() == mqldb::ErrorKind::Busy,
+            retryable: matches!(
+                e.kind(),
+                mqldb::ErrorKind::Busy | mqldb::ErrorKind::SerializationFailure
+            ),
             uncertain: e.kind() == mqldb::ErrorKind::CommitUnknown,
+            rolled_back: matches!(
+                e.kind(),
+                mqldb::ErrorKind::SerializationFailure | mqldb::ErrorKind::RolledBack
+            ),
             message: e.to_string(),
         }
     }
@@ -60,6 +84,7 @@ impl From<rusqlite::Error> for Failure {
             message: e.to_string(),
             retryable,
             uncertain: false,
+            rolled_back: false,
         }
     }
 }
@@ -68,6 +93,7 @@ impl From<turso::Error> for Failure {
         Self {
             retryable: matches!(e, turso::Error::Busy(_) | turso::Error::BusySnapshot(_)),
             uncertain: false,
+            rolled_back: false,
             message: e.to_string(),
         }
     }
@@ -87,27 +113,29 @@ pub enum Stmt {
     Point,
     Range,
     Increment,
+    BatchIncrement,
     Decrement,
     Ledger,
     Seed,
-    Sum,
-    RowCount,
-    LedgerCount,
+    RowState,
+    IndexState,
+    LedgerState,
     Begin,
     Commit,
     Rollback,
 }
 
-const SQL: [&str; 12] = [
+const SQL: [&str; 13] = [
     "SELECT id, payload FROM task WHERE id=$1",
     "SELECT id FROM task WHERE bucket=$1 ORDER BY id LIMIT 20",
     "UPDATE task SET value=value+1 WHERE id=$1",
+    "UPDATE task SET value=value+1,bucket=bucket+1 WHERE id=$1",
     "UPDATE task SET value=value-1 WHERE id=$1",
     "INSERT INTO ledger (id, source_id, destination_id) VALUES ($1,$2,$3)",
     "INSERT INTO task (id,bucket,value,payload) VALUES ($1,$2,$3,$4)",
-    "SELECT SUM(value) FROM task",
-    "SELECT COUNT(*) FROM task",
-    "SELECT COUNT(*) FROM ledger",
+    "SELECT id,bucket,value,payload FROM task ORDER BY id",
+    "SELECT bucket,id,0 FROM task ORDER BY bucket,id",
+    "SELECT id,source_id,destination_id FROM ledger ORDER BY id",
     "BEGIN",
     "COMMIT",
     "ROLLBACK",
@@ -127,6 +155,8 @@ fn statements(engine: Engine) -> Vec<String> {
         .collect()
 }
 
+type OracleVisitor<'a> = dyn FnMut([i64; 3], Option<&str>) -> Result<()> + 'a;
+
 pub trait Worker {
     fn execute(&mut self, stmt: Stmt, args: &[Arg<'_>]) -> Result<u64>;
     fn query(
@@ -136,6 +166,7 @@ pub trait Worker {
         text: bool,
         visit: &mut dyn FnMut(i64, Option<&str>) -> Result<()>,
     ) -> Result<()>;
+    fn verify_rows(&mut self, stmt: Stmt, visit: &mut OracleVisitor<'_>) -> Result<()>;
 }
 
 pub enum Database {
@@ -164,6 +195,7 @@ impl Database {
         cache_bytes: usize,
         connections: usize,
         timeout: Duration,
+        mmdb_candidate: bool,
     ) -> Result<Self> {
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
@@ -171,6 +203,16 @@ impl Database {
                 let mut options = mqldb::DatabaseOptions::default();
                 options.cache_size = cache_bytes;
                 options.write_wait = mqldb::WriteWait::Timeout(timeout);
+                if mmdb_candidate {
+                    #[cfg(feature = "mmdb-candidate")]
+                    {
+                        options.backend = mqldb::Backend::MmdbPrototype;
+                    }
+                    #[cfg(not(feature = "mmdb-candidate"))]
+                    {
+                        return Err(Failure::invalid("build with --features mmdb-candidate"));
+                    }
+                }
                 let db = mqldb::Database::create_new(path, options)?;
                 let mut conn = db.connect()?;
                 for sql in SCHEMA {
@@ -219,6 +261,77 @@ impl Database {
         }
     }
 
+    pub fn open_existing(
+        engine: Engine,
+        path: &Path,
+        cache_bytes: usize,
+        connections: usize,
+        timeout: Duration,
+        mmdb_candidate: bool,
+    ) -> Result<Self> {
+        let cache_kib = (cache_bytes / 1024 / connections).max(1);
+        match engine {
+            Engine::Mqldb => {
+                let mut options = mqldb::DatabaseOptions::default();
+                options.cache_size = cache_bytes;
+                options.write_wait = mqldb::WriteWait::Timeout(timeout);
+                if mmdb_candidate {
+                    #[cfg(feature = "mmdb-candidate")]
+                    {
+                        options.backend = mqldb::Backend::MmdbPrototype;
+                    }
+                    #[cfg(not(feature = "mmdb-candidate"))]
+                    {
+                        return Err(Failure::invalid("build with --features mmdb-candidate"));
+                    }
+                }
+                Ok(Self::Mqldb(mqldb::Database::open(path, options)?))
+            }
+            Engine::Sqlite => {
+                let conn = rusqlite::Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+                )?;
+                configure_sqlite(&conn, cache_kib, timeout)?;
+                Ok(Self::Sqlite {
+                    path: path.to_path_buf(),
+                    cache_kib,
+                    timeout,
+                })
+            }
+            Engine::Turso => {
+                if !path.is_file() {
+                    return Err(Failure::invalid("missing Turso seed file"));
+                }
+                let name = path
+                    .to_str()
+                    .ok_or_else(|| Failure::invalid("Turso path must be UTF-8"))?;
+                let db = block_on(turso::Builder::new_local(name).build())?;
+                let conn = db.connect()?;
+                configure_turso(&conn, cache_kib, timeout)?;
+                Ok(Self::Turso {
+                    db,
+                    cache_kib,
+                    timeout,
+                })
+            }
+        }
+    }
+
+    pub fn writer_stats(&self) -> Option<mqldb::DatabaseStats> {
+        match self {
+            Self::Mqldb(db) => Some(db.stats()),
+            _ => None,
+        }
+    }
+
+    pub fn close(self) -> Result<()> {
+        if let Self::Mqldb(db) = self {
+            db.close()?;
+        }
+        Ok(())
+    }
+
     pub fn worker<T>(&self, run: impl FnOnce(&mut dyn Worker) -> Result<T>) -> Result<T> {
         match self {
             Self::Mqldb(db) => {
@@ -262,10 +375,15 @@ impl Database {
 
     pub fn checkpoint(&self) -> Result<()> {
         match self {
-            Self::Mqldb(_) => Ok(()),
+            Self::Mqldb(db) => Ok(db.checkpoint()?),
             Self::Sqlite { path, .. } => {
                 let conn = rusqlite::Connection::open(path)?;
-                conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA wal_checkpoint(TRUNCATE)")?;
+                conn.execute_batch("PRAGMA synchronous=FULL")?;
+                let busy: i64 =
+                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+                if busy != 0 {
+                    return Err(Failure::invalid("SQLite checkpoint remained busy"));
+                }
                 Ok(())
             }
             Self::Turso { db, .. } => {
@@ -273,7 +391,15 @@ impl Database {
                 block_on(async {
                     conn.execute("PRAGMA synchronous=FULL", ()).await?;
                     let mut rows = conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await?;
+                    let busy = rows
+                        .next()
+                        .await?
+                        .ok_or_else(|| Failure::invalid("Turso checkpoint result missing"))?
+                        .get::<i64>(0)?;
                     while rows.next().await?.is_some() {}
+                    if busy != 0 {
+                        return Err(Failure::invalid("Turso checkpoint remained busy"));
+                    }
                     Result::<()>::Ok(())
                 })
             }
@@ -381,6 +507,28 @@ impl Worker for MqWorker {
         }
         Ok(())
     }
+
+    fn verify_rows(&mut self, stmt: Stmt, visit: &mut OracleVisitor<'_>) -> Result<()> {
+        let task_rows = matches!(stmt, Stmt::RowState);
+        let mut rows = self.conn.query(&self.prepared[stmt as usize], &[])?;
+        while let Some(row) = rows.next()? {
+            let integer = |index| match row.get(index) {
+                Some(mqldb::ValueRef::Integer(value)) => Ok(i64::from(value)),
+                Some(mqldb::ValueRef::BigInt(value)) => Ok(value),
+                _ => Err(Failure::invalid("expected integer in oracle row")),
+            };
+            let payload = if task_rows {
+                match row.get(3) {
+                    Some(mqldb::ValueRef::Text(text)) => Some(text),
+                    _ => return Err(Failure::invalid("expected text in oracle row")),
+                }
+            } else {
+                None
+            };
+            visit([integer(0)?, integer(1)?, integer(2)?], payload)?;
+        }
+        Ok(())
+    }
 }
 
 struct SqliteWorker<'a> {
@@ -424,6 +572,24 @@ impl Worker for SqliteWorker<'_> {
         }
         Ok(())
     }
+
+    fn verify_rows(&mut self, stmt: Stmt, visit: &mut OracleVisitor<'_>) -> Result<()> {
+        let task_rows = matches!(stmt, Stmt::RowState);
+        let mut rows = self.prepared[stmt as usize].query([])?;
+        while let Some(row) = rows.next()? {
+            let payload = if task_rows {
+                Some(
+                    row.get_ref(3)?
+                        .as_str()
+                        .map_err(|e| Failure::invalid(e.to_string()))?,
+                )
+            } else {
+                None
+            };
+            visit([row.get(0)?, row.get(1)?, row.get(2)?], payload)?;
+        }
+        Ok(())
+    }
 }
 
 struct TursoWorker {
@@ -462,6 +628,22 @@ impl Worker for TursoWorker {
                     None
                 };
                 visit(row.get::<i64>(0)?, second.as_deref())?;
+            }
+            Ok(())
+        })
+    }
+
+    fn verify_rows(&mut self, stmt: Stmt, visit: &mut OracleVisitor<'_>) -> Result<()> {
+        block_on(async {
+            let task_rows = matches!(stmt, Stmt::RowState);
+            let mut rows = self.prepared[stmt as usize].query(()).await?;
+            while let Some(row) = rows.next().await? {
+                let payload = if task_rows {
+                    Some(row.get::<String>(3)?)
+                } else {
+                    None
+                };
+                visit([row.get(0)?, row.get(1)?, row.get(2)?], payload.as_deref())?;
             }
             Ok(())
         })
