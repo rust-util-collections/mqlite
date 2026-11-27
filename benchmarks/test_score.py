@@ -39,6 +39,7 @@ class GateTest(unittest.TestCase):
                 "build_tree_state": "clean",
                 "build_profile": "release",
                 "build_configuration": "synthetic-configuration",
+                "binary_sha256": "7" * 64,
                 "registered_manifest": True,
             }
             platform_fields = [environment[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
@@ -101,11 +102,22 @@ class GateTest(unittest.TestCase):
                         "scenario": scenarios[i],
                         "engine": engine,
                         "measurement": mode,
+                        "baseline_configuration": {
+                            "mqldb": "redb Immediate; FIFO bounded admission",
+                            "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
+                            "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
+                        }[engine],
+                        "file_peak_bytes": 4096,
+                        "final_file_bytes": 4096,
                         "error": None,
                         "sample": {
                             "verified": True,
                             "oracle_sha256": "0" * 64,
                             "wall_ns": wall,
+                            "writer_metrics": {},
+                            "maintenance_at_end": {},
+                            "maintenance_after_checkpoint": {},
+                            "maintenance_after_drain": {},
                             "warmup": counts(0, []),
                             "measured": counts(n, latency),
                         },

@@ -102,6 +102,9 @@ pub struct Manifest {
     /// Warm the closed seed copy in the OS page cache, not engine buffers.
     #[serde(default)]
     pub prewarm_files: bool,
+    /// Optional common FIFO writer admission for the native single-writer baselines.
+    #[serde(default)]
+    pub baseline_fair_writes: bool,
     pub warmup_seconds: f64,
     pub measure_seconds: f64,
     pub rounds: usize,
@@ -148,6 +151,24 @@ fn default_spin_window() -> u64 {
 }
 
 impl Manifest {
+    pub fn validate_release(&self) -> std::result::Result<(), String> {
+        if self.rounds < 2 || self.scenarios.len() != 60 {
+            return Err("release requires the complete 60-scenario paired matrix".into());
+        }
+        for family in Family::ALL {
+            for connections in [1, 2, 4, 8, 16] {
+                for workset in [Workset::Resident, Workset::Large] {
+                    if !self.scenarios.iter().any(|s| {
+                        s.family == family && s.connections == connections && s.workset == workset
+                    }) {
+                        return Err("release scenario is missing".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> std::result::Result<(), String> {
         if !(2..=i32::MAX as usize).contains(&self.rows)
             || !(2..=self.rows).contains(&self.hot_rows)
@@ -246,6 +267,12 @@ struct Effect {
 }
 
 impl Operation {
+    fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Self::Increment(_) | Self::Batch(_) | Self::Transfer { .. }
+        )
+    }
     fn generate(family: Family, rng: &mut Rng, active_rows: usize, ledger: i64) -> Self {
         let key = |rng: &mut Rng| (rng.next() % active_rows as u64 + 1) as i32;
         // Stagger exact request-count mixes across connections.
@@ -275,7 +302,18 @@ impl Operation {
         }
     }
 
-    fn run(&self, worker: &mut dyn Worker, total_rows: usize, seed: u64) -> Result<Effect> {
+    fn run(
+        &self,
+        worker: &mut dyn Worker,
+        total_rows: usize,
+        seed: u64,
+        deadline: Instant,
+    ) -> Result<Effect> {
+        let _permit = if self.is_write() {
+            worker.admit_writer(deadline)?
+        } else {
+            None
+        };
         let mut effect = Effect {
             rows: 0,
             delta: 0,
@@ -643,7 +681,7 @@ fn run_phase(
         let mut retries = 0;
         loop {
             counts.attempts += 1;
-            match operation.run(worker, manifest.rows, manifest.seed) {
+            match operation.run(worker, manifest.rows, manifest.seed, deadline) {
                 Ok(effect) => {
                     counts.successes += 1;
                     counts.confirmed_rows += effect.rows;
@@ -786,6 +824,10 @@ pub struct Sample {
     pub actual_sum: i64,
     pub actual_ledger_count: i64,
     pub checkpoint_ns: u64,
+    pub maintenance_at_end: crate::adapter::MaintenanceStats,
+    pub maintenance_after_checkpoint: crate::adapter::MaintenanceStats,
+    pub forced_compaction_ns: Option<u64>,
+    pub maintenance_after_drain: crate::adapter::MaintenanceStats,
     pub workers: Vec<[u64; 2]>,
     pub oracle_sha256: Option<String>,
     pub verified: bool,
@@ -908,6 +950,19 @@ pub fn measure(
     })?;
     let peak_rss_kib = peak_rss_kib();
 
+    // Observe and drain maintenance before the untimed full-data oracle can
+    // warm native caches or give background compaction more time to complete.
+    let maintenance_at_end = database.maintenance_stats()?;
+    let checkpoint = Instant::now();
+    database.checkpoint()?;
+    let checkpoint_ns = checkpoint.elapsed().as_nanos() as u64;
+    let maintenance_after_checkpoint = database.maintenance_stats()?;
+    let forced = Instant::now();
+    let forced_compaction_ns = database
+        .drain_pending_compaction()?
+        .then(|| forced.elapsed().as_nanos() as u64);
+    let maintenance_after_drain = database.maintenance_stats()?;
+
     let verified_counts = warmup.valid() && counts.valid();
     let (summary, oracle_sha256) = if verified_counts {
         verify(database, manifest, scenario, round_seed, &workers)?
@@ -922,8 +977,6 @@ pub fn measure(
         && summary.0 == manifest.rows as i64
         && summary.1 == expected_sum
         && summary.2 == expected_ledger as i64;
-    let checkpoint = Instant::now();
-    database.checkpoint()?;
     Ok(Sample {
         wall_ns,
         peak_rss_kib,
@@ -933,7 +986,11 @@ pub fn measure(
         actual_row_count: summary.0,
         actual_sum: summary.1,
         actual_ledger_count: summary.2,
-        checkpoint_ns: checkpoint.elapsed().as_nanos() as u64,
+        checkpoint_ns,
+        maintenance_at_end,
+        maintenance_after_checkpoint,
+        forced_compaction_ns,
+        maintenance_after_drain,
         workers,
         oracle_sha256,
         verified,

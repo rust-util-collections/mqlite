@@ -55,6 +55,8 @@ def score(directory):
     calibration = manifest.get("calibration") or {}
     def is_digest(digest):
         return isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+    if not is_digest(environment.get("binary_sha256")):
+        fail("release executable fingerprint is missing")
     for field in ("template_sha256", "throughput_manifest_sha256", "throughput_samples_sha256", "latency_samples_sha256", "registered_config_sha256", "environment_sha256", "platform_fingerprint"):
         digest = calibration.get(field)
         if not is_digest(digest):
@@ -107,6 +109,16 @@ def score(directory):
                 fail(f"manifest mismatch in {key}")
             if record["scenario"] != scenarios[scenario]:
                 fail(f"scenario mismatch in {key}")
+            configurations = {
+                "mqldb": "experimental MMDB WalSync; serializable validation and grouped commits" if manifest.get("mmdb_candidate") else "redb Immediate; FIFO bounded admission",
+                "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
+                "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
+            }
+            if manifest.get("baseline_fair_writes"):
+                for baseline in ("sqlite", "turso"):
+                    configurations[baseline] += ", FIFO client writer admission"
+            if record.get("baseline_configuration") != configurations[record["engine"]]:
+                fail(f"effective engine configuration mismatch in {key}")
             if dataset_hash is None:
                 dataset_hash = record.get("dataset_sha256")
             if not dataset_hash or record.get("dataset_sha256") != dataset_hash:
@@ -122,6 +134,17 @@ def score(directory):
             sample = record.get("sample")
             if record.get("error") is not None or sample is None or not sample.get("verified"):
                 fail(f"invalid or unreconciled trial {key}")
+            if environment["platform"].startswith("linux") and not sample.get("peak_rss_kib"):
+                fail(f"missing peak process RSS in {key}")
+            if record["engine"] == "mqldb" and sample.get("writer_metrics") is None:
+                fail(f"missing mqldb writer counters in {key}")
+            for field in ("maintenance_at_end", "maintenance_after_checkpoint", "maintenance_after_drain"):
+                if not isinstance(sample.get(field), dict):
+                    fail(f"missing maintenance resource snapshot {field} in {key}")
+            file_peak = record.get("file_peak_bytes")
+            final_size = record.get("final_file_bytes")
+            if not isinstance(file_peak, int) or not isinstance(final_size, int) or not 0 < final_size <= file_peak:
+                fail(f"missing or inconsistent file resource measurements in {key}")
             for phase in ("warmup", "measured"):
                 counts = sample[phase]
                 if counts["requests"] != counts["successes"] or any(

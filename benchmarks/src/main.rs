@@ -37,9 +37,27 @@ struct Environment {
     build_tree_state: &'static str,
     build_profile: &'static str,
     build_configuration: &'static str,
+    binary_sha256: String,
     registered_manifest: bool,
     sqlite: String,
     turso: &'static str,
+}
+
+fn runner_executable() -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(PathBuf::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(std::env::current_exe()?)
+    }
+}
+
+fn digest_file(path: &Path) -> Result<String> {
+    let mut digest = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn output(program: &str, args: &[&str]) -> String {
@@ -77,6 +95,11 @@ fn environment(path: &Path, registered_manifest: bool) -> Environment {
         build_tree_state: env!("MQLDB_BENCH_BUILD_TREE_STATE"),
         build_profile: env!("MQLDB_BENCH_BUILD_PROFILE"),
         build_configuration: env!("MQLDB_BENCH_BUILD_CONFIG"),
+        // On Linux read the executing inode, not a path that another build
+        // might replace while a long paired trial is running.
+        binary_sha256: runner_executable()
+            .and_then(|path| digest_file(&path))
+            .unwrap_or_else(|_| "unavailable".to_owned()),
         registered_manifest,
         sqlite: rusqlite::version().to_owned(),
         turso: "turso 0.8.4, local WAL, FULL, mimalloc; FTS disabled",
@@ -217,6 +240,7 @@ fn seed_database(
         1,
         Duration::from_millis(manifest.native_wait_ms),
         manifest.mmdb_candidate,
+        manifest.baseline_fair_writes,
     )?;
     workload::seed(&db, manifest.rows, manifest.seed)?;
     db.close()
@@ -240,6 +264,7 @@ fn trial_child(
         scenario.connections,
         Duration::from_millis(manifest.native_wait_ms),
         manifest.mmdb_candidate,
+        manifest.baseline_fair_writes,
     );
     outcome.initialization_ns = began.elapsed().as_nanos() as u64;
     match result {
@@ -338,7 +363,7 @@ impl Seeds {
             let engine_dir = root.path().join(engine.name());
             fs::create_dir(&engine_dir)?;
             let path = engine_dir.join("db");
-            let mut command = Command::new(std::env::current_exe()?);
+            let mut command = Command::new(runner_executable()?);
             command
                 .arg("__seed")
                 .arg(manifest_path)
@@ -436,7 +461,7 @@ fn trial(
     };
     let result_file = directory.join("outcome.json");
     let outcome = (|| -> Result<TrialOutcome> {
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new(runner_executable()?);
         command
             .arg("__trial")
             .arg(manifest_path)
@@ -574,6 +599,12 @@ impl<W: Write> Recorder<'_, W> {
                 "experimental MMDB WalSync; serializable validation and grouped commits"
             }
             Engine::Mqldb => "redb Immediate; FIFO bounded admission",
+            Engine::Sqlite if manifest.baseline_fair_writes => {
+                "WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission"
+            }
+            Engine::Turso if manifest.baseline_fair_writes => {
+                "local WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission"
+            }
             Engine::Sqlite => "WAL, synchronous FULL, BEGIN IMMEDIATE",
             Engine::Turso => "local WAL, synchronous FULL, BEGIN IMMEDIATE",
         };
@@ -633,6 +664,7 @@ fn default_manifest(smoke: bool) -> Manifest {
         hot_rows: 4096,
         cache_bytes: 16 * 1024 * 1024,
         prewarm_files: true,
+        baseline_fair_writes: true,
         warmup_seconds: if smoke { 0.1 } else { 30.0 },
         measure_seconds: if smoke { 0.5 } else { 180.0 },
         rounds: if smoke { 1 } else { 12 },
@@ -796,6 +828,7 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
     }
     let registered = manifest_committed(manifest_path)?;
     if manifest.purpose == "release" {
+        manifest.validate_release().map_err(std::io::Error::other)?;
         let parent = scratch_parent(directory)?;
         let env = environment(&parent, registered);
         let calibration = manifest
@@ -806,6 +839,7 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
             || !env.worktree_state.is_empty()
             || env.build_tree_state != "clean"
             || env.build_profile != "release"
+            || env.binary_sha256 == "unavailable"
             || env.build_revision != env.revision
             || calibration.registered_config_sha256 != release_configuration_digest(&manifest)?
             || calibration.platform_fingerprint != platform_fingerprint(&env)?
@@ -859,6 +893,7 @@ fn calibrate(template: &Path, directory: &Path, final_manifest: &Path) -> Result
     if !calibration_environment.worktree_state.is_empty()
         || calibration_environment.build_tree_state != "clean"
         || calibration_environment.build_profile != "release"
+        || calibration_environment.binary_sha256 == "unavailable"
         || calibration_environment.revision != calibration_environment.build_revision
     {
         return Err(
@@ -996,12 +1031,6 @@ fn calibrate(template: &Path, directory: &Path, final_manifest: &Path) -> Result
         }
         writer.flush()?;
     }
-    let digest_file = |path: &Path| -> Result<String> {
-        let mut digest = Sha256::new();
-        let mut file = File::open(path)?;
-        std::io::copy(&mut file, &mut digest)?;
-        Ok(format!("{:x}", digest.finalize()))
-    };
     release.purpose = "release".into();
     let configuration = release_configuration_digest(&release)?;
     release.calibration = Some(CalibrationEvidence {

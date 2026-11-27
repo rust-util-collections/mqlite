@@ -18,6 +18,8 @@ Each engine may use its appropriate prepared interface, transaction entry, and o
 
 M1 establishes the benchmark manifest. At M2, calibrate on separate data and commit the manifest before the M3 trial. Include versions, seeds, working sets and caches, arrival rates, timeouts, retries, run order, number of rounds, and rules for invalid trials. Tune all baselines on equal terms. A later change requires a recorded reason, preservation of the old manifest and results, and a full three-engine rerun.
 
+The comparison may use the same FIFO application-side writer admission for both native single-writer baselines to avoid starvation under saturated load. It is a frozen manifest setting, not an exclusion of busy or waiting time: admission occurs inside the measured business request, readers remain independent, and every commit retains its native durable acknowledgment boundary. Compare and document this setting during calibration. Earlier native busy-handler trials are retained, including invalid runs.
+
 | Equally weighted family | One business operation |
 |---|---|
 | Primary-key point read | Parameterized single-row query, consuming and checking the selected columns |

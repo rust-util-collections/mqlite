@@ -2,9 +2,11 @@
 
 use futures::executor::block_on;
 use std::{
+    collections::VecDeque,
     fmt,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -101,6 +103,118 @@ impl From<turso::Error> for Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Default)]
+struct WriterState {
+    occupied: bool,
+    ticket: u64,
+    pending: VecDeque<u64>,
+}
+
+/// Optional application-side FIFO admission for both native single-writer
+/// baselines. It prevents a saturated benchmark from measuring starvation
+/// caused by the busy-handler retry policy rather than durable SQL throughput.
+#[derive(Default)]
+pub struct FairWriters {
+    state: Mutex<WriterState>,
+    changed: Condvar,
+}
+
+pub struct FairPermit(Arc<FairWriters>);
+
+impl FairWriters {
+    fn acquire(self: &Arc<Self>, deadline: Instant) -> Result<FairPermit> {
+        let mut state = self.state.lock().unwrap();
+        let ticket = state.ticket;
+        state.ticket = state
+            .ticket
+            .checked_add(1)
+            .ok_or_else(|| Failure::invalid("writer ticket exhaustion"))?;
+        state.pending.push_back(ticket);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                state.pending.retain(|queued| *queued != ticket);
+                self.changed.notify_all();
+                return Err(Failure {
+                    message: "client writer admission deadline expired".into(),
+                    retryable: true,
+                    uncertain: false,
+                    rolled_back: false,
+                });
+            }
+            if !state.occupied && state.pending.front() == Some(&ticket) {
+                state.pending.pop_front();
+                state.occupied = true;
+                return Ok(FairPermit(self.clone()));
+            }
+            (state, _) = self.changed.wait_timeout(state, remaining).unwrap();
+        }
+    }
+}
+
+impl Drop for FairPermit {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.occupied = false;
+        self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod fair_writer_tests {
+    use super::*;
+
+    #[test]
+    fn fifo_grants_survive_expired_middle_waiter() {
+        use std::sync::mpsc;
+        use std::thread;
+        let gate = Arc::new(FairWriters::default());
+        let holder = gate
+            .acquire(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let (send, receive) = mpsc::channel();
+        let first_gate = gate.clone();
+        let first_send = send.clone();
+        let first = thread::spawn(move || {
+            let _permit = first_gate
+                .acquire(Instant::now() + Duration::from_secs(3))
+                .unwrap();
+            first_send.send(1).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.state.lock().unwrap().pending.len() != 1 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let middle_gate = gate.clone();
+        let middle = thread::spawn(move || {
+            middle_gate
+                .acquire(Instant::now() + Duration::from_millis(15))
+                .err()
+                .expect("wait must expire")
+        });
+        let failure = middle.join().unwrap();
+        assert!(failure.retryable && !failure.uncertain);
+        let last_gate = gate.clone();
+        let last = thread::spawn(move || {
+            let _permit = last_gate
+                .acquire(Instant::now() + Duration::from_secs(3))
+                .unwrap();
+            send.send(2).unwrap();
+        });
+        while gate.state.lock().unwrap().pending.len() != 2 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        drop(holder);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        assert_eq!(receive.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        first.join().unwrap();
+        last.join().unwrap();
+        assert!(gate.state.lock().unwrap().pending.is_empty());
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Arg<'a> {
     Integer(i32),
@@ -158,6 +272,9 @@ fn statements(engine: Engine) -> Vec<String> {
 type OracleVisitor<'a> = dyn FnMut([i64; 3], Option<&str>) -> Result<()> + 'a;
 
 pub trait Worker {
+    fn admit_writer(&self, _deadline: Instant) -> Result<Option<FairPermit>> {
+        Ok(None)
+    }
     fn execute(&mut self, stmt: Stmt, args: &[Arg<'_>]) -> Result<u64>;
     fn query(
         &mut self,
@@ -175,11 +292,14 @@ pub enum Database {
         path: PathBuf,
         cache_kib: usize,
         timeout: Duration,
+        writers: Option<Arc<FairWriters>>,
     },
     Turso {
         db: turso::Database,
+        path: PathBuf,
         cache_kib: usize,
         timeout: Duration,
+        writers: Option<Arc<FairWriters>>,
     },
 }
 
@@ -196,6 +316,7 @@ impl Database {
         connections: usize,
         timeout: Duration,
         mmdb_candidate: bool,
+        baseline_fair_writes: bool,
     ) -> Result<Self> {
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
@@ -238,6 +359,7 @@ impl Database {
                     path: path.to_path_buf(),
                     cache_kib,
                     timeout,
+                    writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
                 })
             }
             Engine::Turso => {
@@ -254,8 +376,10 @@ impl Database {
                 drop(conn);
                 Ok(Self::Turso {
                     db,
+                    path: path.to_path_buf(),
                     cache_kib,
                     timeout,
+                    writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
                 })
             }
         }
@@ -268,6 +392,7 @@ impl Database {
         connections: usize,
         timeout: Duration,
         mmdb_candidate: bool,
+        baseline_fair_writes: bool,
     ) -> Result<Self> {
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
@@ -297,6 +422,7 @@ impl Database {
                     path: path.to_path_buf(),
                     cache_kib,
                     timeout,
+                    writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
                 })
             }
             Engine::Turso => {
@@ -311,8 +437,10 @@ impl Database {
                 configure_turso(&conn, cache_kib, timeout)?;
                 Ok(Self::Turso {
                     db,
+                    path: path.to_path_buf(),
                     cache_kib,
                     timeout,
+                    writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
                 })
             }
         }
@@ -346,6 +474,7 @@ impl Database {
                 path,
                 cache_kib,
                 timeout,
+                writers,
             } => {
                 let conn = rusqlite::Connection::open(path)?;
                 configure_sqlite(&conn, *cache_kib, *timeout)?;
@@ -354,12 +483,17 @@ impl Database {
                     .iter()
                     .map(|s| conn.prepare(s))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                run(&mut SqliteWorker { prepared })
+                run(&mut SqliteWorker {
+                    prepared,
+                    writers: writers.clone(),
+                })
             }
             Self::Turso {
                 db,
                 cache_kib,
                 timeout,
+                writers,
+                ..
             } => {
                 let conn = db.connect()?;
                 configure_turso(&conn, *cache_kib, *timeout)?;
@@ -368,7 +502,10 @@ impl Database {
                     prepared.push(block_on(conn.prepare(sql))?);
                 }
                 // Turso statements keep the native connection alive.
-                run(&mut TursoWorker { prepared })
+                run(&mut TursoWorker {
+                    prepared,
+                    writers: writers.clone(),
+                })
             }
         }
     }
@@ -405,6 +542,74 @@ impl Database {
             }
         }
     }
+
+    pub fn maintenance_stats(&self) -> Result<MaintenanceStats> {
+        fn wal_bytes(path: &Path) -> Result<u64> {
+            let mut wal = path.as_os_str().to_os_string();
+            wal.push("-wal");
+            match std::fs::metadata(PathBuf::from(wal)) {
+                Ok(metadata) => Ok(metadata.len()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                Err(error) => Err(Failure::invalid(error.to_string())),
+            }
+        }
+        match self {
+            Self::Mqldb(db) => {
+                let stats = db.storage_stats()?;
+                Ok(MaintenanceStats {
+                    native: Some(NativeMaintenance {
+                        native_cache_bytes: stats.native_cache_bytes,
+                        logical_cache_bytes: stats.logical_cache_bytes,
+                        memtable_bytes: stats.memtable_bytes,
+                        immutable_memtables: stats.immutable_memtables,
+                        compaction_pending: stats.compaction_pending,
+                        cache_read_hits: stats.cache_read_hits,
+                        cache_read_misses: stats.cache_read_misses,
+                        bytes_written: stats.bytes_written,
+                        compaction_bytes_written: stats.compaction_bytes_written,
+                        compactions_completed: stats.compactions_completed,
+                        flushes_completed: stats.flushes_completed,
+                    }),
+                    wal_bytes: None,
+                })
+            }
+            Self::Sqlite { path, .. } | Self::Turso { path, .. } => Ok(MaintenanceStats {
+                native: None,
+                wal_bytes: Some(wal_bytes(path)?),
+            }),
+        }
+    }
+
+    pub fn drain_pending_compaction(&self) -> Result<bool> {
+        if let Self::Mqldb(db) = self
+            && db.storage_stats()?.compaction_pending
+        {
+            db.compact()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct MaintenanceStats {
+    pub wal_bytes: Option<u64>,
+    pub native: Option<NativeMaintenance>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct NativeMaintenance {
+    pub native_cache_bytes: u64,
+    pub logical_cache_bytes: u64,
+    pub memtable_bytes: u64,
+    pub immutable_memtables: usize,
+    pub compaction_pending: bool,
+    pub cache_read_hits: u64,
+    pub cache_read_misses: u64,
+    pub bytes_written: Option<u64>,
+    pub compaction_bytes_written: Option<u64>,
+    pub compactions_completed: Option<u64>,
+    pub flushes_completed: Option<u64>,
 }
 
 fn configure_sqlite(
@@ -559,6 +764,7 @@ impl Worker for MqWorker {
 
 struct SqliteWorker<'a> {
     prepared: Vec<rusqlite::Statement<'a>>,
+    writers: Option<Arc<FairWriters>>,
 }
 
 impl rusqlite::ToSql for Arg<'_> {
@@ -573,6 +779,12 @@ impl rusqlite::ToSql for Arg<'_> {
 }
 
 impl Worker for SqliteWorker<'_> {
+    fn admit_writer(&self, deadline: Instant) -> Result<Option<FairPermit>> {
+        self.writers
+            .as_ref()
+            .map(|gate| gate.acquire(deadline))
+            .transpose()
+    }
     fn execute(&mut self, stmt: Stmt, args: &[Arg<'_>]) -> Result<u64> {
         Ok(self.prepared[stmt as usize].execute(rusqlite::params_from_iter(args))? as u64)
     }
@@ -620,6 +832,7 @@ impl Worker for SqliteWorker<'_> {
 
 struct TursoWorker {
     prepared: Vec<turso::Statement>,
+    writers: Option<Arc<FairWriters>>,
 }
 
 fn turso_args(args: &[Arg<'_>]) -> Vec<turso::Value> {
@@ -633,6 +846,12 @@ fn turso_args(args: &[Arg<'_>]) -> Vec<turso::Value> {
 }
 
 impl Worker for TursoWorker {
+    fn admit_writer(&self, deadline: Instant) -> Result<Option<FairPermit>> {
+        self.writers
+            .as_ref()
+            .map(|gate| gate.acquire(deadline))
+            .transpose()
+    }
     fn execute(&mut self, stmt: Stmt, args: &[Arg<'_>]) -> Result<u64> {
         Ok(block_on(
             self.prepared[stmt as usize].execute(turso_args(args)),
