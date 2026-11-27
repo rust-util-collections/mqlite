@@ -75,9 +75,15 @@ def summarize(directory):
                     tail(measured) if record["measurement"] == "latency" else None
                 ),
                 "peak_rss_kib": sample.get("peak_rss_kib"),
+                "resident_memory": sample.get("resident_memory"),
                 "file_peak_bytes": record.get("file_peak_bytes"),
                 "final_file_bytes": record.get("final_file_bytes"),
                 "checkpoint_ns": sample.get("checkpoint_ns"),
+                "worker_disconnect_ns": sample.get("worker_disconnect_ns"),
+                "maintenance_at_end": sample.get("maintenance_at_end"),
+                "maintenance_after_checkpoint": sample.get("maintenance_after_checkpoint"),
+                "forced_compaction_ns": sample.get("forced_compaction_ns"),
+                "maintenance_after_drain": sample.get("maintenance_after_drain"),
                 "prewarm_ns": record.get("prewarm_ns"),
             }
             trials.append(trial)
