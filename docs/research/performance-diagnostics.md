@@ -128,3 +128,28 @@ Two scratch-only changes to the pinned upstream MMDB source were investigated wi
 
 - Separating index-leaf admission from data-block admission increased median one-reader native throughput from 249,595 to 262,678 requests/s across three short rounds; four-reader throughput changed from 797,768 to 813,188, with no convincing tail improvement. These small differences do not justify a native API change. See [the raw comparison](results/mmdb-index-admission.csv).
 - Caching full structural data-block validation by file/block identity and an additional content/bounds fingerprint after native CRC verification did not yield an advantage. Median native one-reader throughput changed from 256,889 to 256,818; four-reader throughput fell from 887,304 to 798,886. The corresponding median sampled p99 worsened. The existing full validation path is retained unchanged. See [control](results/mmdb-validation-base.csv) and [experiment](results/mmdb-validation-experiment.csv).
+
+## Native read I/O and WAL allocation experiments
+
+A scratch-only read study changed only the immutable SST read transport from positional I/O to a read-only file mapping, retaining the existing copy and native integrity validation. With one million rows, the same 8 KiB/four-restart layout and 4 MiB native cache, the three-round medians were:
+
+| Native read path | 1 reader, requests/s | 4 readers, requests/s | 1-reader sampled p99 (us) | 4-reader sampled p99 (us) |
+|---|---:|---:|---:|---:|
+| Positional | 280,162 | 792,627 | 6.26 | 13.82 |
+| Mapped | 403,607 | 1,010,247 | 4.96 | 12.76 |
+
+The mapped process reported a 377,572 KiB high-water RSS compared with 60,528 KiB at the end of the positional process's runs. Mapping file pages is distinct from retaining heap blocks, but the additional resident-address-space footprint is material. [Positional data](results/mmdb-native-read-buffered.csv), SHA-256 `822d0e80fc1f495d6d06e8791e4a5cea61ab5a824bb6f0324ffc446e247f73b5`; [mapped data](results/mmdb-native-read-mapped.csv), SHA-256 `e556c06125262be7ad13c07d33919bbcb9233afef2dd2d39769c3c3a7641d082`.
+
+This justified the explicitly authorized **local, optional** native experiment. MMDB branch `experiment/mqldb-mapped-sst-read` at `e74abe5` adds a bounded read-only raw SST mapping budget, positional fallback, resource gauges, and exact copy/validation tests while preserving the ordinary reader as the default. The sibling mqldb branch `experiment/mmdb-mapped-sst` at `472b51a` compares buffered and mapping-enabled SQL against SQLite with an equivalent verified `mmap_size` allowance and the pinned Turso SDK (no configurable file mapping option). It samples live PSS as well as peak RSS. Neither branch is pushed; the original MMDB master and mqldb default dependency are unchanged. The explicit mapping-fault failure trade-off is documented in the native branch.
+
+A separate scratch-only WAL experiment preallocated 8 MiB physical extents per new WAL without changing its logical length or sync policy. Medians over three raw native write rounds were:
+
+| Native WalSync test | Normal requests/s | Preallocated requests/s | Normal p99 (us) | Preallocated p99 (us) |
+|---|---:|---:|---:|---:|
+| 1 saturated writer | 2,550 | 2,592 | 816 | 802 |
+| 4 saturated writers | 5,802 | 5,872 | 1,595 | 1,513 |
+| 16 saturated writers | 15,379 | 14,947 | 1,943 | 2,097 |
+| 1 paced writer, 700 requests/s | 700 | 700 | 779 | 797 |
+| 16 paced writers, 700 requests/s | 700 | 700 | 919 | 1,321 |
+
+The preallocation did not consistently improve performance and consumed over 16 MiB of allocated file blocks in the one-writer trial instead of about 1.3 MiB. It is rejected; the native WAL path remains unchanged. [Normal raw data](results/mmdb-wal-base.csv) and [preallocation raw data](results/mmdb-wal-preallocated.csv) retain all cases.
