@@ -11,6 +11,14 @@ fn options() -> DatabaseOptions {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or_default();
+    options.mmdb_sst_index_capacity = std::env::var("MQLDB_TEST_SST_INDEX_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default();
+    options.mmdb_sst_block_size = std::env::var("MQLDB_TEST_SST_BLOCK_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8192);
     options
 }
 

@@ -12,6 +12,8 @@ fn mapped_database_preserves_queries_isolation_backup_and_logical_rows()
     let mut options = DatabaseOptions::default();
     options.backend = Backend::MmdbPrototype;
     options.mmdb_sst_mmap_capacity = 32 * 1024 * 1024;
+    options.mmdb_sst_index_capacity = 4 * 1024 * 1024;
+    options.mmdb_sst_block_size = 2048;
     let db = Database::create_new(&path, options.clone())?;
     let mut c = db.connect()?;
     c.execute(
@@ -40,6 +42,7 @@ fn mapped_database_preserves_queries_isolation_backup_and_logical_rows()
     db.close()?;
     let db = Database::open(&path, options.clone())?;
     assert!(db.storage_stats()?.mapped_sst_bytes > 0);
+    assert!(db.storage_stats()?.retained_sst_index_bytes > 0);
     let mut reader = db.connect()?;
     let mut writer = db.connect()?;
     let lookup = reader.prepare("SELECT id,title FROM t WHERE id=$1")?;

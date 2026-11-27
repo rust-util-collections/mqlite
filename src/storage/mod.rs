@@ -45,6 +45,12 @@ pub struct DatabaseOptions {
     /// Optional native Linux SST mapping allowance for this local experiment.
     #[cfg(feature = "mmdb-prototype")]
     pub mmdb_sst_mmap_capacity: u64,
+    /// Separate retained native index metadata allowance in this experiment.
+    #[cfg(feature = "mmdb-prototype")]
+    pub mmdb_sst_index_capacity: u64,
+    /// Candidate SST data-block geometry for diagnostic builds.
+    #[cfg(feature = "mmdb-prototype")]
+    pub mmdb_sst_block_size: usize,
     /// Writer admission policy for new connections.
     pub write_wait: crate::WriteWait,
 }
@@ -61,6 +67,10 @@ impl Default for DatabaseOptions {
             mmdb_transaction_memory_limit: 32 * 1024 * 1024,
             #[cfg(feature = "mmdb-prototype")]
             mmdb_sst_mmap_capacity: 0,
+            #[cfg(feature = "mmdb-prototype")]
+            mmdb_sst_index_capacity: 0,
+            #[cfg(feature = "mmdb-prototype")]
+            mmdb_sst_block_size: 8192,
             write_wait: crate::WriteWait::Wait,
         }
     }
@@ -76,6 +86,9 @@ pub struct StorageStats {
     pub mapped_sst_bytes: u64,
     pub mapping_capacity_fallbacks: u64,
     pub mapping_failures: u64,
+    pub retained_sst_index_bytes: u64,
+    pub index_capacity_fallbacks: u64,
+    pub index_allocation_failures: u64,
     pub memtable_bytes: u64,
     pub immutable_memtables: usize,
     pub compaction_pending: bool,

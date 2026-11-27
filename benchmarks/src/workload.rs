@@ -109,6 +109,11 @@ pub struct Manifest {
     /// exposed configurable file-mapping mode in this pinned SDK.
     #[serde(default)]
     pub sst_mapping_bytes: u64,
+    /// Portion of the common engine-cache budget reserved for retained leaves.
+    #[serde(default)]
+    pub sst_index_bytes: u64,
+    #[serde(default = "default_sst_block_bytes")]
+    pub sst_block_bytes: usize,
     pub warmup_seconds: f64,
     pub measure_seconds: f64,
     pub rounds: usize,
@@ -154,9 +159,14 @@ fn default_spin_window() -> u64 {
     70
 }
 
+fn default_sst_block_bytes() -> usize {
+    8192
+}
+
 impl Manifest {
     pub fn validate_release(&self) -> std::result::Result<(), String> {
-        if self.sst_mapping_bytes != 0 {
+        if self.sst_mapping_bytes != 0 || self.sst_index_bytes != 0 || self.sst_block_bytes != 8192
+        {
             return Err("mapped native branch is diagnostic only".into());
         }
         if self.rounds < 2 || self.scenarios.len() != 60 {
@@ -181,6 +191,8 @@ impl Manifest {
             || !(2..=self.rows).contains(&self.hot_rows)
             || self.cache_bytes == 0
             || self.sst_mapping_bytes > i64::MAX as u64
+            || self.sst_index_bytes >= self.cache_bytes as u64
+            || !matches!(self.sst_block_bytes, 1024 | 2048 | 4096 | 8192 | 16384)
             || self.rounds == 0
             || self.request_timeout_ms == 0
             || self.native_wait_ms == 0
@@ -601,6 +613,7 @@ impl Counts {
 
     pub fn valid(&self) -> bool {
         self.requests == self.successes
+            && self.requests.checked_add(self.retries) == Some(self.attempts)
             && self.late == 0
             && self.failed == 0
             && self.omitted == 0

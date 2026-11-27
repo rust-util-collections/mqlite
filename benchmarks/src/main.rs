@@ -247,6 +247,8 @@ fn seed_database(
             mmdb_candidate: manifest.mmdb_candidate,
             baseline_fair_writes: manifest.baseline_fair_writes,
             mapping_bytes: manifest.sst_mapping_bytes,
+            index_bytes: manifest.sst_index_bytes,
+            block_bytes: manifest.sst_block_bytes,
         },
     )?;
     workload::seed(&db, manifest.rows, manifest.seed)?;
@@ -274,6 +276,8 @@ fn trial_child(
             mmdb_candidate: manifest.mmdb_candidate,
             baseline_fair_writes: manifest.baseline_fair_writes,
             mapping_bytes: manifest.sst_mapping_bytes,
+            index_bytes: manifest.sst_index_bytes,
+            block_bytes: manifest.sst_block_bytes,
         },
     );
     outcome.initialization_ns = began.elapsed().as_nanos() as u64;
@@ -618,7 +622,7 @@ impl<W: Write> Recorder<'_, W> {
             Engine::Sqlite => "WAL, synchronous FULL, BEGIN IMMEDIATE",
             Engine::Turso => "local WAL, synchronous FULL, BEGIN IMMEDIATE",
         };
-        let baseline_configuration = if manifest.sst_mapping_bytes == 0 {
+        let mut baseline_configuration = if manifest.sst_mapping_bytes == 0 {
             baseline_configuration.to_owned()
         } else {
             let detail = match engine {
@@ -635,6 +639,12 @@ impl<W: Write> Recorder<'_, W> {
             };
             format!("{baseline_configuration}; {detail}")
         };
+        if engine == Engine::Mqldb
+            && manifest.mmdb_candidate
+            && (manifest.sst_index_bytes != 0 || manifest.sst_block_bytes != 8192)
+        {
+            baseline_configuration.push_str(&format!("; retained SST index budget {} bytes (inside common engine-cache budget); block size {} bytes",manifest.sst_index_bytes,manifest.sst_block_bytes));
+        }
         serde_json::to_writer(
             &mut **writer,
             &Record {
@@ -693,6 +703,8 @@ fn default_manifest(smoke: bool) -> Manifest {
         prewarm_files: true,
         baseline_fair_writes: true,
         sst_mapping_bytes: 0,
+        sst_index_bytes: 0,
+        sst_block_bytes: 8192,
         warmup_seconds: if smoke { 0.1 } else { 30.0 },
         measure_seconds: if smoke { 0.5 } else { 180.0 },
         rounds: if smoke { 1 } else { 12 },

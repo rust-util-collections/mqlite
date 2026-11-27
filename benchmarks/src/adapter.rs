@@ -338,6 +338,8 @@ pub struct Settings {
     pub mmdb_candidate: bool,
     pub baseline_fair_writes: bool,
     pub mapping_bytes: u64,
+    pub index_bytes: u64,
+    pub block_bytes: usize,
 }
 
 impl Database {
@@ -349,6 +351,8 @@ impl Database {
             mmdb_candidate,
             baseline_fair_writes,
             mapping_bytes,
+            index_bytes,
+            block_bytes,
         } = settings;
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
@@ -361,6 +365,9 @@ impl Database {
                     {
                         options.backend = mqldb::Backend::MmdbPrototype;
                         options.mmdb_sst_mmap_capacity = mapping_bytes;
+                        options.mmdb_sst_index_capacity = index_bytes;
+                        options.mmdb_sst_block_size = block_bytes;
+                        options.cache_size = cache_bytes.saturating_sub(index_bytes as usize);
                     }
                     #[cfg(not(feature = "mmdb-candidate"))]
                     {
@@ -429,6 +436,8 @@ impl Database {
             mmdb_candidate,
             baseline_fair_writes,
             mapping_bytes,
+            index_bytes,
+            block_bytes,
         } = settings;
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
@@ -441,6 +450,9 @@ impl Database {
                     {
                         options.backend = mqldb::Backend::MmdbPrototype;
                         options.mmdb_sst_mmap_capacity = mapping_bytes;
+                        options.mmdb_sst_index_capacity = index_bytes;
+                        options.mmdb_sst_block_size = block_bytes;
+                        options.cache_size = cache_bytes.saturating_sub(index_bytes as usize);
                     }
                     #[cfg(not(feature = "mmdb-candidate"))]
                     {
@@ -612,6 +624,9 @@ impl Database {
                         mapped_sst_bytes: stats.mapped_sst_bytes,
                         mapping_capacity_fallbacks: stats.mapping_capacity_fallbacks,
                         mapping_failures: stats.mapping_failures,
+                        retained_sst_index_bytes: stats.retained_sst_index_bytes,
+                        index_capacity_fallbacks: stats.index_capacity_fallbacks,
+                        index_allocation_failures: stats.index_allocation_failures,
                         memtable_bytes: stats.memtable_bytes,
                         immutable_memtables: stats.immutable_memtables,
                         compaction_pending: stats.compaction_pending,
@@ -656,6 +671,9 @@ pub struct NativeMaintenance {
     pub mapped_sst_bytes: u64,
     pub mapping_capacity_fallbacks: u64,
     pub mapping_failures: u64,
+    pub retained_sst_index_bytes: u64,
+    pub index_capacity_fallbacks: u64,
+    pub index_allocation_failures: u64,
     pub memtable_bytes: u64,
     pub immutable_memtables: usize,
     pub compaction_pending: bool,
