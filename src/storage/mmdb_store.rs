@@ -107,12 +107,14 @@ impl Published {
         table: PhysicalTable,
         suffix: &[u8],
     ) -> Result<Option<PinnedBytes>> {
-        if table == PhysicalTable::Rows
-            && let Some(bytes) = self.cache.point(self.epoch, suffix)
-        {
+        let (cached, admit) = if table == PhysicalTable::Rows {
+            self.cache.probe_point(self.epoch, suffix)
+        } else {
+            (None, true)
+        };
+        if let Some(bytes) = cached {
             return Ok(Some(PinnedBytes::Cached(bytes)));
         }
-        let admit = table != PhysicalTable::Rows || self.cache.admit_point(self.epoch, suffix);
         let options = self.snapshot.read_options().with_fill_cache(admit);
         let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
         native_key.extend_from_slice(suffix);
@@ -266,7 +268,7 @@ impl CommitState {
 
 struct Core {
     db: Arc<DB>,
-    published: ArcSwapOption<Published>,
+    published: Arc<ArcSwapOption<Published>>,
     state: Mutex<CommitState>,
     changed: Condvar,
     faulted: Arc<AtomicBool>,
@@ -716,6 +718,7 @@ impl Drop for Opened {
 pub(crate) struct Store {
     path: PathBuf,
     opened: RwLock<Option<Opened>>,
+    published: Arc<ArcSwapOption<Published>>,
 }
 
 impl std::fmt::Debug for Store {
@@ -783,20 +786,24 @@ impl Store {
         backup::sync_dir(&path)
             .and_then(|_| backup::sync_dir(backup::parent(&path)))
             .map_err(|error| Error::caused_by(ErrorKind::CommitUnknown, error))?;
-        let opened = Self::start(db, options, registration)?;
+        let published = Arc::new(ArcSwapOption::empty());
+        let opened = Self::start(db, options, registration, published.clone())?;
         Ok(Self {
             path,
             opened: RwLock::new(Some(opened)),
+            published,
         })
     }
 
     pub(crate) fn open(path: &Path, options: &DatabaseOptions) -> Result<Self> {
         let path = std::path::absolute(path).map_err(Error::io)?;
         let registration = DirectoryRegistration::reserve(&path)?;
-        let opened = Self::reopen(&path, options, registration)?;
+        let published = Arc::new(ArcSwapOption::empty());
+        let opened = Self::reopen(&path, options, registration, published.clone())?;
         Ok(Self {
             path,
             opened: RwLock::new(Some(opened)),
+            published,
         })
     }
 
@@ -804,6 +811,7 @@ impl Store {
         path: &Path,
         options: &DatabaseOptions,
         registration: Registration,
+        published: Arc<ArcSwapOption<Published>>,
     ) -> Result<Opened> {
         registration.verify(path)?;
         if !path.join("CURRENT").is_file() {
@@ -814,10 +822,15 @@ impl Store {
         }
         let db = DB::open(Self::options(options, false)?, path).map_err(storage_error)?;
         registration.verify(path)?;
-        Self::start(db, options, registration)
+        Self::start(db, options, registration, published)
     }
 
-    fn start(db: DB, options: &DatabaseOptions, registration: Registration) -> Result<Opened> {
+    fn start(
+        db: DB,
+        options: &DatabaseOptions,
+        registration: Registration,
+        published: Arc<ArcSwapOption<Published>>,
+    ) -> Result<Opened> {
         let db = Arc::new(db);
         let snapshot = db.arc_snapshot();
         let meta = |name| {
@@ -852,16 +865,17 @@ impl Store {
         }
         let faulted = Arc::new(AtomicBool::new(false));
         let cache = Arc::new(ReadCache::new(options.cache_size));
-        let core = Arc::new(Core {
+        let initial = Arc::new(Published {
+            epoch: 0,
+            schema,
+            snapshot,
             db: db.clone(),
-            published: ArcSwapOption::from(Some(Arc::new(Published {
-                epoch: 0,
-                schema,
-                snapshot,
-                db,
-                faulted: faulted.clone(),
-                cache: cache.clone(),
-            }))),
+            faulted: faulted.clone(),
+            cache: cache.clone(),
+        });
+        let core = Arc::new(Core {
+            db,
+            published: published.clone(),
             state: Mutex::new(CommitState::default()),
             changed: Condvar::new(),
             faulted,
@@ -887,6 +901,9 @@ impl Store {
                 }
             })
             .map_err(Error::io)?;
+        // Publish only after the native worker is ready. Public admission is
+        // closed throughout maintenance and until a new handle is returned.
+        published.store(Some(initial));
         Ok(Opened {
             core,
             worker: Some(worker),
@@ -997,7 +1014,12 @@ impl Store {
             })
             .and_then(|db| {
                 opened.registration.verify(&self.path)?;
-                Self::start(db, options, opened.registration.clone())
+                Self::start(
+                    db,
+                    options,
+                    opened.registration.clone(),
+                    self.published.clone(),
+                )
             });
         let reopen = match reopen {
             Ok(next) => {
@@ -1014,10 +1036,18 @@ impl Store {
     }
 
     pub(crate) fn begin_read(&self) -> Result<StorageTxn> {
-        let guard = self.opened.read().unwrap();
-        Ok(StorageTxn::Read(
-            guard.as_ref().ok_or_else(closed)?.core.snapshot()?,
-        ))
+        // The public connection/activity lease already excludes native close.
+        // A protected ArcSwap root avoids copying the hot Arc reference count
+        // or taking the handle's lifecycle read lock for each SQL read.
+        let guard = self.published.load();
+        let root = guard.as_ref().ok_or_else(closed)?;
+        if root.faulted.load(Ordering::Acquire) {
+            return Err(Error::new(
+                ErrorKind::Storage,
+                "MMDB commit coordinator requires reopening",
+            ));
+        }
+        Ok(StorageTxn::Read(ReadRoot(guard)))
     }
 
     pub(crate) fn begin_write(&self) -> Result<StorageTxn> {
@@ -1051,8 +1081,17 @@ pub(crate) struct WriteTxn {
 }
 
 pub(crate) enum StorageTxn {
-    Read(Arc<Published>),
+    Read(ReadRoot),
     Write(Box<WriteTxn>),
+}
+
+pub(crate) struct ReadRoot(arc_swap::Guard<Option<Arc<Published>>>);
+
+impl std::ops::Deref for ReadRoot {
+    type Target = Published;
+    fn deref(&self) -> &Published {
+        self.0.as_deref().expect("acquired read root")
+    }
 }
 
 impl std::fmt::Debug for StorageTxn {
@@ -1436,6 +1475,39 @@ impl RangeCursor {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn published_read_guard_can_move_and_keeps_its_old_snapshot() -> Result<()> {
+        fn require_send<T: Send>() {}
+        require_send::<StorageTxn>();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create_new(&dir.path().join("db"), &DatabaseOptions::default())?;
+        let first = store.begin_write()?;
+        first.put(PhysicalTable::Rows, b"key", b"old")?;
+        first.commit()?;
+        let old = store.begin_read()?;
+        let next = store.begin_write()?;
+        next.put(PhysicalTable::Rows, b"key", b"new")?;
+        next.commit()?;
+        thread::spawn(move || -> Result<()> {
+            old.with_value(PhysicalTable::Rows, b"key", |value| {
+                assert_eq!(value, Some(b"old".as_slice()));
+                Ok(())
+            })?;
+            old.commit()
+        })
+        .join()
+        .unwrap()?;
+        let fresh = store.begin_read()?;
+        fresh.with_value(PhysicalTable::Rows, b"key", |value| {
+            assert_eq!(value, Some(b"new".as_slice()));
+            Ok(())
+        })?;
+        fresh.commit()?;
+        store.close()?;
+        assert_eq!(store.begin_read().unwrap_err().kind(), ErrorKind::Closed);
+        Ok(())
+    }
 
     fn request(txn: StorageTxn) -> (WriterLease, Request, mpsc::Receiver<Result<()>>) {
         let StorageTxn::Write(txn) = txn else {
