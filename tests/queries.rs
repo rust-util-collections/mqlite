@@ -91,6 +91,57 @@ fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqldb::Result<(
     Ok(())
 }
 
+#[test]
+fn point_keys_keep_variable_lengths_numeric_widths_and_null_semantics() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE composite(k TEXT,b BYTEA,n INTEGER,PRIMARY KEY(k,b))",
+        &[],
+    )?;
+    let text = "long-key-".repeat(18);
+    let mut bytes = vec![0, 255, 0, 1];
+    bytes.extend_from_slice(&[42; 64]);
+    c.execute(
+        "INSERT INTO composite VALUES($1,$2,7)",
+        &[ValueRef::Text(&text), ValueRef::Bytea(&bytes)],
+    )?;
+    let prepared = c.prepare("SELECT k,b,n FROM composite WHERE k=$1 AND b=$2")?;
+    assert_eq!(
+        c.query_optional(&prepared, &[ValueRef::Text(&text), ValueRef::Bytea(&bytes)])?
+            .unwrap()
+            .values(),
+        &[
+            Value::Text(text.clone()),
+            Value::Bytea(bytes.clone()),
+            Value::Integer(7)
+        ]
+    );
+    assert!(
+        c.query_optional(&prepared, &[ValueRef::Text(&text), ValueRef::Null])?
+            .is_none()
+    );
+    c.execute(
+        "CREATE TABLE narrow(id INTEGER PRIMARY KEY, label TEXT)",
+        &[],
+    )?;
+    c.execute("INSERT INTO narrow VALUES(-7,'found')", &[])?;
+    let lookup = c.prepare("SELECT label FROM narrow WHERE id=$1")?;
+    assert_eq!(
+        c.query_optional(&lookup, &[ValueRef::BigInt(-7)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Text("found"))
+    );
+    assert!(
+        c.query_optional(&lookup, &[ValueRef::BigInt(i64::MAX)])?
+            .is_none()
+    );
+    assert!(c.query_optional(&lookup, &[ValueRef::Null])?.is_none());
+    Ok(())
+}
+
 fn all(
     conn: &mut mqldb::Connection,
     sql: &str,

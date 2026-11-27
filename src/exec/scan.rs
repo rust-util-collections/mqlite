@@ -5,7 +5,7 @@ use crate::catalog::{Index, Table};
 use crate::plan::{Access, AccessPath, KeyRange};
 use crate::storage::{
     PhysicalTable, RangeCursor,
-    codec::{decode_row, decode_row_into, push_key, read_key},
+    codec::{KeyBytes, decode_row, decode_row_into, push_key, read_key},
 };
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value};
@@ -119,7 +119,7 @@ pub(super) struct SourceScan {
 
 enum State {
     Empty,
-    Point(Vec<u8>),
+    Point(KeyBytes),
     Range(Box<RangeCursor>),
 }
 

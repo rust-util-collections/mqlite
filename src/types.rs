@@ -45,7 +45,7 @@ pub enum Value {
     Bytea(Vec<u8>),
 }
 
-impl ValueRef<'_> {
+impl<'a> ValueRef<'a> {
     pub(crate) fn sql_type(self) -> Option<SqlType> {
         Some(match self {
             Self::Null => return None,
@@ -55,6 +55,32 @@ impl ValueRef<'_> {
             Self::Text(_) => SqlType::Text,
             Self::Bytea(_) => SqlType::Bytea,
         })
+    }
+
+    pub(crate) fn assign(self, ty: SqlType) -> Result<Self> {
+        let value = match (self, ty) {
+            (Self::Null, _) => Self::Null,
+            (Self::Integer(value), SqlType::BigInt) => Self::BigInt(value.into()),
+            (Self::BigInt(value), SqlType::Integer) => {
+                Self::Integer(i32::try_from(value).map_err(|_| {
+                    Error::new(ErrorKind::NumericOverflow, "INTEGER is out of range")
+                })?)
+            }
+            (value, ty) if value.sql_type() == Some(ty) => value,
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::TypeMismatch,
+                    format!("expected {ty:?}"),
+                ));
+            }
+        };
+        if matches!(value,Self::Text(text) if text.contains('\0')) {
+            return Err(Error::new(
+                ErrorKind::InvalidParameter,
+                "TEXT cannot contain a NUL byte",
+            ));
+        }
+        Ok(value)
     }
 }
 
@@ -93,29 +119,12 @@ impl Value {
 
     /// Assignment conversion permits lossless or checked integer-width changes.
     pub(crate) fn assign(self, ty: SqlType) -> Result<Self> {
-        let value = match (self, ty) {
-            (Self::Null, _) => Self::Null,
-            (Self::Integer(value), SqlType::BigInt) => Self::BigInt(value.into()),
-            (Self::BigInt(value), SqlType::Integer) => {
-                Self::Integer(i32::try_from(value).map_err(|_| {
-                    Error::new(ErrorKind::NumericOverflow, "INTEGER is out of range")
-                })?)
-            }
-            (value, ty) if value.sql_type() == Some(ty) => value,
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::TypeMismatch,
-                    format!("expected {ty:?}"),
-                ));
-            }
-        };
-        if matches!(&value, Self::Text(text) if text.contains('\0')) {
-            return Err(Error::new(
-                ErrorKind::InvalidParameter,
-                "TEXT cannot contain a NUL byte",
-            ));
+        let assigned = ValueRef::from(&self).assign(ty)?;
+        if self.sql_type() == assigned.sql_type() {
+            Ok(self)
+        } else {
+            Ok(Value::from(assigned))
         }
-        Ok(value)
     }
 }
 

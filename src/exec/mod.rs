@@ -149,7 +149,7 @@ fn encoded_point(
     let mut stats = StatementStats::default();
     let value = if offset == 0
         && limit != Some(0)
-        && let crate::plan::KeyRange::Point(key) = access.range(table, &[], params)?
+        && let Some(key) = access.point_key(table, &[], params)?
     {
         stats.row_gets = 1;
         let bytes = txn

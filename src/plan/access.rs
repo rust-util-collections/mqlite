@@ -3,8 +3,8 @@
 use super::Order;
 use crate::catalog::{Index, Table};
 use crate::expr::{Binary, Expr, ExprKind, Is};
-use crate::storage::codec::{prefix_successor, push_key};
-use crate::{Error, ErrorKind, Params, Result, Value};
+use crate::storage::codec::{KeyBytes, prefix_successor, push_key, push_key_ref};
+use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
 #[derive(Debug, Clone)]
 pub(crate) enum AccessPath {
@@ -41,7 +41,7 @@ pub(crate) struct Access {
 #[derive(Debug, Clone)]
 pub(crate) enum KeyRange {
     Empty,
-    Point(Vec<u8>),
+    Point(KeyBytes),
     Range {
         lower: Vec<u8>,
         upper: Option<Vec<u8>>,
@@ -307,16 +307,75 @@ pub(super) fn choose(
 }
 
 impl Access {
+    /// Build an exact point key without heap allocation for common fixed-width
+    /// keys, and without copying variable-length parameter or literal values.
+    pub(crate) fn point_key(
+        &self,
+        table: &Table,
+        outer: &[Value],
+        params: Params<'_>,
+    ) -> Result<Option<KeyBytes>> {
+        let (id, eq_len) = match &self.path {
+            AccessPath::PrimaryPoint => (table.id, self.equality.len()),
+            AccessPath::UniquePoint(index) => (index.id, index.columns.len()),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "point key requested for range access",
+                ));
+            }
+        };
+        let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
+        for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
+            // The planner's key source is a literal, parameter or outer column.
+            // Keep the ordinary expression path as a safe fallback.
+            let temporary;
+            let value = match &eq.value.kind {
+                ExprKind::Literal(value) => ValueRef::from(value),
+                ExprKind::Parameter(index) => params.get(*index).copied().ok_or_else(|| {
+                    Error::new(ErrorKind::InvalidParameter, "parameter is missing")
+                })?,
+                ExprKind::Column(index) => {
+                    outer.get(*index).map(ValueRef::from).ok_or_else(|| {
+                        Error::new(ErrorKind::Corrupt, "column position is outside the row")
+                    })?
+                }
+                _ => {
+                    temporary = eq.value.eval(outer, params, &[])?;
+                    ValueRef::from(&temporary)
+                }
+            };
+            if value == ValueRef::Null && !eq.allow_null {
+                return Ok(None);
+            }
+            let converted = match value.assign(table.types[*column]) {
+                Ok(value) => value,
+                Err(error) if error.kind() == ErrorKind::NumericOverflow => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            push_key_ref(&mut prefix, converted);
+        }
+        Ok(Some(prefix))
+    }
+
     pub(crate) fn range(
         &self,
         table: &Table,
         outer: &[Value],
         params: Params<'_>,
     ) -> Result<KeyRange> {
+        if matches!(
+            self.path,
+            AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
+        ) {
+            return Ok(self
+                .point_key(table, outer, params)?
+                .map_or(KeyRange::Empty, KeyRange::Point));
+        }
         let (id, eq_len) = match &self.path {
-            AccessPath::PrimaryPoint | AccessPath::RowRange => (table.id, self.equality.len()),
-            AccessPath::UniquePoint(index) => (index.id, index.columns.len()),
+            AccessPath::RowRange => (table.id, self.equality.len()),
             AccessPath::IndexRange(index) => (index.id, self.equality.len()),
+            _ => unreachable!("point access handled above"),
         };
         let mut prefix = id.to_be_bytes().to_vec();
         for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
@@ -332,12 +391,6 @@ impl Access {
                 Err(error) => return Err(error),
             };
             push_key(&mut prefix, &value);
-        }
-        if matches!(
-            self.path,
-            AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
-        ) {
-            return Ok(KeyRange::Point(prefix));
         }
         let mut lower = prefix.clone();
         let mut upper = prefix_successor(&prefix);

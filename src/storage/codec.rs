@@ -1,7 +1,32 @@
 //! The logical key and row format is independent of redb's file format.
 
 use crate::types::SqlType;
-use crate::{Error, ErrorKind, Result, Value};
+use crate::{Error, ErrorKind, Result, Value, ValueRef};
+
+pub(crate) type KeyBytes = smallvec::SmallVec<[u8; 32]>;
+
+pub(crate) trait KeySink {
+    fn byte(&mut self, value: u8);
+    fn bytes(&mut self, value: &[u8]);
+}
+
+impl KeySink for Vec<u8> {
+    fn byte(&mut self, value: u8) {
+        self.push(value);
+    }
+    fn bytes(&mut self, value: &[u8]) {
+        self.extend_from_slice(value);
+    }
+}
+
+impl KeySink for KeyBytes {
+    fn byte(&mut self, value: u8) {
+        self.push(value);
+    }
+    fn bytes(&mut self, value: &[u8]) {
+        self.extend_from_slice(value);
+    }
+}
 
 const ROW_VERSION: u32 = 1;
 
@@ -12,31 +37,35 @@ pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(upper)
 }
 
-pub(crate) fn push_key(out: &mut Vec<u8>, value: &Value) {
-    use Value::*;
-    if *value == Null {
-        out.push(1);
+pub(crate) fn push_key(out: &mut impl KeySink, value: &Value) {
+    push_key_ref(out, value.into());
+}
+
+pub(crate) fn push_key_ref(out: &mut impl KeySink, value: ValueRef<'_>) {
+    use ValueRef::*;
+    if value == Null {
+        out.byte(1);
         return;
     }
-    out.push(0);
+    out.byte(0);
     match value {
-        Boolean(value) => out.push(u8::from(*value)),
-        Integer(value) => out.extend_from_slice(&((*value as u32) ^ (1 << 31)).to_be_bytes()),
-        BigInt(value) => out.extend_from_slice(&((*value as u64) ^ (1 << 63)).to_be_bytes()),
+        Boolean(value) => out.byte(u8::from(value)),
+        Integer(value) => out.bytes(&((value as u32) ^ (1 << 31)).to_be_bytes()),
+        BigInt(value) => out.bytes(&((value as u64) ^ (1 << 63)).to_be_bytes()),
         Text(value) => escaped(out, value.as_bytes()),
         Bytea(value) => escaped(out, value),
         Null => unreachable!(),
     }
 }
 
-fn escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+fn escaped(out: &mut impl KeySink, bytes: &[u8]) {
     for &byte in bytes {
-        out.push(byte);
+        out.byte(byte);
         if byte == 0 {
-            out.push(0xff);
+            out.byte(0xff);
         }
     }
-    out.extend_from_slice(&[0, 0]);
+    out.bytes(&[0, 0]);
 }
 
 fn corrupt() -> Error {
@@ -242,6 +271,29 @@ pub(crate) fn project_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_and_owned_key_sinks_produce_identical_canonical_bytes() {
+        let values = [
+            Value::Null,
+            Value::Boolean(true),
+            Value::Integer(i32::MIN),
+            Value::BigInt(i64::MAX),
+            Value::Text("long-key".repeat(20)),
+            Value::Bytea(vec![0, 1, 255, 0, 2]),
+        ];
+        let mut owned = Vec::new();
+        let mut inline = KeyBytes::new();
+        for value in &values {
+            push_key(&mut owned, value);
+            push_key_ref(&mut inline, value.into());
+        }
+        assert!(inline.spilled());
+        assert_eq!(owned, inline.as_slice());
+        let mut fixed = KeyBytes::new();
+        push_key_ref(&mut fixed, ValueRef::BigInt(-7));
+        assert!(!fixed.spilled());
+    }
 
     #[test]
     fn encoded_vectors_and_prefixes_match_logical_order() {

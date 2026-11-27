@@ -114,9 +114,11 @@ impl Published {
         }
         let admit = table != PhysicalTable::Rows || self.cache.admit_point(self.epoch, suffix);
         let options = self.snapshot.read_options().with_fill_cache(admit);
+        let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
+        native_key.extend_from_slice(suffix);
         let value = self
             .db
-            .get_pinned_with_options(&options, &key(table, suffix))
+            .get_pinned_with_options(&options, &native_key)
             .map_err(storage_error)?;
         if table == PhysicalTable::Rows
             && admit
