@@ -153,3 +153,32 @@ A separate scratch-only WAL experiment preallocated 8 MiB physical extents per n
 | 16 paced writers, 700 requests/s | 700 | 700 | 919 | 1,321 |
 
 The preallocation did not consistently improve performance and consumed over 16 MiB of allocated file blocks in the one-writer trial instead of about 1.3 MiB. It is rejected; the native WAL path remains unchanged. [Normal raw data](results/mmdb-wal-base.csv) and [preallocation raw data](results/mmdb-wal-preallocated.csv) retain all cases.
+
+### Mapped SQL comparison and alternative index retention
+
+The isolated SQL experiment compared three independently seeded configurations with one million rows and the same five selected read scenarios. All 90 trials passed their exact business-state checks. SQLite's `mmap_size` was verified against each allowed mapping size, while Turso 0.8.4 used its ordinary local read path. The complete summaries preserve native revision, executable identity, request counts, file gauges and live process memory:
+
+- [Buffered](results/mapped-sql-buffered-summary.json), raw SHA-256 `e458071a6d09c457ed4c18670bb25d395688f18d3a5f9fef165952f7877a31d4`.
+- [512 MiB allowance](results/mapped-sql-mapped512-summary.json), raw SHA-256 `d95628e99508826c7a3560c9690bdd425c3a4a37fc1d982d220a9265b466b758`.
+- [64 MiB allowance](results/mapped-sql-mapped64-summary.json), raw SHA-256 `b9fef2a4968dcc69b09d04d5f9dad2bcbd158fe7342467c2aaac3279e7561a27`.
+
+| Large point, one connection | Candidate requests/s | SQLite | Turso | Candidate PSS (KiB) | Candidate p99 (us) |
+|---|---:|---:|---:|---:|---:|
+| Buffered | 199,441 | 238,742 | 292,901 | 30,182 | 10.55 |
+| Mapping allowance 512 MiB | 289,586 | 316,179 | 280,490 | 328,510 | 8.91 |
+| Mapping allowance 64 MiB | 228,852 | 263,069 | 328,252 | 63,216 | 10.12 |
+
+Mapping alone does not resolve the large-point tail or four-reader shortfall; the full allowance also increases file-backed process residency substantially. It remains optional, not the recommended default.
+
+Scratch-only native read experiments then separated index-leaf lookup from data-block I/O. Native 8 KiB blocks with the original leaf path, a flattened decoded index, and retained existing validated partitioned leaves were compared across smaller data-block sizes. All [raw study CSVs](results/native-retained-index) are preserved. The native seed and workload use the same million-row data shape and native 4 MiB block cache; the scratch retention variants were unbounded prototypes, so these are not equal-budget SQL results.
+
+| Native index and data path | 1 reader requests/s | 4 readers requests/s | Sampled p99, 1 / 4 readers (us) | Maximum process RSS (KiB) |
+|---|---:|---:|---:|---:|
+| Original leaves, 8 KiB blocks | 271,247 | 733,028 | 6.71 / 14.91 | 45,764 |
+| Flat index, 2 KiB blocks | 421,442 | 1,153,201 | 5.01 / 10.03 | 102,120 |
+| Retained leaves, 4 KiB blocks | 365,279 | 1,149,955 | 5.43 / 9.21 | 70,728 |
+| Retained leaves, 2 KiB blocks | 434,197 | 1,152,357 | 4.92 / 10.37 | 62,660 |
+| Retained leaves, 1 KiB blocks | 448,941 | 1,210,266 | 4.92 / 10.60 | 73,376 |
+| Retained leaves, mapped 2 KiB blocks | 680,851 | 1,677,435 | 3.93 / 9.11 | 356,988 |
+
+Retaining the existing validated partitioned index is simpler and requires less metadata than flattening decoded index entries. The 2 KiB buffered path is the next measured candidate because it improves scalar throughput without requiring file mappings or the flattened metadata. The independent native experiment's commit `b27b963` implements an explicit whole-file index reservation and fallback, reconciles actual allocation sizes, and retains native CRC, structural validation and MVCC semantics. The downstream comparison reserves its index allowance within a common all-engine cache budget and records actual memory and retention coverage. None of these short studies is a formal M3 pass.

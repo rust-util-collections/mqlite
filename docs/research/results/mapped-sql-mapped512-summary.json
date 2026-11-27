@@ -1,0 +1,2096 @@
+{
+  "scope": "diagnostic only; invalid trials are retained and no release pass is computed",
+  "manifest": {
+    "seed": 20261127,
+    "rows": 1000000,
+    "hot_rows": 4096,
+    "cache_bytes": 16777216,
+    "prewarm_files": true,
+    "baseline_fair_writes": true,
+    "sst_mapping_bytes": 536870912,
+    "warmup_seconds": 4.0,
+    "measure_seconds": 3.0,
+    "rounds": 1,
+    "request_timeout_ms": 2000,
+    "native_wait_ms": 20,
+    "retry_limit": 256,
+    "pace_spin_us": 70,
+    "trial_timeout_seconds": 600,
+    "scenarios": [
+      {
+        "family": "point",
+        "connections": 1,
+        "workset": "resident",
+        "offered_rate": 150000,
+        "minimum_requests": 1
+      },
+      {
+        "family": "point",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000,
+        "minimum_requests": 1
+      },
+      {
+        "family": "point",
+        "connections": 4,
+        "workset": "large",
+        "offered_rate": 120000,
+        "minimum_requests": 1
+      },
+      {
+        "family": "point",
+        "connections": 16,
+        "workset": "large",
+        "offered_rate": 200000,
+        "minimum_requests": 1
+      },
+      {
+        "family": "range",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000,
+        "minimum_requests": 1
+      }
+    ],
+    "purpose": "diagnostic",
+    "mmdb_candidate": true
+  },
+  "manifest_sha256": "ba5dfe4d14d49f65d7c6be1aec8ffe77434dd4af3bee1c63981f062a10c823c0",
+  "environment": {
+    "platform": "linux-x86_64",
+    "kernel": "6.18.63-gentoo",
+    "cpu": "model name\t: AMD EPYC 9474F 48-Core Processor",
+    "filesystem": "/dev/nvme0n1 btrfs rw,noatime,compress=zstd:3,ssd,discard=async,noacl,space_cache=v2,subvolid=5,subvol=/",
+    "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+    "revision": "472b51ab9916310467537f4aaff73271e72e0029",
+    "worktree_state": "",
+    "build_revision": "472b51ab9916310467537f4aaff73271e72e0029",
+    "build_tree_state": "clean",
+    "build_profile": "release",
+    "build_configuration": "PROFILE=release | OPT_LEVEL=3 | DEBUG=false | TARGET=x86_64-unknown-linux-gnu | CARGO_ENCODED_RUSTFLAGS= | CARGO_FEATURE_MMDB_CANDIDATE=1 | CARGO_FEATURE_STORAGE_STUDY= | rustc 1.100.0 (0ef1bc386 2026-11-09); binary: rustc; commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a; commit-date: 2026-11-09; host: x86_64-unknown-linux-gnu; release: 1.100.0; LLVM version: 23.1.5",
+    "binary_sha256": "66eb2c0c7c49090fd120fa9dbb9e8d32c077971495baa40d587dc8ff5b259286",
+    "native_experiment_revision": "e74abe50537efc07c3b9160236a1ec11455e4295",
+    "native_experiment_state": "clean",
+    "registered_manifest": false,
+    "sqlite": "3.54.1",
+    "turso": "turso 0.8.4, local WAL, FULL, mimalloc; FTS disabled"
+  },
+  "environment_sha256": "f8be6503b547d720241d660ae34c89b0f7af999fa2673cbaa21b1ccb37582949",
+  "raw_samples_sha256": "d95628e99508826c7a3560c9690bdd425c3a4a37fc1d982d220a9265b466b758",
+  "raw_samples_bytes": 1447834,
+  "trial_count": 30,
+  "valid_trials": 30,
+  "trials": [
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "resident",
+        "offered_rate": 150000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 600000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 4323626,
+      "measured_successes": 4323626,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 1441208.386111434,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 38360,
+      "resident_memory": {
+        "pss_kib": 34539,
+        "shared_clean_kib": 5172,
+        "private_clean_kib": 13308,
+        "private_dirty_kib": 19644
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 7410,
+      "worker_disconnect_ns": 58340,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 1278148,
+          "logical_cache_bytes": 1581056,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 17356,
+          "cache_read_misses": 1086,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 1278148,
+          "logical_cache_bytes": 1581056,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 17356,
+          "cache_read_misses": 1086,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 1278148,
+          "logical_cache_bytes": 1581056,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 17356,
+          "cache_read_misses": 1086,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 120880916
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "resident",
+        "offered_rate": 150000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 600000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 1121419,
+      "measured_successes": 1121419,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 373806.18082041154,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 15884,
+      "resident_memory": {
+        "pss_kib": 12130,
+        "shared_clean_kib": 5380,
+        "private_clean_kib": 2944,
+        "private_dirty_kib": 7560
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 82690,
+      "worker_disconnect_ns": 194850,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 81983774
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "resident",
+        "offered_rate": 150000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 600000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 2196863,
+      "measured_successes": 2196863,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 732287.3117514162,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 26000,
+      "resident_memory": {
+        "pss_kib": 22049,
+        "shared_clean_kib": 5312,
+        "private_clean_kib": 9292,
+        "private_dirty_kib": 11172
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 2120880,
+      "worker_disconnect_ns": 85450,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 98115885
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "resident",
+        "offered_rate": 150000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 600000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 450000,
+      "measured_successes": 450000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 150000.28230053128,
+      "p99_ns_of_observed_successes": 1691,
+      "peak_rss_kib": 40428,
+      "resident_memory": {
+        "pss_kib": 36385,
+        "shared_clean_kib": 5356,
+        "private_clean_kib": 13060,
+        "private_dirty_kib": 21684
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 9270,
+      "worker_disconnect_ns": 78250,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 1278148,
+          "logical_cache_bytes": 1581056,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 17406,
+          "cache_read_misses": 1082,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 1278148,
+          "logical_cache_bytes": 1581056,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 17406,
+          "cache_read_misses": 1082,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 1278148,
+          "logical_cache_bytes": 1581056,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 17406,
+          "cache_read_misses": 1082,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 127836176
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "resident",
+        "offered_rate": 150000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 600000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 450000,
+      "measured_successes": 450000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 150000.1763002072,
+      "p99_ns_of_observed_successes": 210196,
+      "peak_rss_kib": 16940,
+      "resident_memory": {
+        "pss_kib": 12108,
+        "shared_clean_kib": 5288,
+        "private_clean_kib": 2972,
+        "private_dirty_kib": 7556
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 99320,
+      "worker_disconnect_ns": 217800,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 88026484
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "resident",
+        "offered_rate": 150000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 600000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 450000,
+      "measured_successes": 450000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 150000.24080038656,
+      "p99_ns_of_observed_successes": 3434,
+      "peak_rss_kib": 25636,
+      "resident_memory": {
+        "pss_kib": 21526,
+        "shared_clean_kib": 5512,
+        "private_clean_kib": 9664,
+        "private_dirty_kib": 10236
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 2098520,
+      "worker_disconnect_ns": 75490,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 83050984
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 868759,
+      "measured_successes": 868759,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 289586.0626668934,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 332480,
+      "resident_memory": {
+        "pss_kib": 328510,
+        "shared_clean_kib": 5240,
+        "private_clean_kib": 301164,
+        "private_dirty_kib": 25728
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 9900,
+      "worker_disconnect_ns": 108800,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4169462,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 1060103,
+          "cache_read_misses": 1069557,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4169462,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 1060103,
+          "cache_read_misses": 1069557,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4169462,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 1060103,
+          "cache_read_misses": 1069557,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 121044466
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 948537,
+      "measured_successes": 948537,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 316178.8320036473,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 313024,
+      "resident_memory": {
+        "pss_kib": 309356,
+        "shared_clean_kib": 5212,
+        "private_clean_kib": 300252,
+        "private_dirty_kib": 7560
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 68600,
+      "worker_disconnect_ns": 10796760,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 90515144
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 841470,
+      "measured_successes": 841470,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 280489.8332020459,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 44192,
+      "resident_memory": {
+        "pss_kib": 40039,
+        "shared_clean_kib": 5424,
+        "private_clean_kib": 9296,
+        "private_dirty_kib": 29120
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 514490,
+      "worker_disconnect_ns": 501200,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 96687105
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 150000,
+      "measured_successes": 150000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 50000.26310138444,
+      "p99_ns_of_observed_successes": 8909,
+      "peak_rss_kib": 332432,
+      "resident_memory": {
+        "pss_kib": 326577,
+        "shared_clean_kib": 5216,
+        "private_clean_kib": 301260,
+        "private_dirty_kib": 23680
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 8720,
+      "worker_disconnect_ns": 80970,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177712,
+          "logical_cache_bytes": 1046060,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 340719,
+          "cache_read_misses": 358297,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177712,
+          "logical_cache_bytes": 1046060,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 340719,
+          "cache_read_misses": 358297,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177712,
+          "logical_cache_bytes": 1046060,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 340719,
+          "cache_read_misses": 358297,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 131005577
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 150000,
+      "measured_successes": 150000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 50000.26176803711,
+      "p99_ns_of_observed_successes": 6045,
+      "peak_rss_kib": 313244,
+      "resident_memory": {
+        "pss_kib": 309473,
+        "shared_clean_kib": 5372,
+        "private_clean_kib": 300312,
+        "private_dirty_kib": 7560
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 73300,
+      "worker_disconnect_ns": 15393211,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 111668865
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 150000,
+      "measured_successes": 150000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 50000.286268305645,
+      "p99_ns_of_observed_successes": 5093,
+      "peak_rss_kib": 45144,
+      "resident_memory": {
+        "pss_kib": 41240,
+        "shared_clean_kib": 5368,
+        "private_clean_kib": 9360,
+        "private_dirty_kib": 30256
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 2226580,
+      "worker_disconnect_ns": 361500,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 97817235
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 4,
+        "workset": "large",
+        "offered_rate": 120000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 480000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 2251478,
+      "measured_successes": 2251478,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 750490.321634575,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 339660,
+      "resident_memory": {
+        "pss_kib": 335926,
+        "shared_clean_kib": 5300,
+        "private_clean_kib": 301112,
+        "private_dirty_kib": 33172
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 7590,
+      "worker_disconnect_ns": 55730,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177709,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 2721449,
+          "cache_read_misses": 2715667,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177709,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 2721449,
+          "cache_read_misses": 2715667,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177709,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 2721449,
+          "cache_read_misses": 2715667,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 122528976
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 4,
+        "workset": "large",
+        "offered_rate": 120000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 480000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 2973550,
+      "measured_successes": 2973550,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 991180.3353432124,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 1211520,
+      "resident_memory": {
+        "pss_kib": 312098,
+        "shared_clean_kib": 1199600,
+        "private_clean_kib": 1760,
+        "private_dirty_kib": 10160
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 99070,
+      "worker_disconnect_ns": 45369262,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 97209335
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 4,
+        "workset": "large",
+        "offered_rate": 120000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 480000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 2614517,
+      "measured_successes": 2614517,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 871504.7039444704,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 50200,
+      "resident_memory": {
+        "pss_kib": 46063,
+        "shared_clean_kib": 5524,
+        "private_clean_kib": 9620,
+        "private_dirty_kib": 34820
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 2041620,
+      "worker_disconnect_ns": 172080,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 99357145
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 4,
+        "workset": "large",
+        "offered_rate": 120000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 480000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 360000,
+      "measured_successes": 360000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 119999.77304042925,
+      "p99_ns_of_observed_successes": 14772,
+      "peak_rss_kib": 346044,
+      "resident_memory": {
+        "pss_kib": 336219,
+        "shared_clean_kib": 5176,
+        "private_clean_kib": 300956,
+        "private_dirty_kib": 33656
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 11640,
+      "worker_disconnect_ns": 67680,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177709,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 830479,
+          "cache_read_misses": 844145,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177709,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 830479,
+          "cache_read_misses": 844145,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177709,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 830479,
+          "cache_read_misses": 844145,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 117908535
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 4,
+        "workset": "large",
+        "offered_rate": 120000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 480000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 360000,
+      "measured_successes": 360000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 120000.18624028904,
+      "p99_ns_of_observed_successes": 7684,
+      "peak_rss_kib": 1213468,
+      "resident_memory": {
+        "pss_kib": 314130,
+        "shared_clean_kib": 1199500,
+        "private_clean_kib": 1760,
+        "private_dirty_kib": 12208
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 98770,
+      "worker_disconnect_ns": 45615362,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 108424956
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 4,
+        "workset": "large",
+        "offered_rate": 120000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 480000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 360000,
+      "measured_successes": 360000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 120000.18064027192,
+      "p99_ns_of_observed_successes": 7182,
+      "peak_rss_kib": 53800,
+      "resident_memory": {
+        "pss_kib": 49935,
+        "shared_clean_kib": 5388,
+        "private_clean_kib": 9728,
+        "private_dirty_kib": 38620
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 2166150,
+      "worker_disconnect_ns": 165130,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 100648925
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 16,
+        "workset": "large",
+        "offered_rate": 200000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 800000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 6071055,
+      "measured_successes": 6071055,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 2023675.1892226827,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 369492,
+      "resident_memory": {
+        "pss_kib": 365727,
+        "shared_clean_kib": 5448,
+        "private_clean_kib": 301160,
+        "private_dirty_kib": 62884
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 8270,
+      "worker_disconnect_ns": 109010,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4161220,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 6861585,
+          "cache_read_misses": 6809679,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4161220,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 6861585,
+          "cache_read_misses": 6809679,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4161220,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 6861585,
+          "cache_read_misses": 6809679,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 128881116
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 16,
+        "workset": "large",
+        "offered_rate": 200000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 800000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 1072140,
+      "measured_successes": 1072140,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 357375.6157159464,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 4804668,
+      "resident_memory": {
+        "pss_kib": 322457,
+        "shared_clean_kib": 4782352,
+        "private_clean_kib": 1752,
+        "private_dirty_kib": 20564
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 91440,
+      "worker_disconnect_ns": 157437807,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 101782415
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 16,
+        "workset": "large",
+        "offered_rate": 200000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 800000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 2679728,
+      "measured_successes": 2679728,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 893239.5867765715,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 84344,
+      "resident_memory": {
+        "pss_kib": 80565,
+        "shared_clean_kib": 5388,
+        "private_clean_kib": 9408,
+        "private_dirty_kib": 69548
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 382260,
+      "worker_disconnect_ns": 166510,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 95191545
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "point",
+        "connections": 16,
+        "workset": "large",
+        "offered_rate": 200000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 800000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 600000,
+      "measured_successes": 600000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 199999.61440074345,
+      "p99_ns_of_observed_successes": 23142,
+      "peak_rss_kib": 376212,
+      "resident_memory": {
+        "pss_kib": 372493,
+        "shared_clean_kib": 5360,
+        "private_clean_kib": 301052,
+        "private_dirty_kib": 69804
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 7680,
+      "worker_disconnect_ns": 159140,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177718,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 1392080,
+          "cache_read_misses": 1396790,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177718,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 1392080,
+          "cache_read_misses": 1396790,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4177718,
+          "logical_cache_bytes": 2087488,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 1392080,
+          "cache_read_misses": 1396790,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 135929447
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "point",
+        "connections": 16,
+        "workset": "large",
+        "offered_rate": 200000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 800000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 600000,
+      "measured_successes": 600000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 199999.7970668726,
+      "p99_ns_of_observed_successes": 27048,
+      "peak_rss_kib": 4816896,
+      "resident_memory": {
+        "pss_kib": 334714,
+        "shared_clean_kib": 4782312,
+        "private_clean_kib": 1728,
+        "private_dirty_kib": 32856
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 85370,
+      "worker_disconnect_ns": 149939278,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 91004285
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "point",
+        "connections": 16,
+        "workset": "large",
+        "offered_rate": 200000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 800000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 600000,
+      "measured_successes": 600000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 200000.05240001372,
+      "p99_ns_of_observed_successes": 11984,
+      "peak_rss_kib": 95752,
+      "resident_memory": {
+        "pss_kib": 91558,
+        "shared_clean_kib": 5440,
+        "private_clean_kib": 9292,
+        "private_dirty_kib": 80688
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 513380,
+      "worker_disconnect_ns": 211020,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 101059425
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "range",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 1173186,
+      "measured_successes": 1173186,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 391061.6957540007,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 69768,
+      "resident_memory": {
+        "pss_kib": 65683,
+        "shared_clean_kib": 5448,
+        "private_clean_kib": 29352,
+        "private_dirty_kib": 34652
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 9080,
+      "worker_disconnect_ns": 78050,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4171530,
+          "logical_cache_bytes": 4826519,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 148744,
+          "cache_read_misses": 38664,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4171530,
+          "logical_cache_bytes": 4826519,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 148744,
+          "cache_read_misses": 38664,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4171530,
+          "logical_cache_bytes": 4826519,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 148744,
+          "cache_read_misses": 38664,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 126807376
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "range",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 775637,
+      "measured_successes": 775637,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 258545.33883117704,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 210492,
+      "resident_memory": {
+        "pss_kib": 206879,
+        "shared_clean_kib": 5216,
+        "private_clean_kib": 197712,
+        "private_dirty_kib": 7564
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 77470,
+      "worker_disconnect_ns": 15301791,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 92752565
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "range",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "throughput",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 676497,
+      "measured_successes": 676497,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 225498.8704133158,
+      "p99_ns_of_observed_successes": null,
+      "peak_rss_kib": 37840,
+      "resident_memory": {
+        "pss_kib": 33912,
+        "shared_clean_kib": 5388,
+        "private_clean_kib": 9408,
+        "private_dirty_kib": 22884
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 2282080,
+      "worker_disconnect_ns": 266540,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 97219575
+    },
+    {
+      "round": 0,
+      "engine": "mqldb",
+      "scenario": {
+        "family": "range",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 150000,
+      "measured_successes": 150000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 50000.28610163707,
+      "p99_ns_of_observed_successes": 4480,
+      "peak_rss_kib": 72204,
+      "resident_memory": {
+        "pss_kib": 68128,
+        "shared_clean_kib": 5364,
+        "private_clean_kib": 29244,
+        "private_dirty_kib": 37208
+      },
+      "file_peak_bytes": 320899338,
+      "final_file_bytes": 320899338,
+      "checkpoint_ns": 7590,
+      "worker_disconnect_ns": 77660,
+      "maintenance_at_end": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4164184,
+          "logical_cache_bytes": 4828064,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 146006,
+          "cache_read_misses": 38389,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4164184,
+          "logical_cache_bytes": 4828064,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 146006,
+          "cache_read_misses": 38389,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": null,
+        "native": {
+          "native_cache_bytes": 4164184,
+          "logical_cache_bytes": 4828064,
+          "mapped_sst_bytes": 320885037,
+          "mapping_capacity_fallbacks": 0,
+          "mapping_failures": 0,
+          "memtable_bytes": 0,
+          "immutable_memtables": 0,
+          "compaction_pending": false,
+          "cache_read_hits": 146006,
+          "cache_read_misses": 38389,
+          "bytes_written": 0,
+          "compaction_bytes_written": 0,
+          "compactions_completed": 0,
+          "flushes_completed": 0
+        }
+      },
+      "prewarm_ns": 132782317
+    },
+    {
+      "round": 0,
+      "engine": "sqlite",
+      "scenario": {
+        "family": "range",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 150000,
+      "measured_successes": 150000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 50000.22760103604,
+      "p99_ns_of_observed_successes": 6528,
+      "peak_rss_kib": 210620,
+      "resident_memory": {
+        "pss_kib": 206893,
+        "shared_clean_kib": 5340,
+        "private_clean_kib": 197720,
+        "private_dirty_kib": 7560
+      },
+      "file_peak_bytes": 305766400,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 85790,
+      "worker_disconnect_ns": 14478481,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 89519464
+    },
+    {
+      "round": 0,
+      "engine": "turso",
+      "scenario": {
+        "family": "range",
+        "connections": 1,
+        "workset": "large",
+        "offered_rate": 50000.0,
+        "minimum_requests": 1
+      },
+      "measurement": "latency",
+      "valid": true,
+      "error": null,
+      "warmup_requests": 200000,
+      "warmup_failed": 0,
+      "warmup_omitted": 0,
+      "warmup_late": 0,
+      "measured_requests": 150000,
+      "measured_successes": 150000,
+      "measured_failed": 0,
+      "measured_omitted": 0,
+      "measured_late": 0,
+      "measured_unknown": 0,
+      "retries": 0,
+      "successful_requests_per_s": 50000.24310118196,
+      "p99_ns_of_observed_successes": 10373,
+      "peak_rss_kib": 39804,
+      "resident_memory": {
+        "pss_kib": 35649,
+        "shared_clean_kib": 5500,
+        "private_clean_kib": 9424,
+        "private_dirty_kib": 24592
+      },
+      "file_peak_bytes": 305733632,
+      "final_file_bytes": 305733632,
+      "checkpoint_ns": 2416470,
+      "worker_disconnect_ns": 448740,
+      "maintenance_at_end": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "maintenance_after_checkpoint": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "forced_compaction_ns": null,
+      "maintenance_after_drain": {
+        "wal_bytes": 0,
+        "native": null
+      },
+      "prewarm_ns": 102637975
+    }
+  ]
+}
