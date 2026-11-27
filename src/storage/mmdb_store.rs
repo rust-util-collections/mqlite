@@ -18,7 +18,7 @@ use std::{
 use arc_swap::ArcSwapOption;
 use mmdb::{ArcSnapshot, DB, DBIterator, DbOptions, DurabilityMode, WriteBatch, WriteOptions};
 
-use super::mmdb_cache::{MAX_RANGE_BYTES, ReadCache};
+use super::mmdb_cache::{PackedRange, ReadCache};
 use super::{DatabaseOptions, PhysicalTable, backup, layout};
 use crate::{Error, ErrorKind, Result};
 
@@ -82,6 +82,7 @@ pub(crate) struct Published {
     epoch: u64,
     schema: u64,
     snapshot: ArcSnapshot,
+    db: Arc<DB>,
     faulted: Arc<AtomicBool>,
     cache: Arc<ReadCache>,
 }
@@ -111,16 +112,32 @@ impl Published {
         {
             return Ok(Some(PinnedBytes::Cached(bytes)));
         }
+        let admit = table != PhysicalTable::Rows || self.cache.admit_point(self.epoch, suffix);
+        let options = self.snapshot.read_options().with_fill_cache(admit);
         let value = self
-            .snapshot
-            .get_pinned(&key(table, suffix))
+            .db
+            .get_pinned_with_options(&options, &key(table, suffix))
             .map_err(storage_error)?;
         if table == PhysicalTable::Rows
+            && admit
             && let Some(bytes) = &value
         {
-            self.cache.observe_point(self.epoch, suffix, bytes.as_ref());
+            self.cache.insert_point(self.epoch, suffix, bytes.as_ref());
         }
         Ok(value.map(PinnedBytes::Native))
+    }
+
+    fn iter_range(&self, interval: &Interval, fill_cache: bool) -> Result<DBIterator> {
+        let options = self.snapshot.read_options().with_fill_cache(fill_cache);
+        if super::codec::prefix_successor(&interval.lower).as_deref()
+            == Some(interval.upper.as_slice())
+        {
+            self.db.iter_with_prefix(&interval.lower, &options)
+        } else {
+            self.db
+                .iter_with_range(&options, Some(&interval.lower), Some(&interval.upper))
+        }
+        .map_err(storage_error)
     }
 }
 
@@ -245,7 +262,7 @@ impl CommitState {
 }
 
 struct Core {
-    db: DB,
+    db: Arc<DB>,
     published: ArcSwapOption<Published>,
     state: Mutex<CommitState>,
     changed: Condvar,
@@ -500,6 +517,7 @@ impl Core {
                     epoch,
                     schema,
                     snapshot,
+                    db: self.db.clone(),
                     faulted: self.faulted.clone(),
                     cache: self.cache.clone(),
                 })));
@@ -668,6 +686,10 @@ impl Store {
         native.max_immutable_memtables = 2;
         native.block_cache_capacity = (options.cache_size / 4).max(1024 * 1024) as u64;
         native.prefix_len = 1;
+        // The native layout study favors larger data/index blocks and more
+        // frequent restart keys for this mixed row/index storage layout.
+        native.block_size = 8192;
+        native.block_restart_interval = 4;
         Ok(native)
     }
 
@@ -731,6 +753,7 @@ impl Store {
     }
 
     fn start(db: DB, options: &DatabaseOptions, registration: Registration) -> Result<Opened> {
+        let db = Arc::new(db);
         let snapshot = db.arc_snapshot();
         let meta = |name| {
             snapshot
@@ -765,11 +788,12 @@ impl Store {
         let faulted = Arc::new(AtomicBool::new(false));
         let cache = Arc::new(ReadCache::new(options.cache_size));
         let core = Arc::new(Core {
-            db,
+            db: db.clone(),
             published: ArcSwapOption::from(Some(Arc::new(Published {
                 epoch: 0,
                 schema,
                 snapshot,
+                db,
                 faulted: faulted.clone(),
                 cache: cache.clone(),
             }))),
@@ -1006,10 +1030,10 @@ impl StorageTxn {
                 return read(value.as_deref());
             }
         }
-        let value = self
-            .published()
-            .snapshot
-            .get_pinned(&key)
+        let published = self.published();
+        let value = published
+            .db
+            .get_pinned_with_options(&published.snapshot.read_options(), &key)
             .map_err(storage_error)?;
         read(value.as_deref())
     }
@@ -1039,17 +1063,24 @@ impl StorageTxn {
         table: PhysicalTable,
         bounds: (Bound<&[u8]>, Bound<&[u8]>),
         reverse: bool,
+        visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        self.visit_with_policy(table, bounds, reverse, true, visit)
+    }
+
+    fn visit_with_policy(
+        &self,
+        table: PhysicalTable,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+        reverse: bool,
+        fill_cache: bool,
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         let interval = Interval::new(table, bounds);
         if interval.lower >= interval.upper {
             return Ok(());
         }
-        let mut native = self
-            .published()
-            .snapshot
-            .iter_with_range(Some(&interval.lower), Some(&interval.upper))
-            .map_err(storage_error)?;
+        let mut native = self.published().iter_range(&interval, fill_cache)?;
         if let Self::Write(txn) = self {
             txn.dependencies
                 .borrow_mut()
@@ -1140,31 +1171,22 @@ impl StorageTxn {
         if let Some(cache_key) = &cache_key
             && let Some(items) = published.cache.range(cache_key)
         {
-            for (key, value) in items.iter() {
-                if !visit(key, value)? {
-                    break;
-                }
-            }
-            return Ok(());
+            return items.visit(visit);
         }
-        let mut captured = cache_key
+        let admitted = cache_key
             .as_ref()
-            .filter(|key| published.cache.observe_range(key))
-            .map(|_| Vec::with_capacity(count));
-        let mut charge = 128usize;
+            .is_some_and(|key| published.cache.observe_range(key));
+        let fill_cache = cache_key.is_none() || admitted;
+        let mut captured =
+            admitted.then(|| PackedRange::new(cache_key.as_ref().unwrap().raw_prefix()));
         let mut visited = 0usize;
         let mut stopped_early = false;
-        self.visit(table, bounds, reverse, |key, value| {
+        self.visit_with_policy(table, bounds, reverse, fill_cache, |key, value| {
             visited += 1;
-            charge = charge
-                .saturating_add(key.len())
-                .saturating_add(value.len())
-                .saturating_add(64);
-            if charge > MAX_RANGE_BYTES {
+            if let Some(items) = &mut captured
+                && !items.push(key, value)
+            {
                 captured = None;
-            }
-            if let Some(items) = &mut captured {
-                items.push((key.to_vec(), value.to_vec()));
             }
             let more = visit(key, value)?;
             stopped_early = !more && visited < count;
@@ -1222,12 +1244,7 @@ impl RangeCursor {
                         upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
                     ),
                 );
-                ScanState::Read(
-                    published
-                        .snapshot
-                        .iter_with_range(Some(&interval.lower), Some(&interval.upper))
-                        .map_err(storage_error)?,
-                )
+                ScanState::Read(published.iter_range(&interval, true)?)
             }
             StorageTxn::Write(_) => ScanState::Write {
                 batch: Vec::new().into_iter(),

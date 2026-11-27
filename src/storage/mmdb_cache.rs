@@ -104,13 +104,119 @@ pub(super) struct RangeKey {
     pub(super) count: usize,
 }
 
-pub(super) type RangeItem = (Vec<u8>, Vec<u8>);
+impl RangeKey {
+    pub(super) fn raw_prefix(&self) -> &[u8] {
+        let length = if super::codec::prefix_successor(&self.lower).as_deref()
+            == Some(self.upper.as_slice())
+        {
+            self.lower.len()
+        } else {
+            self.lower
+                .iter()
+                .zip(&self.upper)
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        // The native interval includes the physical table byte; the visitor
+        // and encoded index key do not. Every in-range key shares this prefix.
+        self.lower.get(1..length).unwrap_or_default()
+    }
+}
+
+/// Compact immutable secondary-index keys. Valid physical index payloads are
+/// empty. Repeated bytes common to the native range are stored just once.
+#[derive(Default)]
+pub(super) struct PackedRange {
+    prefix: Vec<u8>,
+    bytes: Vec<u8>,
+    max_suffix: usize,
+}
+
+impl PackedRange {
+    pub(super) fn new(prefix: &[u8]) -> Self {
+        Self {
+            prefix: prefix.to_vec(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn push(&mut self, key: &[u8], value: &[u8]) -> bool {
+        if !value.is_empty() {
+            return false;
+        }
+        let Some(suffix) = key.strip_prefix(self.prefix.as_slice()) else {
+            return false;
+        };
+        let size = 2usize.saturating_add(suffix.len());
+        if self
+            .prefix
+            .len()
+            .saturating_add(self.bytes.len())
+            .saturating_add(size)
+            > MAX_RANGE_BYTES
+        {
+            return false;
+        }
+        let Ok(key_len) = u16::try_from(suffix.len()) else {
+            return false;
+        };
+        self.bytes.extend_from_slice(&key_len.to_le_bytes());
+        self.bytes.extend_from_slice(suffix);
+        self.max_suffix = self.max_suffix.max(suffix.len());
+        true
+    }
+
+    fn suffixes(&self) -> impl Iterator<Item = &[u8]> {
+        let mut input = self.bytes.as_slice();
+        std::iter::from_fn(move || {
+            if input.is_empty() {
+                return None;
+            }
+            let key_len = u16::from_le_bytes(input[..2].try_into().unwrap()) as usize;
+            let key = &input[2..2 + key_len];
+            input = &input[2 + key_len..];
+            Some(key)
+        })
+    }
+
+    pub(super) fn visit(
+        &self,
+        mut visit: impl FnMut(&[u8], &[u8]) -> crate::Result<bool>,
+    ) -> crate::Result<()> {
+        if self.prefix.is_empty() {
+            for suffix in self.suffixes() {
+                if !visit(suffix, b"")? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let size = self.prefix.len() + self.max_suffix;
+        let mut inline = [0u8; 128];
+        let mut heap = Vec::new();
+        let key = if size <= inline.len() {
+            &mut inline[..size]
+        } else {
+            heap.resize(size, 0);
+            heap.as_mut_slice()
+        };
+        key[..self.prefix.len()].copy_from_slice(&self.prefix);
+        for suffix in self.suffixes() {
+            let len = self.prefix.len() + suffix.len();
+            key[self.prefix.len()..len].copy_from_slice(suffix);
+            if !visit(&key[..len], b"")? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct ReadCache {
     epoch: AtomicU64,
     points: Cache<Vec<u8>, Arc<[u8]>>,
     seen: Box<[AtomicU64]>,
-    ranges: Cache<RangeKey, Arc<[RangeItem]>>,
+    ranges: Cache<RangeKey, Arc<PackedRange>>,
     seen_ranges: Box<[AtomicU64]>,
 }
 
@@ -118,9 +224,9 @@ impl ReadCache {
     pub(super) fn new(budget: usize) -> Self {
         Self {
             epoch: AtomicU64::new(0),
-            points: Cache::new(budget / 4),
+            points: Cache::new(budget / 8),
             seen: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
-            ranges: Cache::new(budget / 8),
+            ranges: Cache::new(budget / 16 * 5),
             seen_ranges: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -136,20 +242,31 @@ impl ReadCache {
         self.points.get(key, || self.current(epoch))
     }
 
-    pub(super) fn observe_point(&self, epoch: u64, key: &[u8], data: &[u8]) {
-        let charge = key.len().saturating_add(data.len()).saturating_add(96);
-        if !self.current(epoch) || charge > self.points.shard_limit / 2 {
-            return;
+    pub(super) fn admit_point(&self, epoch: u64, key: &[u8]) -> bool {
+        if !self.current(epoch) {
+            return false;
         }
         // Admit a key after a repeated observation. One-pass large scans and
         // mostly distinct random reads need not displace the resident set.
         let hash = self.points.hash.hash_one(key) | 1;
         let seen = &self.seen[(hash >> 1) as usize % self.seen.len()];
-        if seen.swap(hash, Ordering::Relaxed) == hash {
+        seen.swap(hash, Ordering::Relaxed) == hash
+    }
+
+    pub(super) fn insert_point(&self, epoch: u64, key: &[u8], data: &[u8]) {
+        let charge = key.len().saturating_add(data.len()).saturating_add(96);
+        if self.current(epoch) && charge <= self.points.shard_limit / 2 {
             self.points
                 .insert(key.to_vec(), Arc::from(data), charge, || {
                     self.current(epoch)
                 });
+        }
+    }
+
+    #[cfg(test)]
+    fn observe_point(&self, epoch: u64, key: &[u8], data: &[u8]) {
+        if self.admit_point(epoch, key) {
+            self.insert_point(epoch, key, data);
         }
     }
 
@@ -161,16 +278,19 @@ impl ReadCache {
         reverse: bool,
         count: usize,
     ) -> Option<RangeKey> {
-        (self.current(epoch) && (1..=MAX_RANGE_ITEMS).contains(&count)).then_some(RangeKey {
-            epoch,
-            lower,
-            upper,
-            reverse,
-            count,
-        })
+        (self.current(epoch)
+            && (1..=MAX_RANGE_ITEMS).contains(&count)
+            && lower.len().saturating_add(upper.len()) <= MAX_RANGE_BYTES / 2)
+            .then_some(RangeKey {
+                epoch,
+                lower,
+                upper,
+                reverse,
+                count,
+            })
     }
 
-    pub(super) fn range(&self, key: &RangeKey) -> Option<Arc<[RangeItem]>> {
+    pub(super) fn range(&self, key: &RangeKey) -> Option<Arc<PackedRange>> {
         self.ranges.get(key, || self.current(key.epoch))
     }
 
@@ -183,13 +303,12 @@ impl ReadCache {
         seen.swap(hash, Ordering::Relaxed) == hash
     }
 
-    pub(super) fn insert_range(&self, key: RangeKey, items: Vec<RangeItem>) {
-        let charge = items.iter().fold(128usize, |size, (key, value)| {
-            size.saturating_add(key.len())
-                .saturating_add(value.len())
-                .saturating_add(64)
-        });
-        let charge = charge
+    pub(super) fn insert_range(&self, key: RangeKey, mut items: PackedRange) {
+        items.prefix.shrink_to_fit();
+        items.bytes.shrink_to_fit();
+        let charge = 128usize
+            .saturating_add(items.prefix.capacity())
+            .saturating_add(items.bytes.capacity())
             .saturating_add(key.lower.len())
             .saturating_add(key.upper.len());
         if charge > MAX_RANGE_BYTES {
@@ -197,7 +316,7 @@ impl ReadCache {
         }
         let epoch = key.epoch;
         self.ranges
-            .insert(key, Arc::from(items), charge, || self.current(epoch));
+            .insert(key, Arc::new(items), charge, || self.current(epoch));
     }
 
     /// Called by the sole commit coordinator before it publishes the new root.
@@ -217,6 +336,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_ranges_keep_exact_owned_bytes_and_reject_oversize_atomically() {
+        let mut range = PackedRange::new(b"pre");
+        assert!(range.push(b"prea", b""));
+        assert!(range.push(b"pre\0\xff", b""));
+        assert!(!range.push(b"other", b""));
+        assert!(!range.push(b"preb", b"invalid index payload"));
+        let mut big = b"pre".to_vec();
+        big.resize(MAX_RANGE_BYTES + 4, 0);
+        assert!(!range.push(&big, b""));
+        let mut items = Vec::new();
+        range
+            .visit(|key, value| {
+                assert!(value.is_empty());
+                items.push(key.to_vec());
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(items, vec![b"prea".to_vec(), b"pre\0\xff".to_vec()]);
+        let mut count = 0;
+        range
+            .visit(|_, _| {
+                count += 1;
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let mut wide = PackedRange::new(&[7; 256]);
+        let mut key = vec![7; 256];
+        key.extend_from_slice(b"end");
+        assert!(wide.push(&key, b""));
+        wide.visit(|actual, _| {
+            assert_eq!(actual, key);
+            Ok(true)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn prefix_capture_keeps_the_table_byte_out_of_raw_keys() {
+        let cache = ReadCache::new(1024 * 1024);
+        let exact = cache
+            .range_key(0, vec![3, 1, 255], vec![3, 2], false, 2)
+            .unwrap();
+        assert_eq!(exact.raw_prefix(), &[1, 255]);
+        let partial = cache
+            .range_key(0, vec![3, 7, 1], vec![3, 7, 9], true, 2)
+            .unwrap();
+        assert_eq!(partial.raw_prefix(), &[7]);
+    }
+
+    #[test]
     fn commit_preserves_unchanged_points_but_never_reuses_stale_rows_or_ranges() {
         let cache = ReadCache::new(1024 * 1024);
         for _ in 0..2 {
@@ -227,7 +398,9 @@ mod tests {
         }
         assert_eq!(&*cache.point(0, b"a").unwrap(), b"old");
         let range = cache.range_key(0, vec![1], vec![2], false, 1).unwrap();
-        cache.insert_range(range.clone(), vec![(vec![1], vec![3])]);
+        let mut items = PackedRange::default();
+        assert!(items.push(&[1], b""));
+        cache.insert_range(range.clone(), items);
         assert!(cache.range(&range).is_some());
         cache.publish(1, std::iter::once(b"a".as_slice()));
         assert!(cache.point(0, b"b").is_none());
