@@ -14,9 +14,9 @@ On the Linux x86_64 development host with redb 5.0.0, optional MMDB 6.0.5, and t
 | PostgreSQL 18.1 differential test, explicitly run with redb | Passed |
 | PostgreSQL 18.1 differential test, explicitly run with MMDB | Passed |
 | `cargo clippy --locked --offline --all-targets --all-features -- -D warnings` | Passed |
-| Benchmark workload, round journal and scoring tests | Nine Rust and eighteen Python tests passed |
+| Benchmark workload, round journal and scoring tests | Nine Rust and twenty Python tests passed |
 
-These counts include unit, integration and rustdoc tests. Backend-specific native tests retain the appropriate backend. The [test guide](../../tests/README.md) documents how to repeat each configuration. The [format fixture](../../tests/fixtures/README.md) comes from an actual previous revision and has a checked physical image and logical SQL inputs. The separate local native experiment at `70e11de` passed 477 native library tests and the matching downstream candidate completed 93 shared/feature tests, PostgreSQL 18.1 differential, and a separate public-API serial-history test without altering its frozen source tree.
+These counts include unit, integration and rustdoc tests. Backend-specific native tests retain the appropriate backend. The [test guide](../../tests/README.md) documents how to repeat each configuration. The [format fixture](../../tests/fixtures/README.md) comes from an actual previous revision and has a checked physical image and logical SQL inputs. The separate local native experiment at `70e11de` passed 477 native library tests and the matching downstream candidate completed 93 shared/feature tests, PostgreSQL 18.1 differential, and a separate public-API serial-history test. An independent archived source copy at `1a0d18e` with the new test-only backup hooks and regressions also passed six storage unit tests and eight backup/migration integration tests using the same local native dependency, without altering the frozen calibration tree.
 
 ## Recovery and consistency evidence
 

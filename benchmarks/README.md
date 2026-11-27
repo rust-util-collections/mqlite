@@ -63,6 +63,8 @@ The score report includes a separate per-engine/per-scenario resource summary of
 
 The scoring command also audits the retained calibration directory. `verify_calibration.py` can run that audit independently, reconstructing each accepted rate from the archived three-engine trials, checking every attempted rate progression and verifying all registered digests. A [real calibration smoke fixture](../docs/research/results/calibration-smoke) exercises the protocol for one scenario only; it is deliberately ineligible for the complete release score.
 
+Use `python3 benchmarks/summarize_calibration.py CALIBRATED_MANIFEST CALIBRATION_DIRECTORY` for an auditable diagnostic summary with every attempted rate, accepted stage identity, observed p99, raw-sample digests, resource gauges, and available writer timing. It computes no release score. The analysis scripts also recognize the isolated native MMDB candidate's recorded geometry and source identity; a performance score for an unpublished native experiment is identified separately from production release approval.
+
 ## Native storage diagnosis
 
 ```sh

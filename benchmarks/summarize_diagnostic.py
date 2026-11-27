@@ -29,6 +29,56 @@ def tail(counts):
     raise ValueError("histogram ended before the requested rank")
 
 
+def summarize_trial(record):
+    sample = record.get("sample") or {}
+    measured = sample.get("measured") or {}
+    warmup = sample.get("warmup") or {}
+    valid = record.get("error") is None and bool(sample.get("verified"))
+    valid &= all(
+        counts.get("requests") == counts.get("successes")
+        and all(counts.get(field, 0) == 0 for field in ("failed", "late", "unknown", "omitted"))
+        for counts in (measured, warmup)
+    )
+    return {
+        "round": record["round"],
+        "engine": record["engine"],
+        "scenario": record["scenario"],
+        "measurement": record["measurement"],
+        "valid": valid,
+        "error": record.get("error"),
+        "warmup_requests": warmup.get("requests"),
+        "warmup_failed": warmup.get("failed"),
+        "warmup_omitted": warmup.get("omitted"),
+        "warmup_late": warmup.get("late"),
+        "measured_requests": measured.get("requests"),
+        "measured_successes": measured.get("successes"),
+        "measured_failed": measured.get("failed"),
+        "measured_omitted": measured.get("omitted"),
+        "measured_late": measured.get("late"),
+        "measured_unknown": measured.get("unknown"),
+        "retries": measured.get("retries"),
+        "successful_requests_per_s": (
+            measured.get("successes", 0) * 1e9 / sample["wall_ns"]
+            if sample.get("wall_ns") else None
+        ),
+        "p99_ns_of_observed_successes": (
+            tail(measured) if record["measurement"] == "latency" else None
+        ),
+        "peak_rss_kib": sample.get("peak_rss_kib"),
+        "writer_metrics": sample.get("writer_metrics"),
+        "resident_memory": sample.get("resident_memory"),
+        "file_peak_bytes": record.get("file_peak_bytes"),
+        "final_file_bytes": record.get("final_file_bytes"),
+        "checkpoint_ns": sample.get("checkpoint_ns"),
+        "worker_disconnect_ns": sample.get("worker_disconnect_ns"),
+        "maintenance_at_end": sample.get("maintenance_at_end"),
+        "maintenance_after_checkpoint": sample.get("maintenance_after_checkpoint"),
+        "forced_compaction_ns": sample.get("forced_compaction_ns"),
+        "maintenance_after_drain": sample.get("maintenance_after_drain"),
+        "prewarm_ns": record.get("prewarm_ns"),
+    }
+
+
 def summarize(directory):
     manifest_path = directory / "manifest.json"
     samples_path = directory / "samples.jsonl"
@@ -40,53 +90,7 @@ def summarize(directory):
     with samples_path.open() as source:
         for line in source:
             record = json.loads(line)
-            sample = record.get("sample") or {}
-            measured = sample.get("measured") or {}
-            warmup = sample.get("warmup") or {}
-            valid = record.get("error") is None and bool(sample.get("verified"))
-            valid &= all(
-                counts.get("requests") == counts.get("successes")
-                and all(counts.get(field, 0) == 0 for field in ("failed", "late", "unknown", "omitted"))
-                for counts in (measured, warmup)
-            )
-            trial = {
-                "round": record["round"],
-                "engine": record["engine"],
-                "scenario": record["scenario"],
-                "measurement": record["measurement"],
-                "valid": valid,
-                "error": record.get("error"),
-                "warmup_requests": warmup.get("requests"),
-                "warmup_failed": warmup.get("failed"),
-                "warmup_omitted": warmup.get("omitted"),
-                "warmup_late": warmup.get("late"),
-                "measured_requests": measured.get("requests"),
-                "measured_successes": measured.get("successes"),
-                "measured_failed": measured.get("failed"),
-                "measured_omitted": measured.get("omitted"),
-                "measured_late": measured.get("late"),
-                "measured_unknown": measured.get("unknown"),
-                "retries": measured.get("retries"),
-                "successful_requests_per_s": (
-                    measured.get("successes", 0) * 1e9 / sample["wall_ns"]
-                    if sample.get("wall_ns") else None
-                ),
-                "p99_ns_of_observed_successes": (
-                    tail(measured) if record["measurement"] == "latency" else None
-                ),
-                "peak_rss_kib": sample.get("peak_rss_kib"),
-                "resident_memory": sample.get("resident_memory"),
-                "file_peak_bytes": record.get("file_peak_bytes"),
-                "final_file_bytes": record.get("final_file_bytes"),
-                "checkpoint_ns": sample.get("checkpoint_ns"),
-                "worker_disconnect_ns": sample.get("worker_disconnect_ns"),
-                "maintenance_at_end": sample.get("maintenance_at_end"),
-                "maintenance_after_checkpoint": sample.get("maintenance_after_checkpoint"),
-                "forced_compaction_ns": sample.get("forced_compaction_ns"),
-                "maintenance_after_drain": sample.get("maintenance_after_drain"),
-                "prewarm_ns": record.get("prewarm_ns"),
-            }
-            trials.append(trial)
+            trials.append(summarize_trial(record))
     return {
         "scope": "diagnostic only; invalid trials are retained and no release pass is computed",
         "manifest": manifest,

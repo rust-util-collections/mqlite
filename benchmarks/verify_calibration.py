@@ -58,20 +58,38 @@ def capacity_only(counts):
     )
 
 
+def engine_configuration(manifest, engine):
+    candidate = manifest.get("mmdb_candidate", False)
+    configurations = {
+        "mqldb": "experimental MMDB WalSync; serializable validation and grouped commits" if candidate else "redb Immediate; FIFO bounded admission",
+        "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
+        "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
+    }
+    if manifest.get("baseline_fair_writes"):
+        for baseline in ("sqlite", "turso"):
+            configurations[baseline] += ", FIFO client writer admission"
+    result = configurations[engine]
+    mapping = manifest.get("sst_mapping_bytes", 0)
+    if mapping:
+        detail = {
+            "mqldb": f"bounded native SST mapping allowance {mapping} bytes" if candidate else "positional storage reader",
+            "sqlite": f"verified mmap_size={mapping} bytes per connection",
+            "turso": "no configurable file-mapping option in pinned SDK",
+        }[engine]
+        result += "; " + detail
+    index = manifest.get("sst_index_bytes", 0)
+    block = manifest.get("sst_block_bytes", 8192)
+    if engine == "mqldb" and candidate and (index or block != 8192):
+        result += f"; retained SST index budget {index} bytes (inside common engine-cache budget); block size {block} bytes"
+    return result
+
+
 def classify(record, manifest, index, mode, dataset):
     scenario = manifest["scenarios"][index]
     seed = ((manifest["seed"] * 0x9E3779B97F4A7C15) & MASK) ^ index
     require(record["round"] == 0 and record["seed"] == seed, "calibration request seed mismatch")
     require(record["engine"] in ENGINES and record["measurement"] == mode and record["scenario"] == scenario, "calibration scenario mismatch")
-    configurations = {
-        "mqldb": "experimental MMDB WalSync; serializable validation and grouped commits" if manifest.get("mmdb_candidate") else "redb Immediate; FIFO bounded admission",
-        "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
-        "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
-    }
-    if manifest.get("baseline_fair_writes"):
-        for engine in ("sqlite", "turso"):
-            configurations[engine] += ", FIFO client writer admission"
-    require(record.get("baseline_configuration") == configurations[record["engine"]], "calibration engine configuration mismatch")
+    require(record.get("baseline_configuration") == engine_configuration(manifest, record["engine"]), "calibration engine configuration mismatch")
     require(record["dataset_sha256"] == dataset, "calibration dataset hash mismatch")
     sample = record.get("sample")
     require(record.get("error") is None and sample is not None, "calibration includes an engine or oracle error")
@@ -112,6 +130,9 @@ def audit(release_path, directory):
     require(cal["warmup_seconds"] == 5.0 and cal["measure_seconds"] == 10.0 and cal["rounds"] == 1, "unexpected calibration durations")
     env = read(directory / "environment.json")
     require(env["revision"] == env["build_revision"] == evidence["source_revision"] and env["worktree_state"] == "" and env["build_tree_state"] == "clean" and env["build_profile"] == "release", "calibration source was not a clean release build")
+    if "native_experiment_revision" in env:
+        revision = env["native_experiment_revision"]
+        require(env.get("native_experiment_state") == "clean" and len(revision) == 40 and all(c in "0123456789abcdef" for c in revision) and f"NATIVE_EXPERIMENT_REVISION={revision}" in env["build_configuration"], "native calibration source is not identified and clean")
     platform = [env[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
     if "cpu_affinity" in env:
         platform.extend(env[name] for name in ("cpu_affinity","memory_affinity","memory_total"))
