@@ -145,34 +145,148 @@ impl<'a> From<&'a Value> for ValueRef<'a> {
     }
 }
 
-/// A projection borrowed from the cursor's current values.
-#[derive(Debug, PartialEq, Eq)]
+/// A validated field descriptor referencing immutable encoded row bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    Null,
+    Boolean(bool),
+    Integer(i32),
+    BigInt(i64),
+    Text { offset: usize, len: usize },
+    Bytea { offset: usize, len: usize },
+}
+
+impl Field {
+    fn value(self, bytes: &[u8]) -> ValueRef<'_> {
+        match self {
+            Self::Null => ValueRef::Null,
+            Self::Boolean(v) => ValueRef::Boolean(v),
+            Self::Integer(v) => ValueRef::Integer(v),
+            Self::BigInt(v) => ValueRef::BigInt(v),
+            Self::Text { offset, len } => {
+                // The row decoder validated this immutable field before lending it.
+                ValueRef::Text(
+                    std::str::from_utf8(&bytes[offset..offset + len])
+                        .expect("validated text field"),
+                )
+            }
+            Self::Bytea { offset, len } => ValueRef::Bytea(&bytes[offset..offset + len]),
+        }
+    }
+}
+
+/// Keep common small projections inline; wide projections use bounded heap storage.
+#[derive(Debug)]
+pub(crate) enum Fields {
+    Inline { values: [Field; 4], len: usize },
+    Heap(Vec<Field>),
+}
+
+impl Fields {
+    pub(crate) fn new(len: usize) -> Self {
+        if len <= 4 {
+            Self::Inline {
+                values: [Field::Null; 4],
+                len,
+            }
+        } else {
+            Self::Heap(vec![Field::Null; len])
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Field] {
+        match self {
+            Self::Inline { values, len } => &values[..*len],
+            Self::Heap(values) => values,
+        }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [Field] {
+        match self {
+            Self::Inline { values, len } => &mut values[..*len],
+            Self::Heap(values) => values,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowRepr<'a> {
+    Owned(&'a [Value]),
+    Encoded {
+        bytes: &'a [u8],
+        fields: &'a [Field],
+    },
+}
+
+impl<'a> RowRepr<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Owned(values) => values.len(),
+            Self::Encoded { fields, .. } => fields.len(),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<ValueRef<'a>> {
+        match self {
+            Self::Owned(values) => values.get(index).map(ValueRef::from),
+            Self::Encoded { bytes, fields } => fields.get(index).map(|field| field.value(bytes)),
+        }
+    }
+}
+
+/// A projection borrowed from the cursor's current row.
 pub struct RowRef<'a> {
-    values: &'a [Value],
+    repr: RowRepr<'a>,
 }
 
 impl<'a> From<&'a [Value]> for RowRef<'a> {
     fn from(values: &'a [Value]) -> Self {
-        Self { values }
+        Self {
+            repr: RowRepr::Owned(values),
+        }
     }
 }
 
 impl<'a> RowRef<'a> {
+    pub(crate) fn from_encoded(bytes: &'a [u8], fields: &'a Fields) -> Self {
+        Self {
+            repr: RowRepr::Encoded {
+                bytes,
+                fields: fields.as_slice(),
+            },
+        }
+    }
+
     pub fn get(&self, index: usize) -> Option<ValueRef<'a>> {
-        self.values.get(index).map(ValueRef::from)
+        self.repr.get(index)
     }
 
     /// Iterate over the columns, borrowing text and bytes in place.
     pub fn values(&self) -> impl ExactSizeIterator<Item = ValueRef<'a>> + 'a {
-        self.values.iter().map(ValueRef::from)
+        let repr = self.repr;
+        (0..repr.len()).map(move |index| repr.get(index).expect("valid field position"))
     }
 
     pub fn to_owned(&self) -> OwnedRow {
         OwnedRow {
-            values: self.values.to_vec(),
+            values: self.values().map(Value::from).collect(),
         }
     }
 }
+
+impl std::fmt::Debug for RowRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.values()).finish()
+    }
+}
+
+impl PartialEq for RowRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.values().eq(other.values())
+    }
+}
+
+impl Eq for RowRef<'_> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedRow {

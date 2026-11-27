@@ -1,11 +1,13 @@
 //! SQL constraints and atomic maintenance of persistent index entries.
 
+mod support;
+
 use mqldb::{Database, ErrorKind, Result, Value};
 
 #[test]
 fn composite_keys_nullable_unique_foreign_keys_and_conflict_target() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE parent (a INTEGER NOT NULL, b INTEGER, PRIMARY KEY(a,b))",
@@ -71,7 +73,7 @@ fn composite_keys_nullable_unique_foreign_keys_and_conflict_target() -> Result<(
 #[test]
 fn index_key_moves_update_once_and_unchanged_indexes_are_not_rewritten() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, bucket INTEGER, code TEXT UNIQUE, note TEXT)",
@@ -125,7 +127,7 @@ fn index_key_moves_update_once_and_unchanged_indexes_are_not_rewritten() -> Resu
 #[test]
 fn failed_unique_index_build_leaves_no_catalog_entry() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)", &[])?;
     c.execute("INSERT INTO t VALUES(1,7),(2,7),(3,NULL),(4,NULL)", &[])?;
@@ -185,7 +187,7 @@ fn writer_serialization_prevents_a_child_parent_race() -> Result<()> {
 #[test]
 fn partially_bound_composite_unique_index_remains_a_range_scan() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, c INTEGER)",
@@ -219,7 +221,7 @@ fn partially_bound_composite_unique_index_remains_a_range_scan() -> Result<()> {
 fn immediate_unique_constraints_and_targeted_conflicts_follow_the_documented_subset() -> Result<()>
 {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t(a INTEGER PRIMARY KEY,b INTEGER UNIQUE,c INTEGER UNIQUE)",

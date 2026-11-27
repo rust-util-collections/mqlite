@@ -1,11 +1,13 @@
 //! End-to-end statement, parameter and row contracts.
 
+mod support;
+
 use mqldb::{Database, Value, ValueRef};
 
 #[test]
 fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let db = Database::create_new(&dir.path().join("tasks.mqldb"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("tasks.mqldb"), support::options())?;
     let mut conn = db.connect()?;
     conn.execute(
         "CREATE TABLE task (id INTEGER PRIMARY KEY, title TEXT)",
@@ -28,6 +30,67 @@ fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+#[test]
+fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut reader = db.connect()?;
+    let mut writer = db.connect()?;
+    writer.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, bytes BYTEA, enabled BOOLEAN, n BIGINT, missing TEXT)",
+        &[],
+    )?;
+    let text = "a multibyte value: \u{03bb}";
+    writer.execute(
+        "INSERT INTO t VALUES (1,$1,$2,true,4294967296,NULL)",
+        &[ValueRef::Text(text), ValueRef::Bytea(&[0, 255, 1])],
+    )?;
+    let select = "SELECT bytes, id, label, missing, n, enabled, label FROM t WHERE id=$1";
+    let stmt = reader.prepare(select)?;
+    let expected = vec![
+        Value::Bytea(vec![0, 255, 1]),
+        Value::Integer(1),
+        Value::Text(text.into()),
+        Value::Null,
+        Value::BigInt(4294967296),
+        Value::Boolean(true),
+        Value::Text(text.into()),
+    ];
+    let copied = {
+        let mut rows = reader.query(&stmt, &[ValueRef::Integer(1)])?;
+        let row = rows.next()?.unwrap();
+        assert_eq!(row.values().len(), expected.len());
+        assert_eq!(row.get(2), Some(ValueRef::Text(text)));
+        assert_eq!(row.get(7), None);
+        writer.execute("UPDATE t SET label='replacement' WHERE id=1", &[])?;
+        assert_eq!(row.get(6), Some(ValueRef::Text(text)));
+        let owned = row.to_owned();
+        assert_eq!(owned.values(), expected);
+        assert!(rows.next()?.is_none());
+        assert_eq!(rows.stats().row_gets, 1);
+        owned
+    };
+    assert_eq!(copied.values(), expected);
+    assert_eq!(
+        reader
+            .query_optional("SELECT label FROM t WHERE id=1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Text("replacement"))
+    );
+    assert!(
+        reader
+            .query_optional("SELECT label FROM t WHERE id=1 LIMIT 0", &[])?
+            .is_none()
+    );
+    assert!(
+        reader
+            .query_optional("SELECT label FROM t WHERE id=1 OFFSET 1", &[])?
+            .is_none()
+    );
+    Ok(())
+}
+
 fn all(
     conn: &mut mqldb::Connection,
     sql: &str,
@@ -44,7 +107,7 @@ fn all(
 #[test]
 fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqldb::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("tasks"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("tasks"), support::options())?;
     let mut conn = db.connect()?;
     conn.execute("CREATE TABLE task (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, picked BOOLEAN NOT NULL)", &[])?;
     conn.execute("CREATE INDEX task_project ON task(project_id)", &[])?;
@@ -97,7 +160,7 @@ fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqldb::Result
 #[test]
 fn typed_operators_bounds_and_null_ordering() -> mqldb::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE \"Mixed\" (id INTEGER PRIMARY KEY, v BIGINT, t TEXT, b BYTEA)",
@@ -165,7 +228,7 @@ fn typed_operators_bounds_and_null_ordering() -> mqldb::Result<()> {
 #[test]
 fn joins_and_grouping_match_their_relational_results() -> mqldb::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE parent (id INTEGER PRIMARY KEY, label TEXT)",
@@ -253,7 +316,7 @@ fn joins_and_grouping_match_their_relational_results() -> mqldb::Result<()> {
 #[test]
 fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mqldb::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut a = db.connect()?;
     let mut b = db.connect()?;
     a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)", &[])?;

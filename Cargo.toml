@@ -8,8 +8,13 @@ description = "An embedded SQL database with PostgreSQL-style syntax"
 license = "MIT"
 repository = "https://github.com/rust-util-collections/mqlite"
 
+[features]
+mmdb-prototype = ["dep:mmdb", "dep:arc-swap"]
+
 [dependencies]
 redb = "=5.0.0"
+mmdb = { version = "=6.0.5", optional = true }
+arc-swap = { version = "1", optional = true }
 sqlparser = "=0.62.0"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }

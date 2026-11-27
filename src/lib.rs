@@ -20,7 +20,7 @@ pub use database::Database;
 pub use error::{Error, ErrorKind, Result};
 pub use exec::{IntegrityReport, StatementStats};
 pub use session::{Completion, Connection, Input, PreparedStatement, Rows, Transaction};
-pub use storage::DatabaseOptions;
 pub use storage::backup::{BackupError, Publication as BackupPublication};
+pub use storage::{Backend, DatabaseOptions};
 pub use txn::{CancellationToken, DatabaseStats, Mode, WriteWait};
 pub use types::{OwnedRow, Params, RowRef, Value, ValueRef};

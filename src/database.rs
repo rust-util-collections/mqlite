@@ -32,7 +32,15 @@ impl Database {
     /// Open an existing mqldb file.
     pub fn open(path: &Path, options: DatabaseOptions) -> Result<Self> {
         let store = Store::open(path, &options)?;
-        Ok(Self::from_store(store, options))
+        #[cfg(feature = "mmdb-prototype")]
+        let verify_logical =
+            options.backend == crate::Backend::MmdbPrototype && options.check_integrity_on_open;
+        let database = Self::from_store(store, options);
+        #[cfg(feature = "mmdb-prototype")]
+        if verify_logical {
+            database.check_integrity()?;
+        }
+        Ok(database)
     }
 
     fn from_store(store: Store, options: DatabaseOptions) -> Self {
@@ -97,23 +105,63 @@ impl Database {
                 && !matches!(error.kind(), ErrorKind::Closed | ErrorKind::Storage);
             BackupError::before_close(error, available)
         })?;
-        let result = self.0.store.cold_copy(&self.0.options, |source| {
-            crate::storage::backup::backup_file(source, destination)
-        });
+        let result =
+            self.0
+                .store
+                .cold_copy(&self.0.options, |source| match self.0.options.backend {
+                    crate::Backend::Redb => {
+                        crate::storage::backup::backup_file(source, destination)
+                    }
+                    #[cfg(feature = "mmdb-prototype")]
+                    crate::Backend::MmdbPrototype => {
+                        crate::storage::backup::backup_directory(source, destination)
+                    }
+                });
         permit.resume(self.0.store.is_open());
         result.finish()
     }
 
     /// Verify a cold backup on a work copy and publish it to a fresh path.
     pub fn restore(backup: &Path, target: &Path, options: DatabaseOptions) -> Result<Self> {
-        let file = crate::storage::backup::restore_file(backup, target)?;
+        let backup_path = backup.canonicalize().map_err(crate::Error::io)?;
+        let target_parent = crate::storage::backup::parent(target)
+            .canonicalize()
+            .map_err(crate::Error::io)?;
+        if target_parent.starts_with(backup_path) {
+            return Err(crate::Error::new(
+                ErrorKind::InvalidArgument,
+                "restore target is inside the backup",
+            ));
+        }
         let mut verification_options = options.clone();
         verification_options.check_integrity_on_open = true;
-        let work = Self::open(file.path(), verification_options)?;
-        work.check_integrity()?;
-        work.close()?;
-        let published = crate::storage::backup::publish_restored(file, target)?;
-        Self::open(&published, options)
+        match options.backend {
+            crate::Backend::Redb => {
+                let file = crate::storage::backup::restore_file(backup, target)?;
+                let work = Self::open(file.path(), verification_options)?;
+                work.check_integrity()?;
+                work.close()?;
+                let published = crate::storage::backup::publish_restored(file, target)?;
+                Self::open(&published, options)
+            }
+            #[cfg(feature = "mmdb-prototype")]
+            crate::Backend::MmdbPrototype => {
+                let directory = crate::storage::backup::restore_directory(backup, target)?;
+                let work = Self::open(directory.path(), verification_options)?;
+                work.check_integrity()?;
+                work.close()?;
+                crate::storage::backup::publish_restored_directory(directory, target)?;
+                Self::open(target, options)
+            }
+        }
+    }
+
+    /// Drain native checkpoint work after active connections have been released.
+    pub fn checkpoint(&self) -> Result<()> {
+        let permit = self.0.admission.maintenance(WriteWait::NoWait)?;
+        let result = self.0.store.checkpoint();
+        permit.resume(result.is_ok());
+        result
     }
 
     /// Compact the native file after the last connection has been released.

@@ -1,5 +1,7 @@
 //! Cold backups, source availability, and validated restores.
 
+mod support;
+
 use mqldb::{BackupPublication, Database, ErrorKind, Result, Value, WriteWait};
 use std::time::Duration;
 
@@ -114,7 +116,7 @@ fn corrupt_backup_is_never_published_as_a_restored_database()
 fn maintenance_timeout_leaves_source_online_and_admitted_work_can_finish() -> Result<()> {
     use std::{sync::mpsc, thread};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("source"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("source"), support::options())?;
     let mut c = db.connect()?;
     let backup_path = dir.path().join("backup");
     let error = db

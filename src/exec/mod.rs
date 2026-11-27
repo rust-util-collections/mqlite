@@ -76,6 +76,16 @@ pub(crate) fn query(
                     crate::plan::AccessPath::PrimaryPoint | crate::plan::AccessPath::UniquePoint(_)
                 )
             {
+                if txn.is_read_only()
+                    && matches!(access[0].path, crate::plan::AccessPath::PrimaryPoint)
+                    && access[0].exact_predicate
+                    && statement
+                        .projection
+                        .iter()
+                        .all(|expr| matches!(expr.kind, crate::expr::ExprKind::Column(_)))
+                {
+                    return encoded_point(statement, &access[0], txn, params, offset, limit);
+                }
                 let mut stats = StatementStats::default();
                 let row = query::single_point(
                     statement, &access[0], txn, params, offset, limit, &mut stats,
@@ -126,6 +136,59 @@ pub(crate) fn query(
     Ok(cursor)
 }
 
+fn encoded_point(
+    select: &crate::plan::Select,
+    access: &crate::plan::Access,
+    txn: &TxnView,
+    params: Params<'_>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<Cursor> {
+    let table = &select.sources[0].table;
+    let mut stats = StatementStats::default();
+    let value = if offset == 0
+        && limit != Some(0)
+        && let crate::plan::KeyRange::Point(key) = access.range(table, &[], params)?
+    {
+        stats.row_gets = 1;
+        let bytes = txn
+            .native()?
+            .read_pinned(crate::storage::PhysicalTable::Rows, &key)?;
+        bytes
+            .map(|bytes| {
+                budget(
+                    bytes.as_slice().len().saturating_add(
+                        select
+                            .projection
+                            .len()
+                            .saturating_mul(size_of::<crate::types::Field>()),
+                    ),
+                    txn.statement_limit(),
+                )?;
+                let columns = select.projection.iter().map(|expr| {
+                    let crate::expr::ExprKind::Column(index) = expr.kind else {
+                        unreachable!()
+                    };
+                    index
+                });
+                let fields =
+                    crate::storage::codec::project_fields(bytes.as_slice(), &table.types, columns)?;
+                Ok((bytes, fields))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    Ok(Cursor {
+        state: CursorState::Encoded {
+            value,
+            emitted: false,
+        },
+        current: Vec::new(),
+        stats,
+    })
+}
+
 pub(crate) struct Cursor {
     state: CursorState,
     current: Vec<Value>,
@@ -133,6 +196,10 @@ pub(crate) struct Cursor {
 }
 
 enum CursorState {
+    Encoded {
+        value: Option<(crate::storage::StorageBytes, crate::types::Fields)>,
+        emitted: bool,
+    },
     Flat {
         values: Vec<Value>,
         width: usize,
@@ -155,6 +222,14 @@ impl Cursor {
 
     pub(crate) fn advance(&mut self, txn: Option<&TxnView>) -> Result<bool> {
         let result = match &mut self.state {
+            CursorState::Encoded { value, emitted } => {
+                if !*emitted && value.is_some() {
+                    *emitted = true;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
             CursorState::Stream(stream) => stream.advance(
                 txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
                 &mut self.stats,
@@ -198,6 +273,10 @@ impl Cursor {
 
     pub(crate) fn row(&self) -> RowRef<'_> {
         match &self.state {
+            CursorState::Encoded {
+                value: Some((value, fields)),
+                emitted: true,
+            } => RowRef::from_encoded(value.as_slice(), fields),
             CursorState::Flat {
                 values,
                 width,

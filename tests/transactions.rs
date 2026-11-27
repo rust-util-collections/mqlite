@@ -1,12 +1,14 @@
 //! SQL transaction acceptance cases, enabled when the M1 SQL path exists.
 
+mod support;
+
 use mqldb::{Database, Mode, ValueRef};
 
 #[test]
 fn rolled_back_insert_is_invisible_to_another_connection() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
-    let db = Database::create_new(&dir.path().join("tasks.mqldb"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("tasks.mqldb"), support::options())?;
     let mut writer = db.connect()?;
     let mut reader = db.connect()?;
     writer.execute("CREATE TABLE task (id INTEGER PRIMARY KEY)", &[])?;
@@ -30,7 +32,7 @@ fn one(conn: &mut mqldb::Connection, sql: &str) -> mqldb::Result<mqldb::OwnedRow
 fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqldb::Result<()> {
     use mqldb::{Completion, ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut a = db.connect()?;
     let mut b = db.connect()?;
     a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER, label TEXT UNIQUE, CHECK (amount >= 0))", &[])?;
@@ -95,7 +97,7 @@ fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqldb::R
 fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqldb::Result<()> {
     use mqldb::{Completion, ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER CHECK(n>=0))",
@@ -153,7 +155,7 @@ fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqldb::Result<
 fn failed_multirow_autocommit_and_returning_are_atomic() -> mqldb::Result<()> {
     use mqldb::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER CHECK(n>=0))",
@@ -238,7 +240,7 @@ fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
     use mqldb::Value;
     use std::sync::{Arc, Barrier};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER)",
@@ -256,14 +258,27 @@ fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
                 let write = c.prepare("UPDATE counter SET n=$1 WHERE id=1")?;
                 barrier.wait();
                 for _ in 0..3 {
-                    c.with_transaction(Mode::ReadWrite, |tx| {
-                        let value = tx.query_optional(&read, &[])?.unwrap();
-                        let Some(ValueRef::Integer(n)) = value.get(0) else {
-                            panic!("expected integer");
-                        };
-                        tx.execute(&write, &[ValueRef::Integer(n + 1)])?;
-                        Ok(())
-                    })?;
+                    let mut attempts = 0;
+                    loop {
+                        let result = c.with_transaction(Mode::ReadWrite, |tx| {
+                            let value = tx.query_optional(&read, &[])?.unwrap();
+                            let Some(ValueRef::Integer(n)) = value.get(0) else {
+                                panic!("expected integer");
+                            };
+                            tx.execute(&write, &[ValueRef::Integer(n + 1)])?;
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => break,
+                            Err(error)
+                                if error.kind() == mqldb::ErrorKind::SerializationFailure
+                                    && attempts < 100 =>
+                            {
+                                attempts += 1;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
                 Ok(())
             })
@@ -283,7 +298,7 @@ fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
 fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mqldb::Result<()> {
     use mqldb::Value;
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER UNIQUE)",
@@ -316,9 +331,9 @@ fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mql
 
 #[test]
 fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqldb::Result<()> {
-    use mqldb::{DatabaseOptions, ErrorKind, Value};
+    use mqldb::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let mut options = DatabaseOptions::default();
+    let mut options = support::options();
     options.undo_memory_limit = 1024;
     let db = Database::create_new(&dir.path().join("db"), options)?;
     let mut c = db.connect()?;
@@ -349,7 +364,7 @@ fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqldb:
     use mqldb::Value;
     use std::sync::mpsc;
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut setup = db.connect()?;
     setup.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
     setup.execute("INSERT INTO t VALUES(1,0)", &[])?;

@@ -17,6 +17,7 @@ pub enum ErrorKind {
     InUse,
     Closed,
     Busy,
+    SerializationFailure,
     Cancelled,
     ReadOnly,
     FailedTransaction,
@@ -130,6 +131,7 @@ impl Error {
         Some(match self.kind() {
             ErrorKind::NotImplemented => "0A000",
             ErrorKind::Busy => "55P03",
+            ErrorKind::SerializationFailure => "40001",
             ErrorKind::Cancelled => "57014",
             ErrorKind::ReadOnly => "25006",
             ErrorKind::FailedTransaction => "25P02",

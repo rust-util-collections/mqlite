@@ -282,3 +282,221 @@ pub(crate) fn publish_restored(file: tempfile::NamedTempFile, target: &Path) -> 
     })?;
     Ok(target.to_path_buf())
 }
+
+#[cfg(feature = "mmdb-prototype")]
+pub(crate) use directory::{backup_directory, publish_restored_directory, restore_directory};
+
+#[cfg(feature = "mmdb-prototype")]
+mod directory {
+    //! A closed MMDB directory contains ordinary engine files. Each has its
+    //! own fingerprint, and the entire verified set is published together.
+
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const DIRECTORY_MANIFEST: &str = "mqldb-mmdb-backup=1";
+    const ENGINE_DIR: &str = "database";
+
+    fn invalid(message: &str) -> Error {
+        Error::new(ErrorKind::InvalidDatabase, message)
+    }
+
+    fn recognized(name: &str) -> bool {
+        if matches!(name, "CURRENT" | "LOCK") {
+            return true;
+        }
+        let numeric =
+            |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+        name.strip_prefix("MANIFEST-").is_some_and(numeric)
+            || name.strip_suffix(".sst").is_some_and(numeric)
+            || name.strip_suffix(".wal").is_some_and(numeric)
+    }
+
+    fn directory_entries(path: &Path) -> Result<BTreeMap<String, PathBuf>> {
+        let mut entries = BTreeMap::new();
+        for entry in fs::read_dir(path).map_err(Error::io)? {
+            let entry = entry.map_err(Error::io)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| invalid("invalid engine filename"))?;
+            if !recognized(&name) || !entry.file_type().map_err(Error::io)?.is_file() {
+                return Err(invalid("unexpected file in MMDB directory"));
+            }
+            entries.insert(name, entry.path());
+        }
+        if !entries.contains_key("CURRENT")
+            || !entries.keys().any(|name| name.starts_with("MANIFEST-"))
+        {
+            return Err(invalid("incomplete engine directory"));
+        }
+        Ok(entries)
+    }
+
+    fn copy_file(source: &Path, target: &Path) -> Result<Fingerprint> {
+        let mut source = File::open(source).map_err(Error::io)?;
+        let mut target = File::options()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(Error::io)?;
+        let fingerprint = copy_and_digest(&mut source, &mut target)?;
+        target.sync_all().map_err(Error::io)?;
+        Ok(fingerprint)
+    }
+
+    fn fingerprint(path: &Path) -> Result<Fingerprint> {
+        copy_and_digest(&mut File::open(path).map_err(Error::io)?, std::io::sink())
+    }
+
+    fn write_manifest(path: &Path, entries: &BTreeMap<String, Fingerprint>) -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(Error::io)?;
+        writeln!(file, "{DIRECTORY_MANIFEST}").map_err(Error::io)?;
+        for (name, fingerprint) in entries {
+            writeln!(
+                file,
+                "{} {} {}",
+                fingerprint.sha256, fingerprint.length, name
+            )
+            .map_err(Error::io)?;
+        }
+        file.sync_all().map_err(Error::io)
+    }
+
+    fn read_manifest(path: &Path) -> Result<BTreeMap<String, Fingerprint>> {
+        let file = File::open(path).map_err(Error::io)?;
+        const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
+        let mut content = String::new();
+        file.take(MAX_MANIFEST + 1)
+            .read_to_string(&mut content)
+            .map_err(Error::io)?;
+        if content.len() as u64 > MAX_MANIFEST {
+            return Err(invalid("MMDB backup manifest is too large"));
+        }
+        let mut lines = content.lines();
+        if lines.next() != Some(DIRECTORY_MANIFEST) {
+            return Err(invalid("invalid MMDB backup manifest"));
+        }
+        let mut entries = BTreeMap::new();
+        for line in lines {
+            let mut fields = line.split_ascii_whitespace();
+            let sha256 = fields
+                .next()
+                .filter(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                .ok_or_else(|| invalid("invalid backup digest"))?;
+            let length = fields
+                .next()
+                .and_then(|length| length.parse::<u64>().ok())
+                .ok_or_else(|| invalid("invalid backup file length"))?;
+            let name = fields
+                .next()
+                .filter(|name| recognized(name))
+                .ok_or_else(|| invalid("invalid backup file name"))?;
+            if fields.next().is_some()
+                || entries
+                    .insert(
+                        name.to_owned(),
+                        Fingerprint {
+                            length,
+                            sha256: sha256.to_owned(),
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(invalid("duplicate or malformed backup entry"));
+            }
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn backup_directory(source: &Path, target: &Path) -> (Publication, Result<()>) {
+        let mut publication = Publication::NotPublished;
+        let result = (|| {
+            check_new_path(target)?;
+            let source_parent = source.canonicalize().map_err(Error::io)?;
+            if parent(target)
+                .canonicalize()
+                .map_err(Error::io)?
+                .starts_with(&source_parent)
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "backup destination is inside the source database",
+                ));
+            }
+            let entries = directory_entries(source)?;
+            let temp = tempfile::Builder::new()
+                .prefix(".mqldb-mmdb-backup-")
+                .tempdir_in(parent(target))
+                .map_err(Error::io)?;
+            let data = temp.path().join(ENGINE_DIR);
+            fs::create_dir(&data).map_err(Error::io)?;
+            let mut manifest = BTreeMap::new();
+            for (name, source) in entries {
+                let target = data.join(&name);
+                let expected = copy_file(&source, &target)?;
+                if fingerprint(&target)? != expected {
+                    return Err(Error::new(
+                        ErrorKind::Corrupt,
+                        "backup file copy failed verification",
+                    ));
+                }
+                manifest.insert(name, expected);
+            }
+            sync_dir(&data)?;
+            write_manifest(&temp.path().join(MANIFEST), &manifest)?;
+            sync_dir(temp.path())?;
+            publish_directory(temp.path(), target)?;
+            publication = Publication::Unknown;
+            sync_dir(parent(target))?;
+            publication = Publication::Published;
+            Ok(())
+        })();
+        (publication, result)
+    }
+
+    pub(crate) fn restore_directory(backup: &Path, target: &Path) -> Result<tempfile::TempDir> {
+        check_new_path(target)?;
+        let manifest = read_manifest(&backup.join(MANIFEST))?;
+        let entries = directory_entries(&backup.join(ENGINE_DIR))?;
+        if !entries.keys().eq(manifest.keys()) {
+            return Err(invalid("backup manifest and file set disagree"));
+        }
+        let temp = tempfile::Builder::new()
+            .prefix(".mqldb-mmdb-restore-")
+            .tempdir_in(parent(target))
+            .map_err(Error::io)?;
+        for (name, source) in entries {
+            let expected = &manifest[&name];
+            let actual = copy_file(&source, &temp.path().join(&name))?;
+            if actual != *expected {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "backup digest or byte length does not match",
+                ));
+            }
+        }
+        sync_dir(temp.path())?;
+        Ok(temp)
+    }
+
+    pub(crate) fn publish_restored_directory(temp: tempfile::TempDir, target: &Path) -> Result<()> {
+        for (_, path) in directory_entries(temp.path())? {
+            File::open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(Error::io)?;
+        }
+        sync_dir(temp.path())?;
+        publish_directory(temp.path(), target)?;
+        sync_dir(parent(target)).map_err(|error| Error::caused_by(ErrorKind::CommitUnknown, error))
+    }
+}

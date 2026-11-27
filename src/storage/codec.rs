@@ -188,6 +188,57 @@ pub(crate) fn decode_row_into(
     Ok(())
 }
 
+/// Validate the complete encoded row and describe each projected field without
+/// copying its variable-length payload. Column positions are fixed by binding.
+pub(crate) fn project_fields(
+    bytes: &[u8],
+    types: &[SqlType],
+    columns: impl ExactSizeIterator<Item = usize> + Clone,
+) -> Result<crate::types::Fields> {
+    use crate::types::{Field, Fields};
+    let mut fields = Fields::new(columns.len());
+    let mut input = bytes;
+    if take(&mut input, 4)? != ROW_VERSION.to_be_bytes() {
+        return Err(corrupt());
+    }
+    let bitmap = take(&mut input, types.len().div_ceil(8))?;
+    for (column, ty) in types.iter().enumerate() {
+        let field = if bitmap[column / 8] & (1 << (column % 8)) != 0 {
+            Field::Null
+        } else {
+            match ty {
+                SqlType::Boolean => Field::Boolean(read_bool(&mut input)?),
+                SqlType::Integer => {
+                    Field::Integer(i32::from_be_bytes(take(&mut input, 4)?.try_into().unwrap()))
+                }
+                SqlType::BigInt => {
+                    Field::BigInt(i64::from_be_bytes(take(&mut input, 8)?.try_into().unwrap()))
+                }
+                SqlType::Text | SqlType::Bytea => {
+                    let value = read_bytes(&mut input)?;
+                    let offset = bytes.len() - input.len() - value.len();
+                    let len = value.len();
+                    if *ty == SqlType::Text {
+                        std::str::from_utf8(value).map_err(|_| corrupt())?;
+                        Field::Text { offset, len }
+                    } else {
+                        Field::Bytea { offset, len }
+                    }
+                }
+            }
+        };
+        for (position, projected) in columns.clone().enumerate() {
+            if projected == column {
+                fields.as_mut_slice()[position] = field;
+            }
+        }
+    }
+    if !input.is_empty() || columns.into_iter().any(|column| column >= types.len()) {
+        return Err(corrupt());
+    }
+    Ok(fields)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

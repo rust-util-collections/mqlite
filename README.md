@@ -36,6 +36,8 @@ cargo clippy --locked --all-targets -- -D warnings
 
 The [test guide](tests/README.md) explains the public API, recovery and PostgreSQL differential tests. Release performance is evaluated independently against SQLite and Turso using the [benchmark protocol](docs/reference/performance-acceptance.md), and remains under evaluation.
 
+The default backend is redb. An optional `mmdb-prototype` feature enables a separate serializable, durable MMDB comparison backend. It is not yet a release storage decision. See the [storage decision](docs/decisions/0001-storage-engine.md) and the [diagnostic results](docs/research/performance-diagnostics.md).
+
 - [System design 0.2](docs/design.md)
 - [Implementation architecture, control flow and milestones](docs/reference/README.md)
 - [Independent implementation reviews](docs/research/implementation-review.md)

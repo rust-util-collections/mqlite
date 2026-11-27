@@ -11,6 +11,8 @@ Run `cargo test --locked` for unit, integration and rustdoc tests.
 | Native failures and encoded formats | [storage tests](../src/storage/tests.rs) inject native write and sync failures. [codec tests](../src/storage/codec.rs) check key order and row boundaries. |
 | SQL results and access paths | [queries.rs](queries.rs) covers prepared statements, rebinds, coverage, ordering, types, joins and grouping. |
 | Constraints and SQL transactions | [constraints.rs](constraints.rs) and [transactions.rs](transactions.rs) cover unique and foreign keys, write targets, savepoints, RETURNING, rollback, and concurrent increments. |
+| Savepoint model | [savepoint_sequences.rs](savepoint_sequences.rs) replays seeded transaction sequences against a complete reference snapshot model and verifies row and index results. |
+| MMDB prototype | [mmdb_prototype.rs](mmdb_prototype.rs) exercises overlapping writers, conflicts, range overlays, schema and foreign-key races, snapshots, reopen and directory backup. |
 | Recovery and backup | [recovery.rs](recovery.rs) reconciles external receipts after terminating the writer. [backup.rs](backup.rs) verifies cold copy, work-copy verification, publication and source availability. |
 | API borrowing | [borrow_contracts.md](borrow_contracts.md) includes a compiling example and three deliberate borrow-check failures. |
 
@@ -21,5 +23,16 @@ MQLDB_PG18_BIN=/path/to/postgresql18/bin cargo test --locked --test postgres18 -
 ```
 
 See [postgres18.rs](postgres18.rs) for the exact shared syntax and expected error states. The native research probes and Python savepoint reference model in [docs/research](../docs/research/design-review.md) are independent evidence. The [implementation review record](../docs/research/implementation-review.md) describes the actual CLI reviews and their dispositions.
+
+Run the same frontend, constraint, savepoint, backup, process recovery and PostgreSQL comparison tests with the optional MMDB prototype:
+
+```sh
+cargo test --locked --features mmdb-prototype
+MQLDB_TEST_BACKEND=mmdb cargo test --locked --features mmdb-prototype
+MQLDB_TEST_BACKEND=mmdb MQLDB_PG18_BIN=/path/to/postgresql18/bin \
+  cargo test --locked --features mmdb-prototype --test postgres18 -- --ignored
+```
+
+Tests that explicitly require native redb writer serialization or its I/O fault hooks remain redb-specific. The MMDB coordinator has separate conflict and worker-failure tests. Neither process termination nor an injected worker panic constitutes a physical power-loss test.
 
 Performance evaluation is a separate package under `benchmarks/`. Its release gate requires a verified comparison against both upstream baselines.

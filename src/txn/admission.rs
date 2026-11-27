@@ -67,6 +67,7 @@ pub struct DatabaseStats {
     pub connections: usize,
     pub pending_writers: usize,
     pub active_writer: bool,
+    pub active_writers: usize,
     pub active_readers: usize,
     pub oldest_read_age: Option<Duration>,
     pub oldest_read_connection: Option<u64>,
@@ -99,6 +100,8 @@ struct State {
     queue: VecDeque<QueuedWriter>,
     next_ticket: u64,
     writer: Option<Instant>,
+    #[cfg(feature = "mmdb-prototype")]
+    optimistic_writers: BTreeMap<u64, Instant>,
     readers: BTreeMap<u64, Instant>,
     connections: BTreeMap<u64, Arc<ReadActivity>>,
     stats: DatabaseStats,
@@ -127,11 +130,23 @@ impl State {
         self.queue.retain(|request| request.eligible(now));
     }
 
+    fn optimistic_count(&self) -> usize {
+        #[cfg(feature = "mmdb-prototype")]
+        {
+            self.optimistic_writers.len()
+        }
+        #[cfg(not(feature = "mmdb-prototype"))]
+        {
+            0
+        }
+    }
+
     fn drained(&self) -> bool {
         self.stats.connections == 0
             && self.queue.is_empty()
             && self.writer.is_none()
             && self.readers.is_empty()
+            && self.optimistic_count() == 0
     }
 }
 
@@ -218,6 +233,14 @@ pub(super) enum Permit {
         admission: Admission,
         ticket: u64,
     },
+    #[cfg(feature = "mmdb-prototype")]
+    Optimistic {
+        admission: Admission,
+        ticket: u64,
+        granted: Instant,
+        finished: bool,
+        started: bool,
+    },
     Write {
         admission: Admission,
         granted: Instant,
@@ -228,35 +251,50 @@ pub(super) enum Permit {
 
 impl Permit {
     pub(super) fn started(&mut self) {
-        if let Self::Write { started, .. } = self {
-            *started = true;
+        match self {
+            Self::Write { started, .. } => *started = true,
+            #[cfg(feature = "mmdb-prototype")]
+            Self::Optimistic { started, .. } => *started = true,
+            _ => {}
         }
     }
 
     pub(super) fn finish_write(&mut self, result: &Result<()>, commit: bool, duration: Duration) {
-        if let Self::Write {
-            admission,
-            finished,
-            ..
-        } = self
-        {
-            let mut state = admission.0.state.lock().unwrap();
-            if commit {
-                state.stats.writer_commit += duration;
-            }
-            match result {
-                Ok(()) if commit => state.stats.committed_writes += 1,
-                Ok(()) => state.stats.rolled_back_writes += 1,
-                Err(error) if error.kind() == ErrorKind::RolledBack => {
-                    state.stats.rolled_back_writes += 1
-                }
-                Err(error) if error.kind() == ErrorKind::CommitUnknown => {
-                    state.stats.unknown_commits += 1
-                }
-                Err(_) => {}
-            }
-            *finished = true;
+        let (admission, finished) = match self {
+            Self::Write {
+                admission,
+                finished,
+                ..
+            } => (admission, finished),
+            #[cfg(feature = "mmdb-prototype")]
+            Self::Optimistic {
+                admission,
+                finished,
+                ..
+            } => (admission, finished),
+            _ => return,
+        };
+        let mut state = admission.0.state.lock().unwrap();
+        if commit {
+            state.stats.writer_commit += duration;
         }
+        match result {
+            Ok(()) if commit => state.stats.committed_writes += 1,
+            Ok(()) => state.stats.rolled_back_writes += 1,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::RolledBack | ErrorKind::SerializationFailure
+                ) =>
+            {
+                state.stats.rolled_back_writes += 1;
+            }
+            Err(error) if error.kind() == ErrorKind::CommitUnknown => {
+                state.stats.unknown_commits += 1
+            }
+            Err(_) => {}
+        }
+        *finished = true;
     }
 }
 
@@ -269,6 +307,22 @@ impl Drop for Permit {
             Self::Read { admission, ticket } => {
                 let mut state = admission.0.state.lock().unwrap();
                 state.readers.remove(ticket);
+                admission.0.changed.notify_all();
+            }
+            #[cfg(feature = "mmdb-prototype")]
+            Self::Optimistic {
+                admission,
+                ticket,
+                granted,
+                finished,
+                started,
+            } => {
+                let mut state = admission.0.state.lock().unwrap();
+                state.optimistic_writers.remove(ticket);
+                state.stats.writer_hold += granted.elapsed();
+                if *started && !*finished {
+                    state.stats.rolled_back_writes += 1;
+                }
                 admission.0.changed.notify_all();
             }
             Self::Write {
@@ -375,6 +429,40 @@ impl Admission {
         Ok(Permit::Read {
             admission: self.clone(),
             ticket,
+        })
+    }
+
+    #[cfg(feature = "mmdb-prototype")]
+    pub(super) fn optimistic_write(
+        &self,
+        wait: WriteWait,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Permit> {
+        let start = Instant::now();
+        let mut state = self.0.state.lock().unwrap();
+        ready(&state)?;
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            state.stats.cancelled_writers += 1;
+            state.stats.writer_wait += start.elapsed();
+            return Err(cancelled_error());
+        }
+        if matches!(wait, WriteWait::Timeout(timeout) if !timeout.is_zero() && start.elapsed() >= timeout)
+        {
+            state.stats.rejected_writers += 1;
+            state.stats.writer_wait += start.elapsed();
+            return Err(busy(start));
+        }
+        let ticket = next_ticket(&mut state)?;
+        let granted = Instant::now();
+        state.optimistic_writers.insert(ticket, granted);
+        state.stats.admitted_writers += 1;
+        state.stats.writer_wait += granted.duration_since(start);
+        Ok(Permit::Optimistic {
+            admission: self.clone(),
+            ticket,
+            granted,
+            finished: false,
+            started: false,
         })
     }
 
@@ -575,7 +663,8 @@ impl Admission {
         let state = self.0.state.lock().unwrap();
         let mut stats = state.stats.clone();
         stats.pending_writers = state.queue.len();
-        stats.active_writer = state.writer.is_some();
+        stats.active_writers = usize::from(state.writer.is_some()) + state.optimistic_count();
+        stats.active_writer = stats.active_writers != 0;
         stats.active_readers = state.readers.len();
         stats.oldest_read_age = state.readers.values().next().map(Instant::elapsed);
         let now = self.0.nanos();
@@ -592,6 +681,13 @@ impl Admission {
             }
         }
         stats.oldest_write_age = state.writer.as_ref().map(Instant::elapsed);
+        #[cfg(feature = "mmdb-prototype")]
+        if let Some(oldest) = state.optimistic_writers.values().next() {
+            let age = oldest.elapsed();
+            if stats.oldest_write_age.is_none_or(|previous| age > previous) {
+                stats.oldest_write_age = Some(age);
+            }
+        }
         stats
     }
 }

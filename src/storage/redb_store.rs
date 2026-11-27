@@ -494,6 +494,14 @@ impl ReadSnapshot {
         })
     }
 
+    pub(crate) fn get_pinned(
+        &self,
+        table: PhysicalTable,
+        key: &[u8],
+    ) -> Result<Option<redb::OwnedAccessGuard<&'static [u8]>>> {
+        self.table(table).get_owned(key).map_err(storage_error)
+    }
+
     fn table(&self, table: PhysicalTable) -> &NativeTable {
         &self.tables[table as usize]
     }
