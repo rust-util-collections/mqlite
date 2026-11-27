@@ -22,6 +22,14 @@ enum Fill {
     Never,
 }
 
+#[derive(Clone, Copy)]
+struct Layout {
+    block: usize,
+    restart: usize,
+    cache_bytes: u64,
+    compact: bool,
+}
+
 fn next(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e3779b97f4a7c15);
     let mut n = *state;
@@ -47,21 +55,21 @@ fn index_key(id: u32) -> [u8; 19] {
     key
 }
 
-fn options(block: usize, restart: usize, create: bool) -> DbOptions {
+fn options(layout: Layout, create: bool) -> DbOptions {
     let mut options = DbOptions::default();
     options.create_if_missing = create;
     options.error_if_exists = create;
     options.write_buffer_size = 4 * 1024 * 1024;
     options.max_immutable_memtables = 2;
-    options.block_cache_capacity = 4 * 1024 * 1024;
+    options.block_cache_capacity = layout.cache_bytes;
     options.prefix_len = 1;
-    options.block_size = block;
-    options.block_restart_interval = restart;
+    options.block_size = layout.block;
+    options.block_restart_interval = layout.restart;
     options
 }
 
-fn seed(path: &Path, rows: u32, block: usize, restart: usize) -> Result<u64> {
-    let db = DB::open(options(block, restart, true), path)?;
+fn seed(path: &Path, rows: u32, layout: Layout) -> Result<u64> {
+    let db = DB::open(options(layout, true), path)?;
     let write = WriteOptions::default().with_durability(DurabilityMode::WalSync);
     let mut rng = 20261127;
     for begin in (1..=rows).step_by(1024) {
@@ -78,6 +86,9 @@ fn seed(path: &Path, rows: u32, block: usize, restart: usize) -> Result<u64> {
         db.write_with_options(&write, batch)?;
     }
     db.flush()?;
+    if layout.compact {
+        db.compact_range(None, None)?;
+    }
     db.close()?;
     let mut bytes = 0u64;
     let mut buffer = vec![0; 1024 * 1024];
@@ -94,14 +105,14 @@ fn seed(path: &Path, rows: u32, block: usize, restart: usize) -> Result<u64> {
 
 fn measure(
     path: &Path,
-    block: usize,
-    restart: usize,
+    layout: Layout,
     active: u32,
     workers: usize,
     seconds: f64,
+    warmup: f64,
     fill: Fill,
-) -> Result<(f64, u64)> {
-    let db = DB::open(options(block, restart, false), path)?;
+) -> Result<(f64, u64, u64)> {
+    let db = DB::open(options(layout, false), path)?;
     let snapshot = db.arc_snapshot();
     let warm = Barrier::new(workers + 1);
     let ready = Barrier::new(workers + 1);
@@ -147,7 +158,7 @@ fn measure(
                     Ok(())
                 };
                 warm.wait();
-                let warm_end = Instant::now() + Duration::from_millis(500);
+                let warm_end = Instant::now() + Duration::from_secs_f64(warmup);
                 let warmed = (|| -> Result<()> {
                     while Instant::now() < warm_end {
                         lookup()?;
@@ -192,6 +203,10 @@ fn measure(
             samples,
         ))
     })?;
+    let usage = db.block_cache_pool().usage();
+    let weighted = usage
+        .segmented_weighted_bytes
+        .saturating_add(usage.overflow_weighted_bytes);
     drop(snapshot);
     db.close()?;
     latencies.sort_unstable();
@@ -199,7 +214,7 @@ fn measure(
         return Err("no point-read observations".into());
     }
     let rank = (latencies.len() as f64 * 0.99).ceil() as usize;
-    Ok((count as f64 / elapsed, latencies[rank - 1]))
+    Ok((count as f64 / elapsed, latencies[rank - 1], weighted))
 }
 
 fn main() -> Result<()> {
@@ -218,36 +233,70 @@ fn main() -> Result<()> {
     if rows < 4096 || rows > i32::MAX as u32 || !seconds.is_finite() || seconds <= 0.0 {
         return Err("invalid study parameters".into());
     }
+    let mode = args.next().unwrap_or_else(|| "matrix".into());
+    let tune = mode == "tune";
+    if !tune && mode != "matrix" {
+        return Err("expected matrix or tune mode".into());
+    }
     println!(
-        "block_bytes,restart_interval,fill_policy,connections,active_rows,requests_per_s,sampled_p99_ns,file_bytes"
+        "block_bytes,restart_interval,cache_bytes,compact,warmup_s,fill_policy,connections,active_rows,requests_per_s,sampled_p99_ns,file_bytes,weighted_cache_bytes"
     );
-    for (block, restart) in [
-        (4096, 16),
-        (4096, 4),
-        (2048, 4),
-        (1024, 4),
-        (1024, 1),
-        (2048, 1),
-        (8192, 4),
-    ] {
+    let variants: &[(usize, usize, bool)] = if tune {
+        &[
+            (8192, 4, false),
+            (16384, 4, false),
+            (32768, 4, false),
+            (8192, 4, true),
+            (16384, 4, true),
+        ]
+    } else {
+        &[
+            (4096, 16, false),
+            (4096, 4, false),
+            (2048, 4, false),
+            (1024, 4, false),
+            (1024, 1, false),
+            (2048, 1, false),
+            (8192, 4, false),
+        ]
+    };
+    for &(block, restart, compact) in variants {
         let root = tempfile::Builder::new()
             .prefix("mmdb-read-")
             .tempdir_in(&scratch)?;
         let path = root.path().join("db");
-        let size = seed(&path, rows, block, restart)?;
-        let policies: &[Fill] = if block == 4096 && restart == 16 {
+        let mut layout = Layout {
+            block,
+            restart,
+            cache_bytes: 4 * 1024 * 1024,
+            compact,
+        };
+        let size = seed(&path, rows, layout)?;
+        let policies: &[Fill] = if tune {
+            &[Fill::Repeated]
+        } else if block == 4096 && restart == 16 {
             &[Fill::Always, Fill::Repeated, Fill::Never]
         } else {
             &[Fill::Always, Fill::Repeated]
         };
-        for &policy in policies {
-            for workers in [1, 4] {
-                for active in [4096, rows] {
-                    let (rate, p99) =
-                        measure(&path, block, restart, active, workers, seconds, policy)?;
-                    println!(
-                        "{block},{restart},{policy:?},{workers},{active},{rate:.2},{p99},{size}"
-                    );
+        let cache_sizes: &[u64] = if tune {
+            &[4 * 1024 * 1024, 8 * 1024 * 1024]
+        } else {
+            &[4 * 1024 * 1024]
+        };
+        let active_sets: &[u32] = if tune { &[rows] } else { &[4096, rows] };
+        let warmup = if tune { 2.0 } else { 0.5 };
+        for &cache_bytes in cache_sizes {
+            layout.cache_bytes = cache_bytes;
+            for &policy in policies {
+                for workers in [1, 4] {
+                    for &active in active_sets {
+                        let (rate, p99, weighted) =
+                            measure(&path, layout, active, workers, seconds, warmup, policy)?;
+                        println!(
+                            "{block},{restart},{cache_bytes},{compact},{warmup},{policy:?},{workers},{active},{rate:.2},{p99},{size},{weighted}"
+                        );
+                    }
                 }
             }
         }
