@@ -10,23 +10,23 @@ use crate::storage::{
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value};
 
-pub(super) fn row_key(table: &Table, row: &[Value]) -> Vec<u8> {
-    let mut key = table.id.to_be_bytes().to_vec();
+pub(super) fn row_key(table: &Table, row: &[Value]) -> KeyBytes {
+    let mut key = KeyBytes::from_slice(&table.id.to_be_bytes());
     for &column in &table.primary.columns {
         push_key(&mut key, &row[column]);
     }
     key
 }
 
-pub(super) fn index_prefix(index: &Index, row: &[Value]) -> Vec<u8> {
-    let mut key = index.id.to_be_bytes().to_vec();
+pub(super) fn index_prefix(index: &Index, row: &[Value]) -> KeyBytes {
+    let mut key = KeyBytes::from_slice(&index.id.to_be_bytes());
     for &column in &index.columns {
         push_key(&mut key, &row[column]);
     }
     key
 }
 
-pub(super) fn index_key(index: &Index, row: &[Value], row_id: &[u8]) -> Vec<u8> {
+pub(super) fn index_key(index: &Index, row: &[Value], row_id: &[u8]) -> KeyBytes {
     let mut key = index_prefix(index, row);
     key.extend_from_slice(&row_id[8..]);
     key

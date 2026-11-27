@@ -2,11 +2,11 @@
 
 use std::ops::Bound;
 
-use super::scan::{SourceScan, index_key, index_prefix, row_key};
+use super::scan::{SourceScan, get_row, index_key, index_prefix, row_key};
 use super::{StatementStats, budget, row_size};
 use crate::catalog::{self, Index, Table};
 use crate::expr::Expr;
-use crate::plan::{Access, Insert, Modify, PhysicalPlan, Reference};
+use crate::plan::{Access, AccessPath, Insert, Modify, PhysicalPlan, Reference};
 use crate::storage::{
     PhysicalTable, RangeCursor,
     codec::{decode_row, encode_row, prefix_successor, push_key},
@@ -192,8 +192,8 @@ pub(crate) fn import_row(
     if row
         .iter()
         .any(|value| matches!(value,Value::Text(text) if text.contains('\0')))
-        || row_key(table, &row) != key
-        || encode_row(&row)? != encoded
+        || row_key(table, &row).as_slice() != key
+        || encode_row(&row)?.as_slice() != encoded
     {
         return Err(Error::new(ErrorKind::Corrupt, "noncanonical logical row"));
     }
@@ -362,6 +362,27 @@ fn modify_rows(
     result: &mut Mutation,
 ) -> Result<()> {
     let table = &statement.target;
+    if statement.key_preserving
+        && matches!(access.path, AccessPath::PrimaryPoint)
+        && let Some(assignments) = &statement.assignments
+    {
+        let Some(key) = access.point_key(table, &[], params)? else {
+            return Ok(());
+        };
+        let Some(row) = get_row(txn, table, &key, &mut result.stats)? else {
+            return Ok(());
+        };
+        if !access.exact_predicate
+            && let Some(predicate) = &statement.predicate
+            && predicate.eval(&row, params, &[])?.truth()? != Some(true)
+        {
+            return Ok(());
+        }
+        // A primary point can produce at most one target. Every assigned
+        // expression observes the same old row, and no assignment can alter
+        // an index key or a foreign-key dependency.
+        return modify_key_preserving_point(txn, statement, assignments, &key, row, params, result);
+    }
     let mut scan = SourceScan::new(txn, table, access, &[], params, &mut result.stats)?;
     let limit = txn.statement_limit();
     let mut targets = Vec::new();
@@ -447,6 +468,59 @@ fn modify_rows(
         bytes = bytes.saturating_sub(row_size(&old)?.saturating_add(size_of::<Vec<Value>>()));
     }
     Ok(())
+}
+
+fn modify_key_preserving_point(
+    txn: &mut TxnView,
+    statement: &Modify,
+    assignments: &[(usize, Expr)],
+    key: &[u8],
+    mut row: Vec<Value>,
+    params: Params<'_>,
+    result: &mut Mutation,
+) -> Result<()> {
+    let table = &statement.target;
+    let limit = txn.statement_limit();
+    if row_key(table, &row).as_slice() != key {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "row key disagrees with primary key values",
+        ));
+    }
+    let mut bytes = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
+    budget(bytes, limit)?;
+    let mut replacements = smallvec::SmallVec::<[(usize, Value); 4]>::new();
+    for (column, expr) in assignments {
+        let value = expr.eval(&row, params, &[])?.assign(table.types[*column])?;
+        bytes = bytes
+            .saturating_add(size_of::<usize>())
+            .saturating_add(value.owned_size());
+        budget(bytes, limit)?;
+        replacements.push((*column, value));
+    }
+    let mut changed = false;
+    for (column, value) in replacements {
+        changed |= row[column] != value;
+        row[column] = value;
+    }
+    validate_row(table, &row)?;
+    if changed {
+        let encoded = encode_row(&row)?;
+        let encoded_bytes = if encoded.spilled() {
+            encoded.capacity()
+        } else {
+            encoded.len()
+        };
+        budget(row_size(&row)?.saturating_add(encoded_bytes), limit)?;
+        txn.put(PhysicalTable::Rows, key, &encoded)?;
+        result.stats.row_writes += 1;
+    }
+    result.record(
+        &statement.returning,
+        &row,
+        params,
+        limit.saturating_sub(row_size(&row)?.saturating_add(size_of::<Vec<Value>>())),
+    )
 }
 
 fn apply_indexes(

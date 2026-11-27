@@ -5,6 +5,81 @@ mod support;
 use mqldb::{Database, ErrorKind, Result, Value};
 
 #[test]
+fn key_preserving_point_update_observes_old_assignments_and_rebinds_after_ddl() -> Result<()> {
+    use mqldb::ValueRef;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,a INTEGER,b INTEGER,note TEXT, CHECK (a >= 0))",
+        &[],
+    )?;
+    c.execute("CREATE INDEX by_note ON t(note)", &[])?;
+    c.execute("INSERT INTO t VALUES(1,7,11,'note'),(2,3,2,'other')", &[])?;
+    let update = c.prepare("UPDATE t SET a=b,b=a WHERE id=$1 AND a>0 RETURNING a,b,note")?;
+    {
+        let mut rows = c.query(&update, &[ValueRef::Integer(1)])?;
+        assert_eq!(
+            rows.next()?.unwrap().to_owned().values(),
+            &[
+                Value::Integer(11),
+                Value::Integer(7),
+                Value::Text("note".into())
+            ]
+        );
+        assert!(rows.next()?.is_none());
+        assert_eq!(rows.stats().row_gets, 1);
+        assert_eq!(rows.stats().row_writes, 1);
+        assert_eq!(rows.stats().index_writes, 0);
+    }
+    assert_eq!(c.execute("UPDATE t SET a=a WHERE id=1", &[])?, 1);
+    assert_eq!(c.last_statement_stats().row_writes, 0);
+    assert_eq!(
+        c.execute("UPDATE t SET a=-1 WHERE id=1 AND b=7", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::CheckViolation
+    );
+    assert_eq!(
+        c.query_optional("SELECT a,b FROM t WHERE id=1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(11), Value::Integer(7)]
+    );
+    assert_eq!(c.execute("UPDATE t SET a=9 WHERE id=1 AND b=8", &[])?, 0);
+    assert_eq!(c.execute("UPDATE t SET a=9 WHERE id=99", &[])?, 0);
+    {
+        let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+        tx.execute("SAVEPOINT s", &[])?;
+        tx.execute("UPDATE t SET a=42 WHERE id=1", &[])?;
+        tx.execute("ROLLBACK TO s", &[])?;
+        tx.commit()?;
+    }
+    c.execute("CREATE INDEX by_a ON t(a)", &[])?;
+    {
+        let mut rows = c.query(&update, &[ValueRef::Integer(1)])?;
+        assert_eq!(
+            rows.next()?.unwrap().to_owned().values(),
+            &[
+                Value::Integer(7),
+                Value::Integer(11),
+                Value::Text("note".into())
+            ]
+        );
+        assert!(rows.next()?.is_none());
+        assert_eq!(rows.stats().index_writes, 2);
+    }
+    assert_eq!(
+        c.query_optional("SELECT id FROM t WHERE a=7", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    db.check_integrity()?;
+    Ok(())
+}
+
+#[test]
 fn composite_keys_nullable_unique_foreign_keys_and_conflict_target() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;

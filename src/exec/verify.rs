@@ -54,7 +54,7 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
             .ok_or_else(|| corrupt("row refers to an unknown table"))?;
         let row = decode_row(value, &table.types)?;
         validate_constraints(txn, table, &row, &mut stats)?;
-        if scan::row_key(table, &row) != key {
+        if scan::row_key(table, &row).as_slice() != key {
             return Err(corrupt(
                 "row key does not agree with its primary key values",
             ));
@@ -90,7 +90,7 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
         let (_, primary) = scan::decode_index(table, index, key, None)?;
         let row = scan::get_row(txn, table, &primary, &mut stats)?
             .ok_or_else(|| corrupt("orphaned index entry"))?;
-        if scan::index_key(index, &row, &primary) != key {
+        if scan::index_key(index, &row, &primary).as_slice() != key {
             return Err(corrupt("index key does not agree with its row"));
         }
         report.index_entries += 1;
@@ -106,7 +106,9 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
         let (_, primary) = scan::decode_index(table, index, key, Some(value))?;
         let row = scan::get_row(txn, table, &primary, &mut stats)?
             .ok_or_else(|| corrupt("orphaned unique guard"))?;
-        if mutate::has_null(&row, &index.columns) || scan::index_prefix(index, &row) != key {
+        if mutate::has_null(&row, &index.columns)
+            || scan::index_prefix(index, &row).as_slice() != key
+        {
             return Err(corrupt("unique guard does not agree with its row"));
         }
         report.unique_entries += 1;

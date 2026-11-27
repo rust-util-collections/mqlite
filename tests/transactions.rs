@@ -360,6 +360,53 @@ fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqldb::Result<()> 
 }
 
 #[test]
+fn point_update_returning_budget_failure_rolls_back_the_write() -> mqldb::Result<()> {
+    use mqldb::{ErrorKind, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = support::options();
+    options.statement_memory_limit = 1024;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,n INTEGER,note TEXT)",
+        &[],
+    )?;
+    let text = "data".repeat(40);
+    c.execute("INSERT INTO t VALUES(1,0,$1)", &[ValueRef::Text(&text)])?;
+    let returning =
+        "UPDATE t SET n=n+1 WHERE id=1 RETURNING note||note||note||note||note||note||note||note";
+    let error = c
+        .query(returning, &[])
+        .err()
+        .expect("returning must exceed budget");
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(
+        c.query_optional("SELECT n FROM t WHERE id=1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(0)]
+    );
+    {
+        let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+        tx.execute("SAVEPOINT s", &[])?;
+        let error = tx
+            .query(returning, &[])
+            .err()
+            .expect("returning must exceed budget");
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        tx.execute("ROLLBACK TO s", &[])?;
+        assert_eq!(
+            tx.query_optional("SELECT n FROM t WHERE id=1", &[])?
+                .unwrap()
+                .values(),
+            &[Value::Integer(0)]
+        );
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqldb::Result<()> {
     use mqldb::Value;
     use std::sync::mpsc;
