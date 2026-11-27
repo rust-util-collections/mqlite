@@ -34,6 +34,8 @@ The redb write diagnosis triggered the prototype. The optional `mmdb-prototype` 
 
 This is a comparison implementation, not a replacement decision. Redb remains the default. See the [independent source review](../research/implementation-review.md) and [measured diagnosis](../research/performance-diagnostics.md). The candidate still needs the complete performance, failure, resource and migration evidence before adoption. Ownership of MMDB lowers the cost of storage-specific changes but does not remove those requirements.
 
+Later million-row diagnostics confirm a structural redb single-writer deficit even without contention: about 1,216 durable SQL requests/s versus more than 2,300 for the comparison baselines, while the tuned MMDB candidate reached approximately 2,314 on a neighboring run and much higher rates with several writers. Native grouped redb commits could amortize synchronization across concurrent writers, but would not address the uncontended case without additional native changes. The MMDB candidate has achieved significant covered-range improvements and native fault/migration verification; large point reads and some durable tail cells still require work. Retain both measured paths and the default until the complete registered acceptance evidence supports a replacement.
+
 ## What the first release preserves
 
 - Expose SQL types, connections, transactions, cursors, and meaningful errors through the public Rust API. Keep redb tables, guards, page addresses, and native transaction IDs inside the implementation. The binder uses logical object IDs. The executor reads and writes catalog entries, rows, indexes, and constraints through the active transaction. The first release may use concrete types and static dispatch for each KV access.

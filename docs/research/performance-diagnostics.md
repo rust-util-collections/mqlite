@@ -100,3 +100,31 @@ A second native run extended the study to 16/32 KiB blocks, 4/8 MiB native cache
 ## Actual two-stage calibration smoke
 
 The complete two-stage calibration command was exercised on a clean, identified release-profile build at `6c04c633f32710e3916893c6685f04edbd4a5f5c`, using one deliberately small scenario (16 connections, resident single-row writes, 4,096 rows). All six ten-second throughput and open-loop trials reconciled. The three throughput rates were 17,270 (MMDB SQL), 2,014 (SQLite), and 2,342 (Turso) requests/s. The first common rate of 1,410 requests/s completed successfully on all three engines and preserved the same business-state digest. This validates the calibration workflow and rate registration; the subset is not a full release matrix and cannot pass the release scorer. [Original manifest, environment and raw trial records](results/calibration-smoke) are retained and independently checked by `benchmarks/verify_calibration.py`.
+
+## Tuned SQL paths and direct backend comparison
+
+A focused million-row diagnostic using 8 KiB SST blocks, repeated-key admission, a three-second warmup and three-second measurements completed 72 of 72 verified trials. The [summary](results/tuned-sql-summary.json) records the raw SHA-256 `98c81fb03ca92625feb0699317527e7e5b5bc31af12bd2e7c6a2588bd0fc7ab6` and environment. For the candidate, large one-reader point throughput improved from the preceding short warm-run 103,785 to 231,452 requests/s. Large 16-reader point and range throughput reached 1,655,148 and 970,138 requests/s. These runs change both layout and timing, and are not an isolated causal estimate.
+
+The next diagnostic compared both mqldb backends with the same baseline workloads, one million rows, five-second warmup, three-second intervals, and eight selected scenarios. The candidate included prefix-packed index captures, inline typed point keys and uncontended caller commits. Both runs verified 47 of 48 trials: one saturated Turso writer case and one saturated SQLite writer case failed their request deadline, respectively. Their incomplete pairings remain invalid, rather than being scored on the surviving requests. [MMDB summary](results/paired-mmdb-summary.json), raw SHA-256 `5c2259aaccd8f668abdc8e3974da66153c7662d48491b47fe9c7ef9c9a1a0a23`, and [redb summary](results/paired-redb-summary.json), raw SHA-256 `4492410ac16ec1fe843cec3d9482a88848e232d67d1f1ece0b910e5d0c735b2a`.
+
+| Selected workload | Candidate MMDB SQL requests/s | Its SQLite / Turso baselines | Redb SQL requests/s |
+|---|---:|---:|---:|
+| Large point, 1 connection | 217,502 | 207,095 / 316,371 | 326,006 |
+| Large point, 4 connections | 562,305 | 912,384 / 817,978 | 757,541 |
+| Large covered range, 1 connection | 395,050 | 276,917 / 236,232 | 175,685 |
+| Large covered range, 4 connections | 1,216,399 | 1,015,461 / 683,836 | 506,145 |
+| Resident durable write, 1 connection | 2,314 | 2,267 / 2,211 | 1,216 |
+| Resident durable write, 4 connections | 4,570 | 2,363 / 2,438 | 901 |
+| Resident durable write, 16 connections | 17,692 | 1,946 / invalid | 846 |
+| Large 50:50 transfer mix, 1 connection | 4,064 | 3,778 / 3,617 | 1,273 |
+
+For the candidate's large covered ranges, the one- and four-reader p99 values were 4.3 and 5.0 us, versus the corresponding SQLite 7.7 and 10.1 us and Turso 8.3 and 10.4 us. Large point throughput and tail latency still regress against Turso; the one-writer durable p99 was 1,649 us versus 1,354 and 1,341 us. The redb read path remains competitive on large point throughput, but its native single-connection durable-write rate is substantially below both other engines. Merely grouping multiple logical redb writers would not remove that single-connection deficit. No backend passes the full registered release rules on these diagnostics.
+
+The same study identifies native single-writer starvation in some saturated baseline runs. The next manifest uses an identical optional FIFO client write-admission policy for both baselines while keeping their native WAL/FULL acknowledgments. Wait is measured inside the business request. This strengthens the comparison and requires independent recalibration; earlier native-admission results remain intact.
+
+## Rejected native point-cache experiments
+
+Two scratch-only changes to the pinned upstream MMDB source were investigated without modifying that checkout or the released dependency. Both used the same million-row 8 KiB/four-restart dataset and repeated-key data admission:
+
+- Separating index-leaf admission from data-block admission increased median one-reader native throughput from 249,595 to 262,678 requests/s across three short rounds; four-reader throughput changed from 797,768 to 813,188, with no convincing tail improvement. These small differences do not justify a native API change. See [the raw comparison](results/mmdb-index-admission.csv).
+- Caching full structural data-block validation by file/block identity and an additional content/bounds fingerprint after native CRC verification did not yield an advantage. Median native one-reader throughput changed from 256,889 to 256,818; four-reader throughput fell from 887,304 to 798,886. The corresponding median sampled p99 worsened. The existing full validation path is retained unchanged. See [control](results/mmdb-validation-base.csv) and [experiment](results/mmdb-validation-experiment.csv).
