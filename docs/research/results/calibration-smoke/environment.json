@@ -1,0 +1,16 @@
+{
+  "platform": "linux-x86_64",
+  "kernel": "6.18.63-gentoo",
+  "cpu": "model name\t: AMD EPYC 9474F 48-Core Processor",
+  "filesystem": "/dev/nvme0n1 btrfs rw,noatime,compress=zstd:3,ssd,discard=async,noacl,space_cache=v2,subvolid=5,subvol=/",
+  "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "revision": "6c04c633f32710e3916893c6685f04edbd4a5f5c",
+  "worktree_state": "",
+  "build_revision": "6c04c633f32710e3916893c6685f04edbd4a5f5c",
+  "build_tree_state": "clean",
+  "build_profile": "release",
+  "build_configuration": "PROFILE=release | OPT_LEVEL=3 | DEBUG=false | TARGET=x86_64-unknown-linux-gnu | CARGO_ENCODED_RUSTFLAGS= | CARGO_FEATURE_MMDB_CANDIDATE=1 | CARGO_FEATURE_STORAGE_STUDY=1 | rustc 1.100.0 (0ef1bc386 2026-11-09); binary: rustc; commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a; commit-date: 2026-11-09; host: x86_64-unknown-linux-gnu; release: 1.100.0; LLVM version: 23.1.5",
+  "registered_manifest": false,
+  "sqlite": "3.54.1",
+  "turso": "turso 0.8.4, local WAL, FULL, mimalloc; FTS disabled"
+}

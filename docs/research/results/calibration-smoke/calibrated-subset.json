@@ -1,0 +1,40 @@
+{
+  "seed": 20261127,
+  "rows": 4096,
+  "hot_rows": 1024,
+  "cache_bytes": 16777216,
+  "prewarm_files": true,
+  "warmup_seconds": 30.0,
+  "measure_seconds": 180.0,
+  "rounds": 12,
+  "request_timeout_ms": 2000,
+  "native_wait_ms": 20,
+  "retry_limit": 256,
+  "pace_spin_us": 70,
+  "trial_timeout_seconds": 1800,
+  "scenarios": [
+    {
+      "family": "single_write",
+      "connections": 16,
+      "workset": "resident",
+      "offered_rate": 1410.0,
+      "minimum_requests": 228420
+    }
+  ],
+  "purpose": "release",
+  "mmdb_candidate": true,
+  "calibration": {
+    "template_sha256": "05b64ee91352569c18922019673ac17cfa582ac4e99acbb4da2c9dc035a04063",
+    "throughput_manifest_sha256": "0cafcd8d6e9e777711814c4789adf25d4c76f5b79265653d755362c8277da657",
+    "throughput_samples_sha256": "cc1e72283d24ec0ab36062cfd3f5a2f7b4e38ac6dad894f577b06b6f9036e48d",
+    "latency_samples_sha256": "9d629d3ce9c915b81de8f758ffe6532e7369e7a108adceff47ce73df388d1cbe",
+    "registered_config_sha256": "75a782f8b124d16a0f5db912977b6ef520a1752187fedd7e45b99ed1289c79e9",
+    "environment_sha256": "aa9f511fb4a24c0bf7961218dbf0dfeb057b4a5534a4458ba621d7595c4c8e4f",
+    "platform_fingerprint": "269f51424743048654fc4712969010ef70c71ccf7ca59f5e077853b925c655e7",
+    "accepted_latency_manifests": [
+      "f7eba41f3dffde133519eacf5f20e781474f059ee9365b60c389fff00c346d79"
+    ],
+    "source_revision": "6c04c633f32710e3916893c6685f04edbd4a5f5c",
+    "latency_attempts": 1
+  }
+}
