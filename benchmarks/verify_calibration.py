@@ -134,6 +134,8 @@ def audit(release_path, directory):
         revision = env["native_experiment_revision"]
         require(env.get("native_experiment_state") == "clean" and len(revision) == 40 and all(c in "0123456789abcdef" for c in revision) and f"NATIVE_EXPERIMENT_REVISION={revision}" in env["build_configuration"], "native calibration source is not identified and clean")
     platform = [env[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
+    if "cpu_affinity" in env:
+        platform.extend(env[name] for name in ("cpu_affinity","memory_affinity","memory_total"))
     require(compact_digest(platform) == evidence["platform_fingerprint"], "calibration platform fingerprint mismatch")
     scenarios = release["scenarios"]
     require(len(template["scenarios"]) == len(cal["scenarios"]) == len(scenarios) == len(evidence["accepted_latency_manifests"]), "calibration matrix mismatch")

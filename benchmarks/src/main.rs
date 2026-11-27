@@ -30,6 +30,9 @@ struct Environment {
     platform: String,
     kernel: String,
     cpu: String,
+    cpu_affinity: String,
+    memory_affinity: String,
+    memory_total: String,
     filesystem: String,
     rust: String,
     revision: String,
@@ -83,10 +86,31 @@ fn environment(path: &Path, registered_manifest: bool) -> Environment {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "unavailable".into());
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::trim)
+            .unwrap_or("unavailable")
+            .to_owned()
+    };
+    let memory_total = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unavailable".into());
     Environment {
         platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         kernel: output("uname", &["-r"]),
         cpu,
+        cpu_affinity: field("Cpus_allowed_list:"),
+        memory_affinity: field("Mems_allowed_list:"),
+        memory_total,
         filesystem: output(
             "findmnt",
             &["-T", work, "-n", "-o", "SOURCE,FSTYPE,OPTIONS"],
@@ -863,6 +887,9 @@ fn platform_fingerprint(env: &Environment) -> Result<String> {
             env.build_configuration,
             env.sqlite.as_str(),
             env.turso,
+            env.cpu_affinity.as_str(),
+            env.memory_affinity.as_str(),
+            env.memory_total.as_str(),
         ])?)
     ))
 }
