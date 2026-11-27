@@ -204,3 +204,30 @@ The selected regular read/write paths are closer to both baselines with much low
 ### Actual release journal interruption smoke
 
 An explicitly diagnostic, two-round journal smoke run with two workload scenarios terminated its own parent runner during the first round. The same frozen executable resumed with an external-interruption reason, retained the first two observations and their partial-round marker, repeated the full first round, and sealed both rounds. The actual independent auditor reported `verified=true`, two complete rounds, one interrupted attempt and final sample SHA-256 `30bfdaea79c333d763d0d9f3807204b13c9e5c4ae0fe285fcf90dd866fafd02f`. See [the archived journal and audit](results/release-journal-smoke); the full physical seed images and original output remain at `/home/fh/mqldb-journal-smoke-7W1M6yLy/result`. This demonstrates the infrastructure's recovery behavior, not a release comparison. The official scorer rejects the smoke purpose.
+
+## Complete 60-scenario candidate diagnostic
+
+The clean downstream revision `2b644f16fc01e009164b8d254339642180691b9f`, native revision `70e11de48ca0c3c3a04a470915e5af1523cb9702`, exercised every registered family, both working sets, and all five connection counts. It used one million rows, the bounded 12 MiB retained index allowance within the common 32 MiB cache configuration, 2 KiB blocks, no file mappings, and the same durable SQL adapters. It retained the requested two-second warmup and measurement intervals as **one diagnostic round**. All 360 trials verified their complete successful request and final data oracle. See the [full diagnostic summary](results/candidate-full-matrix-summary.json); the 9,888,806-byte raw JSONL remains at `/home/fh/mqldb-candidate-full-diag-m89IuxVi/result/samples.jsonl`, SHA-256 `7d2cfc3397ae0173e23ed917eadab623f817365272f958bcd762683e46b22322`.
+
+| Diagnostic measure | SQLite comparison | Turso comparison |
+|---|---:|---:|
+| One-round geometric overall gain | 2.849 | 3.090 |
+| Throughput-only geometric gain | 3.023 | 2.955 |
+| Reciprocal p99-only geometric gain | 2.684 | 3.232 |
+| Cells below baseline (of 120) | 16 | 9 |
+| Cells outside the individual magnitude cap (of 120) | 8 | 7 |
+
+Every throughput cell was within the allowed magnitude cap; all out-of-cap cells in this short run were latency. They include large-point p99 and intermittent synchronous-write/transfer tails. One candidate four-connection resident writer trial had p99 about 22.5 ms while neighboring trials were substantially lower; this cannot establish a causal conclusion from a single two-second window. No samples were removed. These figures are descriptive and do not establish either required confidence bound or a release pass.
+
+Selected large-set throughput at 16 connections (confirmed business requests/s):
+
+| Family | Candidate | SQLite | Turso |
+|---|---:|---:|---:|
+| Point | 3,467,896 | 378,082 | 900,392 |
+| Covered range | 4,920,968 | 1,026,526 | 932,371 |
+| Single-row durable write | 16,872 | 1,272 | 1,248 |
+| Indexed 16-row batch | 3,796 | 369 | 365 |
+| 95:5 read/write mix | 359,484 | 25,386 | 26,278 |
+| 50:50 cross-table transfer mix | 28,850 | 2,814 | 2,748 |
+
+The next independent calibration uses the frozen follow-up downstream revision `1a0d18eedf07aacb3fb4b252f61612992fccbc35` (same native revision and storage geometry; writer distributions and host-affinity provenance added), the full 60-scenario template, distinct dataset seed, common FIFO baseline admission, and a fixed affinity of 24 distinct physical cores for all three engines. The calibration is running in `/home/fh/mqldb-candidate-calibration-DzatsfpR`; it records its actual environment and every trial. The eventual registration retains 12 paired rounds, 30-second warmup and 180-second measurement intervals. The timed portions alone total about 252 hours for 4,320 trials, not counting data reset, verification, and maintenance. The official statistical and individual-regression gate is unchanged.

@@ -8,9 +8,9 @@ On the Linux x86_64 development host with redb 5.0.0, optional MMDB 6.0.5, and t
 
 | Command or configuration | Result |
 |---|---:|
-| `cargo test --locked --offline` plus the seeded history regression | 71 passed, one PostgreSQL test excluded by its explicit external-process flag |
-| `cargo test --locked --offline --all-features` plus the seeded history regression | 93 passed, one external-process test excluded |
-| `MQLDB_TEST_BACKEND=mmdb cargo test --locked --offline --all-features` plus the seeded history regression | 93 passed, one external-process test excluded |
+| `cargo test --locked --offline` | 71 passed, one PostgreSQL test excluded by its explicit external-process flag |
+| `cargo test --locked --offline --all-features` | 93 passed, one external-process test excluded |
+| `MQLDB_TEST_BACKEND=mmdb cargo test --locked --offline --all-features` | 93 passed, one external-process test excluded |
 | PostgreSQL 18.1 differential test, explicitly run with redb | Passed |
 | PostgreSQL 18.1 differential test, explicitly run with MMDB | Passed |
 | `cargo clippy --locked --offline --all-targets --all-features -- -D warnings` | Passed |
@@ -40,4 +40,4 @@ The coordinator injections and native I/O hooks prove their respective classific
 
 ## Performance status
 
-The [diagnostics](performance-diagnostics.md) retain preliminary measurements and structural bottleneck investigations. The [benchmark package](../../benchmarks/README.md) implements independent calibration, exact request verification, paired scoring and resource measurement. No complete valid registered M3 matrix with both required confidence bounds and all regression caps has been produced yet. There is no release approval for either backend.
+The [diagnostics](performance-diagnostics.md) retain preliminary measurements and structural bottleneck investigations, including a complete, valid, 360-trial one-round candidate diagnosis. Its descriptive geometric gains are about 2.85 against SQLite and 3.09 against Turso, but isolated p99 cells still exceed the release magnitude cap. The [benchmark package](../../benchmarks/README.md) implements independent calibration, exact request verification, paired scoring, resource measurement and interruption-safe registered rounds. The full independent calibration is underway against both real baselines. No complete valid registered M3 matrix with both required confidence bounds and all regression caps has been produced yet. There is no release approval for either backend.
