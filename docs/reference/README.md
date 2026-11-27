@@ -5,7 +5,7 @@
 | Author and date | `ktmlm <hui.fan@mail.ru>`, 2026-11-27 |
 | Specification | [System design 0.2](../design.md), redb 5.0.0, multiple connections in one process |
 | Purpose | Define each implementation stage, its inputs and outputs, and the evidence needed to verify it |
-| Current status | The [engine and test suite](../../tests/README.md) now implement the redb-backed SQL path and most M0-M2 acceptance cases. Native snapshots, SQL constraints, savepoints, recovery and PostgreSQL 18 differential cases have been exercised. The release performance comparison remains open. |
+| Current status | The [engine and test suite](../../tests/README.md) implement the M0-M2 SQL, transaction and lifecycle path using redb, with an optional MMDB comparison backend. Actual concurrent histories, native fault injection, backup and logical transfer, and PostgreSQL 18 differential cases have been exercised. See the [verification record](../research/release-verification.md) for the remaining M3 evidence and performance decision. |
 
 ## Where to start
 
