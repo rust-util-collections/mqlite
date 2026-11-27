@@ -315,6 +315,7 @@ pub enum Database {
         writers: Option<Arc<FairWriters>>,
         // Keep the WAL open while the measured worker connections disconnect.
         keeper: Mutex<rusqlite::Connection>,
+        mapping_bytes: u64,
     },
     Turso {
         db: turso::Database,
@@ -330,16 +331,25 @@ const SCHEMA: [&str; 2] = [
     "CREATE INDEX task_bucket ON task(bucket)",
 ];
 
+pub struct Settings {
+    pub cache_bytes: usize,
+    pub connections: usize,
+    pub timeout: Duration,
+    pub mmdb_candidate: bool,
+    pub baseline_fair_writes: bool,
+    pub mapping_bytes: u64,
+}
+
 impl Database {
-    pub fn create(
-        engine: Engine,
-        path: &Path,
-        cache_bytes: usize,
-        connections: usize,
-        timeout: Duration,
-        mmdb_candidate: bool,
-        baseline_fair_writes: bool,
-    ) -> Result<Self> {
+    pub fn create(engine: Engine, path: &Path, settings: Settings) -> Result<Self> {
+        let Settings {
+            cache_bytes,
+            connections,
+            timeout,
+            mmdb_candidate,
+            baseline_fair_writes,
+            mapping_bytes,
+        } = settings;
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
             Engine::Mqldb => {
@@ -350,6 +360,7 @@ impl Database {
                     #[cfg(feature = "mmdb-candidate")]
                     {
                         options.backend = mqldb::Backend::MmdbPrototype;
+                        options.mmdb_sst_mmap_capacity = mapping_bytes;
                     }
                     #[cfg(not(feature = "mmdb-candidate"))]
                     {
@@ -372,18 +383,19 @@ impl Database {
                 if !journal.eq_ignore_ascii_case("wal") {
                     return Err(Failure::invalid("SQLite did not select WAL"));
                 }
-                configure_sqlite(&conn, cache_kib, timeout)?;
+                configure_sqlite(&conn, cache_kib, timeout, 0)?;
                 for sql in SCHEMA {
                     conn.execute_batch(sql)?;
                 }
                 conn.execute_batch("CREATE TABLE ledger (id INTEGER PRIMARY KEY,source_id INTEGER NOT NULL,destination_id INTEGER NOT NULL)")?;
-                configure_sqlite(&conn, cache_kib.min(64), timeout)?;
+                configure_sqlite(&conn, cache_kib.min(64), timeout, 0)?;
                 Ok(Self::Sqlite {
                     path: path.to_path_buf(),
                     cache_kib,
                     timeout,
                     writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
                     keeper: Mutex::new(conn),
+                    mapping_bytes,
                 })
             }
             Engine::Turso => {
@@ -409,15 +421,15 @@ impl Database {
         }
     }
 
-    pub fn open_existing(
-        engine: Engine,
-        path: &Path,
-        cache_bytes: usize,
-        connections: usize,
-        timeout: Duration,
-        mmdb_candidate: bool,
-        baseline_fair_writes: bool,
-    ) -> Result<Self> {
+    pub fn open_existing(engine: Engine, path: &Path, settings: Settings) -> Result<Self> {
+        let Settings {
+            cache_bytes,
+            connections,
+            timeout,
+            mmdb_candidate,
+            baseline_fair_writes,
+            mapping_bytes,
+        } = settings;
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
             Engine::Mqldb => {
@@ -428,6 +440,7 @@ impl Database {
                     #[cfg(feature = "mmdb-candidate")]
                     {
                         options.backend = mqldb::Backend::MmdbPrototype;
+                        options.mmdb_sst_mmap_capacity = mapping_bytes;
                     }
                     #[cfg(not(feature = "mmdb-candidate"))]
                     {
@@ -441,13 +454,14 @@ impl Database {
                     path,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
                 )?;
-                configure_sqlite(&conn, cache_kib.min(64), timeout)?;
+                configure_sqlite(&conn, cache_kib.min(64), timeout, 0)?;
                 Ok(Self::Sqlite {
                     path: path.to_path_buf(),
                     cache_kib,
                     timeout,
                     writers: baseline_fair_writes.then(|| Arc::new(FairWriters::default())),
                     keeper: Mutex::new(conn),
+                    mapping_bytes,
                 })
             }
             Engine::Turso => {
@@ -506,10 +520,11 @@ impl Database {
                 cache_kib,
                 timeout,
                 writers,
+                mapping_bytes,
                 ..
             } => {
                 let conn = rusqlite::Connection::open(path)?;
-                configure_sqlite(&conn, *cache_kib, *timeout)?;
+                configure_sqlite(&conn, *cache_kib, *timeout, *mapping_bytes)?;
                 let sql = statements(Engine::Sqlite);
                 let prepared = sql
                     .iter()
@@ -594,6 +609,9 @@ impl Database {
                     native: Some(NativeMaintenance {
                         native_cache_bytes: stats.native_cache_bytes,
                         logical_cache_bytes: stats.logical_cache_bytes,
+                        mapped_sst_bytes: stats.mapped_sst_bytes,
+                        mapping_capacity_fallbacks: stats.mapping_capacity_fallbacks,
+                        mapping_failures: stats.mapping_failures,
                         memtable_bytes: stats.memtable_bytes,
                         immutable_memtables: stats.immutable_memtables,
                         compaction_pending: stats.compaction_pending,
@@ -635,6 +653,9 @@ pub struct MaintenanceStats {
 pub struct NativeMaintenance {
     pub native_cache_bytes: u64,
     pub logical_cache_bytes: u64,
+    pub mapped_sst_bytes: u64,
+    pub mapping_capacity_fallbacks: u64,
+    pub mapping_failures: u64,
     pub memtable_bytes: u64,
     pub immutable_memtables: usize,
     pub compaction_pending: bool,
@@ -650,11 +671,21 @@ fn configure_sqlite(
     conn: &rusqlite::Connection,
     cache_kib: usize,
     timeout: Duration,
+    mapping_bytes: u64,
 ) -> Result<()> {
     conn.busy_timeout(timeout)?;
     conn.execute_batch(&format!(
         "PRAGMA synchronous=FULL; PRAGMA cache_size=-{cache_kib}; PRAGMA foreign_keys=ON"
     ))?;
+    let effective: i64 =
+        conn.query_row(&format!("PRAGMA mmap_size={mapping_bytes}"), [], |row| {
+            row.get(0)
+        })?;
+    if effective < 0 || effective as u64 != mapping_bytes {
+        return Err(Failure::invalid(format!(
+            "SQLite mmap_size mismatch: requested {mapping_bytes}, observed {effective}"
+        )));
+    }
     let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
     let journal: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     let cache: i64 = conn.query_row("PRAGMA cache_size", [], |row| row.get(0))?;

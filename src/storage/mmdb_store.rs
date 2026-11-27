@@ -748,6 +748,7 @@ impl Store {
         native.write_buffer_size = (options.cache_size / 4).max(1024 * 1024);
         native.max_immutable_memtables = 2;
         native.block_cache_capacity = (options.cache_size / 4).max(1024 * 1024) as u64;
+        native.sst_mmap_capacity = options.mmdb_sst_mmap_capacity;
         native.prefix_len = 1;
         // The native layout study favors larger data/index blocks and more
         // frequent restart keys for this mixed row/index storage layout.
@@ -902,6 +903,7 @@ impl Store {
         let db = &core.db;
         let mem = db.memory_usage();
         let cache = db.block_cache_pool().usage();
+        let mapping = db.sst_mapping_usage();
         let property = |name| {
             db.get_property(name)
                 .and_then(|value| value.parse::<u64>().ok())
@@ -912,6 +914,9 @@ impl Store {
                 .saturating_add(cache.overflow_weighted_bytes)
                 .saturating_add(mem.l0_pin_bytes),
             logical_cache_bytes: core.cache.charged_bytes(),
+            mapped_sst_bytes: mapping.mapped_bytes,
+            mapping_capacity_fallbacks: mapping.capacity_fallbacks,
+            mapping_failures: mapping.mapping_failures,
             memtable_bytes: (mem.active_memtable_bytes as u64)
                 .saturating_add(mem.immutable_memtable_bytes as u64),
             immutable_memtables: mem.immutable_memtable_count,

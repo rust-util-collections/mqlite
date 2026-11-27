@@ -35,3 +35,6 @@ required-features = ["storage-study"]
 name = "storage-read-study"
 path = "src/bin/storage_read_study.rs"
 required-features = ["storage-study"]
+
+[patch.crates-io]
+mmdb = { path = "../../mmdb-mqldb-mapped-experiment" }

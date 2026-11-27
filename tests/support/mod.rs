@@ -6,6 +6,10 @@ pub fn options() -> mqldb::DatabaseOptions {
     if std::env::var("MQLDB_TEST_BACKEND").as_deref() == Ok("mmdb") {
         let mut options = mqldb::DatabaseOptions::default();
         options.backend = mqldb::Backend::MmdbPrototype;
+        options.mmdb_sst_mmap_capacity = std::env::var("MQLDB_TEST_SST_MAPPING_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default();
         return options;
     }
     mqldb::DatabaseOptions::default()

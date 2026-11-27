@@ -7,6 +7,10 @@ use mqldb::{Backend, Database, DatabaseOptions, ErrorKind, Mode, Result, Value};
 fn options() -> DatabaseOptions {
     let mut options = DatabaseOptions::default();
     options.backend = Backend::MmdbPrototype;
+    options.mmdb_sst_mmap_capacity = std::env::var("MQLDB_TEST_SST_MAPPING_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default();
     options
 }
 

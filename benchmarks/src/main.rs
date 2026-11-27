@@ -38,6 +38,8 @@ struct Environment {
     build_profile: &'static str,
     build_configuration: &'static str,
     binary_sha256: String,
+    native_experiment_revision: String,
+    native_experiment_state: String,
     registered_manifest: bool,
     sqlite: String,
     turso: &'static str,
@@ -100,6 +102,8 @@ fn environment(path: &Path, registered_manifest: bool) -> Environment {
         binary_sha256: runner_executable()
             .and_then(|path| digest_file(&path))
             .unwrap_or_else(|_| "unavailable".to_owned()),
+        native_experiment_revision: env!("MQLDB_BENCH_NATIVE_REVISION").to_owned(),
+        native_experiment_state: env!("MQLDB_BENCH_NATIVE_STATE").to_owned(),
         registered_manifest,
         sqlite: rusqlite::version().to_owned(),
         turso: "turso 0.8.4, local WAL, FULL, mimalloc; FTS disabled",
@@ -115,7 +119,7 @@ struct Record<'a> {
     scenario: &'a Scenario,
     engine: Engine,
     measurement: Measurement,
-    baseline_configuration: &'static str,
+    baseline_configuration: &'a str,
     initialization_ns: u64,
     seed_copy_ns: u64,
     prewarm_ns: u64,
@@ -236,11 +240,14 @@ fn seed_database(
     let db = Database::create(
         engine,
         path,
-        manifest.cache_bytes,
-        1,
-        Duration::from_millis(manifest.native_wait_ms),
-        manifest.mmdb_candidate,
-        manifest.baseline_fair_writes,
+        adapter::Settings {
+            cache_bytes: manifest.cache_bytes,
+            connections: 1,
+            timeout: Duration::from_millis(manifest.native_wait_ms),
+            mmdb_candidate: manifest.mmdb_candidate,
+            baseline_fair_writes: manifest.baseline_fair_writes,
+            mapping_bytes: manifest.sst_mapping_bytes,
+        },
     )?;
     workload::seed(&db, manifest.rows, manifest.seed)?;
     db.close()
@@ -260,11 +267,14 @@ fn trial_child(
     let result = Database::open_existing(
         engine,
         path,
-        manifest.cache_bytes,
-        scenario.connections,
-        Duration::from_millis(manifest.native_wait_ms),
-        manifest.mmdb_candidate,
-        manifest.baseline_fair_writes,
+        adapter::Settings {
+            cache_bytes: manifest.cache_bytes,
+            connections: scenario.connections,
+            timeout: Duration::from_millis(manifest.native_wait_ms),
+            mmdb_candidate: manifest.mmdb_candidate,
+            baseline_fair_writes: manifest.baseline_fair_writes,
+            mapping_bytes: manifest.sst_mapping_bytes,
+        },
     );
     outcome.initialization_ns = began.elapsed().as_nanos() as u64;
     match result {
@@ -608,6 +618,23 @@ impl<W: Write> Recorder<'_, W> {
             Engine::Sqlite => "WAL, synchronous FULL, BEGIN IMMEDIATE",
             Engine::Turso => "local WAL, synchronous FULL, BEGIN IMMEDIATE",
         };
+        let baseline_configuration = if manifest.sst_mapping_bytes == 0 {
+            baseline_configuration.to_owned()
+        } else {
+            let detail = match engine {
+                Engine::Mqldb if manifest.mmdb_candidate => format!(
+                    "bounded native SST mapping allowance {} bytes",
+                    manifest.sst_mapping_bytes
+                ),
+                Engine::Sqlite => format!(
+                    "verified mmap_size={} bytes per connection",
+                    manifest.sst_mapping_bytes
+                ),
+                Engine::Turso => "no configurable file-mapping option in pinned SDK".to_owned(),
+                _ => "positional storage reader".to_owned(),
+            };
+            format!("{baseline_configuration}; {detail}")
+        };
         serde_json::to_writer(
             &mut **writer,
             &Record {
@@ -618,7 +645,7 @@ impl<W: Write> Recorder<'_, W> {
                 scenario,
                 engine,
                 measurement: mode,
-                baseline_configuration,
+                baseline_configuration: &baseline_configuration,
                 initialization_ns,
                 seed_copy_ns,
                 prewarm_ns,
@@ -665,6 +692,7 @@ fn default_manifest(smoke: bool) -> Manifest {
         cache_bytes: 16 * 1024 * 1024,
         prewarm_files: true,
         baseline_fair_writes: true,
+        sst_mapping_bytes: 0,
         warmup_seconds: if smoke { 0.1 } else { 30.0 },
         measure_seconds: if smoke { 0.5 } else { 180.0 },
         rounds: if smoke { 1 } else { 12 },

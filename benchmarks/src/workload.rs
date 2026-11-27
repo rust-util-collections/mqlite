@@ -105,6 +105,10 @@ pub struct Manifest {
     /// Optional common FIFO writer admission for the native single-writer baselines.
     #[serde(default)]
     pub baseline_fair_writes: bool,
+    /// Common OS file-mapping allowance for MMDB and SQLite; Turso has no
+    /// exposed configurable file-mapping mode in this pinned SDK.
+    #[serde(default)]
+    pub sst_mapping_bytes: u64,
     pub warmup_seconds: f64,
     pub measure_seconds: f64,
     pub rounds: usize,
@@ -152,6 +156,9 @@ fn default_spin_window() -> u64 {
 
 impl Manifest {
     pub fn validate_release(&self) -> std::result::Result<(), String> {
+        if self.sst_mapping_bytes != 0 {
+            return Err("mapped native branch is diagnostic only".into());
+        }
         if self.rounds < 2 || self.scenarios.len() != 60 {
             return Err("release requires the complete 60-scenario paired matrix".into());
         }
@@ -173,6 +180,7 @@ impl Manifest {
         if !(2..=i32::MAX as usize).contains(&self.rows)
             || !(2..=self.rows).contains(&self.hot_rows)
             || self.cache_bytes == 0
+            || self.sst_mapping_bytes > i64::MAX as u64
             || self.rounds == 0
             || self.request_timeout_ms == 0
             || self.native_wait_ms == 0
@@ -753,17 +761,26 @@ fn sleep_until(time: Instant, spin: Duration) {
 enum Event {
     Ready,
     Warmed,
+    Measured,
     Failed(String),
 }
 
-fn await_events(events: &mpsc::Receiver<Event>, workers: usize, warm: bool) -> Result<()> {
+#[derive(Clone, Copy)]
+enum Stage {
+    Ready,
+    Warmed,
+    Measured,
+}
+
+fn await_events(events: &mpsc::Receiver<Event>, workers: usize, stage: Stage) -> Result<()> {
     for _ in 0..workers {
         match events
             .recv()
             .map_err(|_| Failure::invalid("worker disconnected"))?
         {
-            Event::Ready if !warm => {}
-            Event::Warmed if warm => {}
+            Event::Ready if matches!(stage, Stage::Ready) => {}
+            Event::Warmed if matches!(stage, Stage::Warmed) => {}
+            Event::Measured if matches!(stage, Stage::Measured) => {}
             Event::Failed(reason) => return Err(Failure::invalid(reason)),
             _ => return Err(Failure::invalid("invalid benchmark phase transition")),
         }
@@ -818,6 +835,7 @@ fn peak_rss_kib() -> Option<u64> {
 pub struct Sample {
     pub wall_ns: u64,
     pub peak_rss_kib: Option<u64>,
+    pub resident_memory: Option<ResidentMemory>,
     pub writer_metrics: Option<WriterMetrics>,
     pub warmup: Counts,
     pub measured: Counts,
@@ -835,6 +853,32 @@ pub struct Sample {
     pub verified: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ResidentMemory {
+    pub pss_kib: u64,
+    pub shared_clean_kib: u64,
+    pub private_clean_kib: u64,
+    pub private_dirty_kib: u64,
+}
+
+fn resident_memory() -> Option<ResidentMemory> {
+    let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    let read = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .split_ascii_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    Some(ResidentMemory {
+        pss_kib: read("Pss:")?,
+        shared_clean_kib: read("Shared_Clean:")?,
+        private_clean_kib: read("Private_Clean:")?,
+        private_dirty_kib: read("Private_Dirty:")?,
+    })
+}
+
 pub fn measure(
     database: &Database,
     manifest: &Manifest,
@@ -842,17 +886,29 @@ pub fn measure(
     mode: Measurement,
     round_seed: u64,
 ) -> Result<Sample> {
-    let (warmup, counts, wall_ns, workers, writer_metrics, worker_disconnect_ns) =
-        thread::scope(|scope| -> Result<_> {
-            let (events_send, events) = mpsc::channel();
-            let mut controls = Vec::new();
-            let mut handles = Vec::new();
-            for id in 0..scenario.connections {
-                let events = events_send.clone();
-                let (send, receive) = mpsc::channel::<Phase>();
-                controls.push(send);
-                handles.push(scope.spawn(move || -> Result<WorkerResult> {
-                    let mut outcome = database.worker(|worker| {
+    let (
+        warmup,
+        counts,
+        wall_ns,
+        workers,
+        writer_metrics,
+        worker_disconnect_ns,
+        live_peak,
+        live_memory,
+    ) = thread::scope(|scope| -> Result<_> {
+        let (events_send, events) = mpsc::channel();
+        let mut controls = Vec::new();
+        let mut finish_controls = Vec::new();
+        let mut handles = Vec::new();
+        for id in 0..scenario.connections {
+            let events = events_send.clone();
+            let (send, receive) = mpsc::channel::<Phase>();
+            let (finish_send, finish_receive) = mpsc::channel::<()>();
+            controls.push(send);
+            finish_controls.push(finish_send);
+            handles.push(scope.spawn(move || -> Result<WorkerResult> {
+                let mut outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    database.worker(|worker| {
                         events
                             .send(Event::Ready)
                             .map_err(|_| Failure::invalid("coordinator disconnected"))?;
@@ -877,88 +933,116 @@ pub fn measure(
                             .recv()
                             .map_err(|_| Failure::invalid("measurement cancelled"))?;
                         let measured = run_phase(worker, manifest, scenario, phase, round_seed, id);
+                        let finished = Instant::now();
+                        events
+                            .send(Event::Measured)
+                            .map_err(|_| Failure::invalid("coordinator disconnected"))?;
+                        finish_receive
+                            .recv()
+                            .map_err(|_| Failure::invalid("measurement completion cancelled"))?;
                         Ok(WorkerResult {
                             warmup,
                             measured,
-                            finished: Instant::now(),
+                            finished,
                             disconnected: Instant::now(),
                         })
-                    });
-                    if let Err(error) = &outcome {
-                        let _ = events.send(Event::Failed(error.message.clone()));
-                    }
-                    if let Ok(result) = &mut outcome {
-                        result.disconnected = Instant::now();
-                    }
-                    outcome
-                }));
-            }
-            drop(events_send);
-            let prepared = await_events(&events, scenario.connections, false);
-            if let Err(error) = prepared {
-                drop(controls);
-                return Err(error);
-            }
-            let start = Instant::now() + Duration::from_millis(20);
-            let end = start + Duration::from_secs_f64(manifest.warmup_seconds);
-            for control in &controls {
-                control
-                    .send(Phase {
-                        start,
-                        end,
-                        mode: Measurement::Latency,
-                        warmup: true,
                     })
-                    .map_err(|_| Failure::invalid("warmup worker stopped"))?;
-            }
-            if let Err(error) = await_events(&events, scenario.connections, true) {
-                drop(controls);
-                return Err(error);
-            }
-            let before = database.writer_stats();
-            let start = Instant::now() + Duration::from_millis(20);
-            let end = start + Duration::from_secs_f64(manifest.measure_seconds);
-            for control in &controls {
-                control
-                    .send(Phase {
-                        start,
-                        end,
-                        mode,
-                        warmup: false,
-                    })
-                    .map_err(|_| Failure::invalid("measurement worker stopped"))?;
-            }
+                }))
+                .unwrap_or_else(|_| Err(Failure::invalid("worker panicked")));
+                if let Err(error) = &outcome {
+                    let _ = events.send(Event::Failed(error.message.clone()));
+                }
+                if let Ok(result) = &mut outcome {
+                    result.disconnected = Instant::now();
+                }
+                outcome
+            }));
+        }
+        drop(events_send);
+        let prepared = await_events(&events, scenario.connections, Stage::Ready);
+        if let Err(error) = prepared {
             drop(controls);
-            let mut warm = Counts::default();
-            let mut measured = Counts::default();
-            let mut workers = Vec::new();
-            let mut finished = start;
-            let mut disconnected = start;
-            for handle in handles {
-                let result = handle
-                    .join()
-                    .map_err(|_| Failure::invalid("worker panicked"))??;
-                finished = finished.max(result.finished);
-                disconnected = disconnected.max(result.disconnected);
-                workers.push([result.warmup.requests, result.measured.requests]);
-                warm.merge(result.warmup);
-                measured.merge(result.measured);
-            }
-            measured.latency_histogram = measured.live_latency.buckets();
-            measured.live_latency = Latencies::default();
-            let writer_metrics = before
-                .zip(database.writer_stats())
-                .map(|(before, after)| WriterMetrics::between(&before, &after));
-            Ok((
-                warm,
-                measured,
-                finished.saturating_duration_since(start).as_nanos() as u64,
-                workers,
-                writer_metrics,
-                disconnected.saturating_duration_since(finished).as_nanos() as u64,
-            ))
-        })?;
-    let peak_rss_kib = peak_rss_kib();
+            return Err(error);
+        }
+        let start = Instant::now() + Duration::from_millis(20);
+        let end = start + Duration::from_secs_f64(manifest.warmup_seconds);
+        for control in &controls {
+            control
+                .send(Phase {
+                    start,
+                    end,
+                    mode: Measurement::Latency,
+                    warmup: true,
+                })
+                .map_err(|_| Failure::invalid("warmup worker stopped"))?;
+        }
+        if let Err(error) = await_events(&events, scenario.connections, Stage::Warmed) {
+            drop(controls);
+            return Err(error);
+        }
+        let before = database.writer_stats();
+        let start = Instant::now() + Duration::from_millis(20);
+        let end = start + Duration::from_secs_f64(manifest.measure_seconds);
+        for control in &controls {
+            control
+                .send(Phase {
+                    start,
+                    end,
+                    mode,
+                    warmup: false,
+                })
+                .map_err(|_| Failure::invalid("measurement worker stopped"))?;
+        }
+        drop(controls);
+        // All business clocks have stopped, but every engine's worker
+        // connections and mappings are still live for the same PSS sample.
+        if let Err(error) = await_events(&events, scenario.connections, Stage::Measured) {
+            drop(finish_controls);
+            return Err(error);
+        }
+        let live_peak = peak_rss_kib();
+        let live_memory = resident_memory();
+        let disconnect_started = Instant::now();
+        for finish in finish_controls {
+            finish
+                .send(())
+                .map_err(|_| Failure::invalid("worker stopped before resource sampling"))?;
+        }
+        let mut warm = Counts::default();
+        let mut measured = Counts::default();
+        let mut workers = Vec::new();
+        let mut finished = start;
+        let mut disconnected = start;
+        for handle in handles {
+            let result = handle
+                .join()
+                .map_err(|_| Failure::invalid("worker panicked"))??;
+            finished = finished.max(result.finished);
+            disconnected = disconnected.max(result.disconnected);
+            workers.push([result.warmup.requests, result.measured.requests]);
+            warm.merge(result.warmup);
+            measured.merge(result.measured);
+        }
+        measured.latency_histogram = measured.live_latency.buckets();
+        measured.live_latency = Latencies::default();
+        let writer_metrics = before
+            .zip(database.writer_stats())
+            .map(|(before, after)| WriterMetrics::between(&before, &after));
+        Ok((
+            warm,
+            measured,
+            finished.saturating_duration_since(start).as_nanos() as u64,
+            workers,
+            writer_metrics,
+            disconnected
+                .saturating_duration_since(disconnect_started)
+                .as_nanos() as u64,
+            live_peak,
+            live_memory,
+        ))
+    })?;
+    let peak_rss_kib = live_peak.max(peak_rss_kib());
+    let resident_memory = live_memory;
 
     // Observe and drain maintenance before the untimed full-data oracle can
     // warm native caches or give background compaction more time to complete.
@@ -990,6 +1074,7 @@ pub fn measure(
     Ok(Sample {
         wall_ns,
         peak_rss_kib,
+        resident_memory,
         writer_metrics,
         warmup,
         measured: counts,

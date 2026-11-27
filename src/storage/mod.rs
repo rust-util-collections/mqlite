@@ -42,6 +42,9 @@ pub struct DatabaseOptions {
     /// Maximum private overlay and dependency data (each) for an MMDB writer.
     #[cfg(feature = "mmdb-prototype")]
     pub mmdb_transaction_memory_limit: usize,
+    /// Optional native Linux SST mapping allowance for this local experiment.
+    #[cfg(feature = "mmdb-prototype")]
+    pub mmdb_sst_mmap_capacity: u64,
     /// Writer admission policy for new connections.
     pub write_wait: crate::WriteWait,
 }
@@ -56,6 +59,8 @@ impl Default for DatabaseOptions {
             undo_memory_limit: 32 * 1024 * 1024,
             #[cfg(feature = "mmdb-prototype")]
             mmdb_transaction_memory_limit: 32 * 1024 * 1024,
+            #[cfg(feature = "mmdb-prototype")]
+            mmdb_sst_mmap_capacity: 0,
             write_wait: crate::WriteWait::Wait,
         }
     }
@@ -68,6 +73,9 @@ impl Default for DatabaseOptions {
 pub struct StorageStats {
     pub native_cache_bytes: u64,
     pub logical_cache_bytes: u64,
+    pub mapped_sst_bytes: u64,
+    pub mapping_capacity_fallbacks: u64,
+    pub mapping_failures: u64,
     pub memtable_bytes: u64,
     pub immutable_memtables: usize,
     pub compaction_pending: bool,

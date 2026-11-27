@@ -25,3 +25,7 @@ tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+# Local experimental branch only; the main repository remains on crates.io.
+[patch.crates-io]
+mmdb = { path = "../mmdb-mqldb-mapped-experiment" }
