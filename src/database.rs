@@ -73,6 +73,11 @@ impl Database {
         self.0.admission.stats()
     }
 
+    /// Inspect native cache and background-maintenance gauges for this handle.
+    pub fn storage_stats(&self) -> Result<crate::StorageStats> {
+        self.0.store.storage_stats()
+    }
+
     /// Verify logical catalog, row, primary key, secondary index and constraint consistency.
     pub fn check_integrity(&self) -> Result<IntegrityReport> {
         let mut tx = self.begin(Mode::ReadOnly, WriteWait::NoWait, None, None)?;

@@ -166,6 +166,18 @@ impl Store {
         self.inner.read().unwrap().is_some()
     }
 
+    pub(crate) fn storage_stats(&self) -> Result<crate::StorageStats> {
+        let guard = self.inner.read().unwrap();
+        let db = &guard.as_ref().ok_or_else(closed)?.native;
+        let stats = db.cache_stats();
+        Ok(crate::StorageStats {
+            native_cache_bytes: stats.used_bytes() as u64,
+            cache_read_hits: stats.read_hits(),
+            cache_read_misses: stats.read_misses(),
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn file_size(&self) -> Result<u64> {
         let guard = self.inner.read().unwrap();
         let opened = guard.as_ref().ok_or_else(closed)?;

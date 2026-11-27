@@ -896,6 +896,35 @@ impl Store {
         self.opened.read().unwrap().is_some()
     }
 
+    pub(crate) fn storage_stats(&self) -> Result<crate::StorageStats> {
+        let guard = self.opened.read().unwrap();
+        let core = &guard.as_ref().ok_or_else(closed)?.core;
+        let db = &core.db;
+        let mem = db.memory_usage();
+        let cache = db.block_cache_pool().usage();
+        let property = |name| {
+            db.get_property(name)
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        Ok(crate::StorageStats {
+            native_cache_bytes: cache
+                .segmented_weighted_bytes
+                .saturating_add(cache.overflow_weighted_bytes)
+                .saturating_add(mem.l0_pin_bytes),
+            logical_cache_bytes: core.cache.charged_bytes(),
+            memtable_bytes: (mem.active_memtable_bytes as u64)
+                .saturating_add(mem.immutable_memtable_bytes as u64),
+            immutable_memtables: mem.immutable_memtable_count,
+            compaction_pending: property("compaction-pending") == Some(1),
+            cache_read_hits: property("stats.block_cache_hits").unwrap_or_default(),
+            cache_read_misses: property("stats.block_cache_misses").unwrap_or_default(),
+            bytes_written: property("stats.bytes_written"),
+            compaction_bytes_written: property("stats.compaction_bytes_written"),
+            compactions_completed: property("stats.compactions_completed"),
+            flushes_completed: property("stats.flushes_completed"),
+        })
+    }
+
     pub(crate) fn close(&self) -> Result<()> {
         let mut guard = self.opened.write().unwrap();
         let mut opened = guard.take().ok_or_else(closed)?;

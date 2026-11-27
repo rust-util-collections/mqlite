@@ -61,5 +61,23 @@ impl Default for DatabaseOptions {
     }
 }
 
+/// Backend-reported resource gauges and cumulative counters. These do not
+/// include every allocation or replace process-level memory measurement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StorageStats {
+    pub native_cache_bytes: u64,
+    pub logical_cache_bytes: u64,
+    pub memtable_bytes: u64,
+    pub immutable_memtables: usize,
+    pub compaction_pending: bool,
+    pub cache_read_hits: u64,
+    pub cache_read_misses: u64,
+    pub bytes_written: Option<u64>,
+    pub compaction_bytes_written: Option<u64>,
+    pub compactions_completed: Option<u64>,
+    pub flushes_completed: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests;

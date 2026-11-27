@@ -80,6 +80,14 @@ impl Store {
         }
     }
 
+    pub(crate) fn storage_stats(&self) -> Result<crate::StorageStats> {
+        match self {
+            Self::Redb(store) => store.storage_stats(),
+            #[cfg(feature = "mmdb-prototype")]
+            Self::Mmdb(store) => store.storage_stats(),
+        }
+    }
+
     pub(crate) fn checkpoint(&self) -> Result<()> {
         match self {
             Self::Redb(_) => Ok(()), // Immediate commits have no WAL backlog to flush.

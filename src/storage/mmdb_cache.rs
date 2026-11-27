@@ -93,6 +93,18 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             shard.bytes -= entry.charge;
         }
     }
+
+    fn charged_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|shard| {
+                shard
+                    .read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .bytes as u64
+            })
+            .sum()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -233,6 +245,12 @@ impl ReadCache {
 
     pub(super) fn current(&self, epoch: u64) -> bool {
         self.epoch.load(Ordering::Acquire) == epoch
+    }
+
+    pub(super) fn charged_bytes(&self) -> u64 {
+        self.points
+            .charged_bytes()
+            .saturating_add(self.ranges.charged_bytes())
     }
 
     pub(super) fn point(&self, epoch: u64, key: &[u8]) -> Option<Arc<[u8]>> {
