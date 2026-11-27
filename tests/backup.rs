@@ -153,3 +153,61 @@ fn maintenance_timeout_leaves_source_online_and_admitted_work_can_finish() -> Re
     assert_eq!(db.check_integrity()?.rows, 1);
     Ok(())
 }
+
+#[test]
+fn copy_failure_after_native_close_restores_source_availability()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source_path = dir.path().join("source");
+    let options = support::options();
+    let db = Database::create_new(&source_path, options.clone())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE task(id INTEGER PRIMARY KEY, title TEXT)", &[])?;
+    connection.execute("CREATE INDEX task_title ON task(title)", &[])?;
+    connection.execute("INSERT INTO task VALUES(1, 'confirmed')", &[])?;
+    drop(connection);
+
+    let old_backup = dir.path().join("old-backup");
+    db.backup(&old_backup)?;
+    let original_manifest = std::fs::read(old_backup.join("manifest.txt"))?;
+
+    // The destination is known to be unusable even after closing the native
+    // source. This exercises the post-close error path, not an admission error.
+    let blocker = dir.path().join("not-a-directory");
+    std::fs::write(&blocker, b"keep this file")?;
+    let destination = blocker.join("backup");
+    let error = db.backup(&destination).unwrap_err();
+    assert_eq!(error.publication, BackupPublication::NotPublished);
+    assert!(error.source_available);
+    assert!(error.operation_error().is_some());
+    assert_eq!(std::fs::read(blocker)?, b"keep this file");
+    assert_eq!(
+        std::fs::read(old_backup.join("manifest.txt"))?,
+        original_manifest
+    );
+    assert!(!destination.exists());
+
+    // The original handle, including native registration and fresh read
+    // snapshots, must work without an application-side reopen.
+    let mut connection = db.connect()?;
+    assert_eq!(
+        connection
+            .query_optional("SELECT title FROM task WHERE id=1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text("confirmed".into())]
+    );
+    connection.execute("INSERT INTO task VALUES(2, 'after failure')", &[])?;
+    drop(connection);
+    let backup = dir.path().join("new-backup");
+    db.backup(&backup)?;
+    let restored = Database::restore(&backup, &dir.path().join("restored"), options.clone())?;
+    let report = restored.check_integrity()?;
+    assert_eq!((report.rows, report.index_entries), (2, 2));
+    restored.close()?;
+    let previous = Database::restore(&old_backup, &dir.path().join("previous"), options)?;
+    assert_eq!(previous.check_integrity()?.rows, 1);
+    previous.close()?;
+    db.close()?;
+    Ok(())
+}

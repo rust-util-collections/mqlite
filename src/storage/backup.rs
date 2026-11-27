@@ -97,6 +97,44 @@ impl ColdResult {
 const DATA_FILE: &str = "database.mqldb";
 const MANIFEST: &str = "manifest.txt";
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackupTestPhase {
+    BeforePublication,
+    AfterPublication,
+}
+
+#[cfg(test)]
+type BackupPhaseHook = (BackupTestPhase, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    static BACKUP_PHASE_HOOK: std::cell::RefCell<Option<BackupPhaseHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn on_backup_phase(phase: BackupTestPhase, hook: impl FnOnce() + 'static) {
+    BACKUP_PHASE_HOOK.with(|slot| {
+        assert!(slot.borrow_mut().replace((phase, Box::new(hook))).is_none());
+    });
+}
+
+#[cfg(test)]
+fn backup_test_phase(phase: BackupTestPhase) {
+    let hook = BACKUP_PHASE_HOOK.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(wanted, _)| *wanted == phase) {
+            slot.take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Fingerprint {
     length: u64,
@@ -269,8 +307,12 @@ pub(crate) fn backup_file(source: &Path, target: &Path) -> (Publication, Result<
             .map_err(Error::io)?;
         manifest.sync_all().map_err(Error::io)?;
         sync_dir(temp.path())?;
+        #[cfg(test)]
+        backup_test_phase(BackupTestPhase::BeforePublication);
         publish_directory(temp.path(), target)?;
         published = Publication::Unknown;
+        #[cfg(test)]
+        backup_test_phase(BackupTestPhase::AfterPublication);
         sync_dir(parent(target))?;
         published = Publication::Published;
         Ok(())
@@ -485,8 +527,12 @@ mod directory {
             sync_dir(&data)?;
             write_manifest(&temp.path().join(MANIFEST), &manifest)?;
             sync_dir(temp.path())?;
+            #[cfg(test)]
+            backup_test_phase(BackupTestPhase::BeforePublication);
             publish_directory(temp.path(), target)?;
             publication = Publication::Unknown;
+            #[cfg(test)]
+            backup_test_phase(BackupTestPhase::AfterPublication);
             sync_dir(parent(target))?;
             publication = Publication::Published;
             Ok(())

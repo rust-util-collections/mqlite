@@ -103,19 +103,40 @@ fn migration(
     let body_end = stale_allocator.len() - 32;
     let checksum = Sha256::digest(&stale_allocator[..body_end]);
     stale_allocator[body_end..].copy_from_slice(&checksum);
-    for (suffix, broken) in [
-        ("bad-digest", {
-            let mut data = bytes.clone();
-            *data.last_mut().unwrap() ^= 1;
-            data
-        }),
-        ("truncated", bytes[..bytes.len() - 5].to_vec()),
-        ("trailing", {
-            let mut data = bytes.clone();
-            data.push(0);
-            data
-        }),
-        ("allocator", stale_allocator),
+    let mut future_version = bytes.clone();
+    future_version[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+    let checksum = Sha256::digest(&future_version[..body_end]);
+    future_version[body_end..].copy_from_slice(&checksum);
+    for (suffix, broken, expected) in [
+        (
+            "bad-digest",
+            {
+                let mut data = bytes.clone();
+                *data.last_mut().unwrap() ^= 1;
+                data
+            },
+            ErrorKind::Corrupt,
+        ),
+        (
+            "truncated",
+            bytes[..bytes.len() - 5].to_vec(),
+            ErrorKind::Corrupt,
+        ),
+        (
+            "trailing",
+            {
+                let mut data = bytes.clone();
+                data.push(0);
+                data
+            },
+            ErrorKind::Corrupt,
+        ),
+        ("allocator", stale_allocator, ErrorKind::Corrupt),
+        (
+            "future-format",
+            future_version,
+            ErrorKind::UnsupportedFormat,
+        ),
     ] {
         let bad = dir.path().join(suffix);
         std::fs::write(&bad, broken)?;
@@ -124,7 +145,7 @@ fn migration(
             Database::import_logical(&bad, &unpublished, target_options.clone())
                 .unwrap_err()
                 .kind(),
-            ErrorKind::Corrupt
+            expected
         );
         assert!(!unpublished.exists());
     }

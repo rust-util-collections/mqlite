@@ -8,9 +8,9 @@ On the Linux x86_64 development host with redb 5.0.0, optional MMDB 6.0.5, and t
 
 | Command or configuration | Result |
 |---|---:|
-| `cargo test --locked --offline` | 71 passed, one PostgreSQL test excluded by its explicit external-process flag |
-| `cargo test --locked --offline --all-features` | 93 passed, one external-process test excluded |
-| `MQLDB_TEST_BACKEND=mmdb cargo test --locked --offline --all-features` | 93 passed, one external-process test excluded |
+| `cargo test --locked --offline` | 75 passed, one PostgreSQL test excluded by its explicit external-process flag |
+| `cargo test --locked --offline --all-features` | 97 passed, one external-process test excluded |
+| `MQLDB_TEST_BACKEND=mmdb cargo test --locked --offline --all-features` | 97 passed, one external-process test excluded |
 | PostgreSQL 18.1 differential test, explicitly run with redb | Passed |
 | PostgreSQL 18.1 differential test, explicitly run with MMDB | Passed |
 | `cargo clippy --locked --offline --all-targets --all-features -- -D warnings` | Passed |
@@ -33,6 +33,8 @@ These counts include unit, integration and rustdoc tests. Backend-specific nativ
 | Commit worker panic with a pending request | No separate coordinator thread | Deterministic poisoned-queue test; all callers complete and close attempts native cleanup |
 | Process terminated before commit or after commit before receipt | Actual child termination with an external confirmed receipt, repeated reopen | Same recovery test with MMDB selected |
 | Verified cold backup, corrupt backup rejection, restore and continued writing | Actual tests, including archived physical format | Actual directory backup and restore tests |
+| Destination failure after a successful native close; interruption before and after backup publication | Actual failed-destination test and subprocess termination at the two publication boundaries; the last complete backup and source remain readable | Same tests with the selected directory backend and native publication path |
+| Future physical or logical format, unknown required feature flags | Test-owned native metadata and a checksum-consistent future transfer stream; rejected repeatedly without rewriting the metadata or publishing the target | Same future physical metadata cases and cross-engine logical transfers |
 | Versioned logical format and cross-engine migration | Real archived redb image, verified logical export and import | Bidirectional migration with byte-identical re-export, bounded offline batches and reconstructed indexes |
 | Physical power loss or device write-cache failure | Not tested on physical hardware | Not tested on physical hardware |
 
