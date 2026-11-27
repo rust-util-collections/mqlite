@@ -34,6 +34,8 @@ pub(crate) struct TxnView {
     savepoints: Savepoints,
     statement_limit: usize,
     undo_limit: usize,
+    #[cfg(test)]
+    undo_replay_fail_after: Option<usize>,
 }
 
 impl TxnView {
@@ -81,12 +83,20 @@ impl TxnView {
             savepoints: Savepoints::default(),
             statement_limit,
             undo_limit,
+            #[cfg(test)]
+            undo_replay_fail_after: None,
         })
     }
 
     pub(crate) fn catalog_changed(&mut self) {
         self.changed_catalog = true;
         self.catalog_generation = None;
+    }
+
+    pub(crate) fn mark_ddl(&mut self) {
+        if let Some(permit) = &mut self.permit {
+            permit.mark_ddl();
+        }
     }
 
     pub(crate) fn cacheable_catalog_version(&self) -> Option<u64> {
@@ -254,6 +264,14 @@ impl TxnView {
         let pos = self.savepoints.position(name)?;
         while let Some(images) = self.savepoints.pop_undo_frame(pos) {
             for image in images.into_iter().rev() {
+                #[cfg(test)]
+                if let Some(remaining) = &mut self.undo_replay_fail_after {
+                    if *remaining == 0 {
+                        let error = Error::new(ErrorKind::Storage, "injected undo replay failure");
+                        return Err(self.abandon(error));
+                    }
+                    *remaining -= 1;
+                }
                 let native = self.native()?;
                 let result = match image.value {
                     Some(value) => native.put(image.table, &image.key, &value),
@@ -267,6 +285,11 @@ impl TxnView {
         self.catalog_changed();
         self.failed = false;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_undo_replay_failure_after(&mut self, successful_edits: usize) {
+        self.undo_replay_fail_after = Some(successful_edits);
     }
 
     fn abandon(&mut self, error: Error) -> Error {

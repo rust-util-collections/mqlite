@@ -31,6 +31,92 @@ fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqldb::Result<()> {
+    use mqldb::{ErrorKind, Mode};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
+    connection.execute("INSERT INTO t VALUES(1,2),(2,0)", &[])?;
+    let change = "UPDATE t SET n=9 WHERE id=1";
+    let returning = "UPDATE t SET n=9 WHERE id=1 RETURNING n";
+    assert_eq!(
+        connection.query(change, &[]).err().unwrap().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        connection.execute(returning, &[]).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        connection
+            .query_optional(returning, &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        connection
+            .query_optional("SELECT n FROM t WHERE id=1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(2))
+    );
+    assert_eq!(
+        connection
+            .query_optional("SELECT id FROM t", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Cardinality
+    );
+    assert_eq!(db.stats().active_readers, 0);
+
+    {
+        let mut cursor = connection.query("SELECT 10/n FROM t ORDER BY id", &[])?;
+        assert_eq!(cursor.next()?.unwrap().get(0), Some(ValueRef::Integer(5)));
+        assert_eq!(cursor.next().unwrap_err().kind(), ErrorKind::DivisionByZero);
+        assert!(cursor.next()?.is_none());
+    }
+    assert_eq!(db.stats().active_readers, 0);
+    let mut tx = connection.transaction(Mode::ReadWrite)?;
+    tx.execute("SAVEPOINT s", &[])?;
+    {
+        let mut cursor = tx.query("SELECT 10/n FROM t ORDER BY id", &[])?;
+        assert_eq!(cursor.next()?.unwrap().get(0), Some(ValueRef::Integer(5)));
+        assert_eq!(cursor.next().unwrap_err().kind(), ErrorKind::DivisionByZero);
+    }
+    assert_eq!(
+        tx.execute(change, &[]).unwrap_err().kind(),
+        ErrorKind::FailedTransaction
+    );
+    assert_eq!(
+        tx.execute("SELECT id FROM t", &[]).unwrap_err().kind(),
+        ErrorKind::FailedTransaction
+    );
+    assert_eq!(
+        tx.query_optional("SELECT id FROM t WHERE id=$1", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::FailedTransaction
+    );
+    assert_eq!(
+        tx.execute("RELEASE s", &[]).unwrap_err().kind(),
+        ErrorKind::FailedTransaction
+    );
+    tx.execute("ROLLBACK TO s", &[])?;
+    tx.execute(change, &[])?;
+    tx.commit()?;
+    assert_eq!(
+        connection
+            .query_optional("SELECT n FROM t WHERE id=1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(9))
+    );
+    Ok(())
+}
+
+#[test]
 fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqldb::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
@@ -437,6 +523,99 @@ fn joins_and_grouping_match_their_relational_results() -> mqldb::Result<()> {
 }
 
 #[test]
+fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqldb::Result<()> {
+    use mqldb::ErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
+    connection.execute("INSERT INTO t VALUES(1,7),(2,7),(3,9)", &[])?;
+    let expected = vec![
+        vec![Value::Integer(7), Value::BigInt(2)],
+        vec![Value::Integer(9), Value::BigInt(1)],
+    ];
+    assert_eq!(
+        all(
+            &mut connection,
+            "SELECT n,COUNT(*) FROM t GROUP BY 1 ORDER BY (1)",
+            &[]
+        )?,
+        expected
+    );
+    assert_eq!(
+        all(
+            &mut connection,
+            "SELECT n AS group_key,COUNT(*) FROM t GROUP BY group_key ORDER BY group_key",
+            &[]
+        )?,
+        expected
+    );
+    // GROUP BY resolves an input column before a same-named output alias.
+    assert_eq!(
+        connection
+            .query_optional("SELECT n AS id,COUNT(*) FROM t GROUP BY id", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Grouping
+    );
+    assert_eq!(
+        connection
+            .query_optional("SELECT COUNT(*) FROM t GROUP BY 1", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Grouping
+    );
+    for sql in [
+        "SELECT id FROM t ORDER BY 0",
+        "SELECT id FROM t ORDER BY -1",
+        "SELECT COUNT(*) FROM t GROUP BY -1",
+    ] {
+        assert_eq!(
+            connection.query_optional(sql, &[]).unwrap_err().kind(),
+            ErrorKind::InvalidColumnReference
+        );
+    }
+    let row = connection.query_optional("SELECT '-9223372036854775808'::BIGINT % '-1'::BIGINT, 'tr'::BOOLEAN, 'of'::BOOLEAN, 1::INTEGER::BIGINT", &[])?.unwrap();
+    assert_eq!(
+        row.values(),
+        &[
+            Value::BigInt(0),
+            Value::Boolean(true),
+            Value::Boolean(false),
+            Value::BigInt(1)
+        ]
+    );
+    for sql in [
+        "SELECT '2147483648'::INTEGER",
+        "SELECT '-9223372036854775809'::BIGINT",
+        "SELECT 3000000000::BIGINT::INTEGER",
+        "SELECT '-9223372036854775808'::BIGINT / '-1'::BIGINT",
+    ] {
+        assert_eq!(
+            connection.query_optional(sql, &[]).unwrap_err().kind(),
+            ErrorKind::NumericOverflow
+        );
+    }
+    for sql in ["SELECT 'bad'::INTEGER", "SELECT 'o'::BOOLEAN"] {
+        assert_eq!(
+            connection.query_optional(sql, &[]).unwrap_err().kind(),
+            ErrorKind::InvalidTextRepresentation
+        );
+    }
+    // Negative limits are checked against the evaluated integer, including
+    // parameters, before scanning any rows.
+    assert_eq!(
+        connection
+            .query("SELECT id FROM t LIMIT $1", &[ValueRef::Integer(-1)])
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::InvalidParameter
+    );
+    Ok(())
+}
+
+#[test]
 fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mqldb::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
@@ -474,5 +653,58 @@ fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mq
             .values(),
         &[Value::BigInt(55)]
     );
+    Ok(())
+}
+
+#[test]
+fn prepared_lookup_cannot_reuse_private_catalog_bindings_across_savepoint_rollback()
+-> mqldb::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT)", &[])?;
+    connection.execute("INSERT INTO item VALUES(1,'committed')", &[])?;
+    let query = connection.prepare("SELECT value FROM item WHERE id=$1")?;
+    let args = [ValueRef::Integer(1)];
+    assert_eq!(
+        connection.query_optional(&query, &args)?.unwrap().get(0),
+        Some(ValueRef::Text("committed"))
+    );
+    let mut tx = connection.transaction(mqldb::Mode::ReadWrite)?;
+    tx.execute("SAVEPOINT original", &[])?;
+    tx.execute("DROP TABLE item", &[])?;
+    tx.execute(
+        "CREATE TABLE item(value BIGINT,id INTEGER PRIMARY KEY)",
+        &[],
+    )?;
+    tx.execute("INSERT INTO item VALUES(55,1)", &[])?;
+    assert_eq!(
+        tx.query_optional(&query, &args)?.unwrap().get(0),
+        Some(ValueRef::BigInt(55))
+    );
+    tx.execute("ROLLBACK TO original", &[])?;
+    assert_eq!(
+        tx.query_optional(&query, &args)?.unwrap().get(0),
+        Some(ValueRef::Text("committed"))
+    );
+    // Savepoint rollback can reuse the private allocator/generation numbers.
+    // A second new layout must never hit the first unpublished plan.
+    tx.execute("DROP TABLE item", &[])?;
+    tx.execute(
+        "CREATE TABLE item(id INTEGER PRIMARY KEY, ignored INTEGER, value BOOLEAN)",
+        &[],
+    )?;
+    tx.execute("INSERT INTO item VALUES(1,7,TRUE)", &[])?;
+    assert_eq!(
+        tx.query_optional(&query, &args)?.unwrap().get(0),
+        Some(ValueRef::Boolean(true))
+    );
+    tx.execute("ROLLBACK TO original", &[])?;
+    tx.commit()?;
+    assert_eq!(
+        connection.query_optional(&query, &args)?.unwrap().get(0),
+        Some(ValueRef::Text("committed"))
+    );
+    assert_eq!(db.check_integrity()?.rows, 1);
     Ok(())
 }

@@ -236,6 +236,122 @@ fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqldb::Result<()
 }
 
 #[test]
+fn public_writer_queue_preserves_fifo_across_cancellation_and_expiry() -> mqldb::Result<()> {
+    use mqldb::{CancellationToken, Completion, ErrorKind, WriteWait};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    // FIFO writer admission is the redb contract; MMDB's optimistic mode has
+    // a separate serializable conflict/group-commit acceptance suite.
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut owner = db.connect()?;
+    owner.execute(
+        "CREATE TABLE granted(id INTEGER PRIMARY KEY, position BIGINT NOT NULL)",
+        &[],
+    )?;
+    let mut held = owner.transaction(Mode::ReadWrite)?;
+    held.execute("INSERT INTO granted VALUES(0,0)", &[])?;
+
+    let cancel = CancellationToken::default();
+    let mut workers = Vec::new();
+    let wait_for = |count: usize| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while db.stats().pending_writers != count {
+            assert!(Instant::now() < until, "writer queue did not reach {count}");
+            thread::yield_now();
+        }
+    };
+    for id in 1..=8 {
+        let db = db.clone();
+        let token = cancel.clone();
+        workers.push((
+            id,
+            thread::spawn(move || -> mqldb::Result<()> {
+                let mut connection = db.connect()?;
+                if id == 2 {
+                    connection.set_write_cancellation(Some(token));
+                }
+                // Bound all test waits, so a queue failure is a bounded test
+                // failure rather than an indefinitely blocked test process.
+                connection.set_write_wait(WriteWait::Timeout(Duration::from_secs(if id == 5 {
+                    2
+                } else {
+                    15
+                })));
+                connection.with_transaction(Mode::ReadWrite, |tx| {
+                    let count = tx
+                        .query_optional("SELECT COUNT(*) FROM granted", &[])?
+                        .unwrap();
+                    let Some(ValueRef::BigInt(position)) = count.get(0) else {
+                        panic!("expected count")
+                    };
+                    tx.execute(
+                        "INSERT INTO granted VALUES($1,$2)",
+                        &[ValueRef::Integer(id), ValueRef::BigInt(position)],
+                    )?;
+                    Ok(())
+                })
+            }),
+        ));
+        wait_for(id as usize);
+    }
+
+    let mut reader = db.connect()?;
+    reader.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY", &[])?;
+    assert_eq!(reader.last_completion(), Some(Completion::Begin));
+    assert_eq!(
+        reader
+            .query_optional("SELECT COUNT(*) FROM granted", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::BigInt(0))
+    );
+    reader.execute("COMMIT", &[])?;
+    assert_eq!(reader.last_completion(), Some(Completion::Commit));
+    reader.set_write_wait(WriteWait::NoWait);
+    let mut calls = 0;
+    let error = reader
+        .with_transaction(Mode::ReadWrite, |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Busy);
+    assert_eq!(calls, 0);
+    assert_eq!(reader.last_completion(), None);
+    cancel.cancel();
+    wait_for(6);
+    held.commit()?;
+
+    for (id, worker) in workers {
+        let result = worker.join().unwrap();
+        match id {
+            2 => assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled),
+            5 => assert_eq!(result.unwrap_err().kind(), ErrorKind::Busy),
+            _ => result?,
+        }
+    }
+    let mut rows = reader.query("SELECT id,position FROM granted ORDER BY position", &[])?;
+    for (position, id) in [0, 1, 3, 4, 6, 7, 8].into_iter().enumerate() {
+        let row = rows.next()?.unwrap();
+        assert_eq!(row.get(0), Some(ValueRef::Integer(id)));
+        assert_eq!(row.get(1), Some(ValueRef::BigInt(position as i64)));
+    }
+    assert!(rows.next()?.is_none());
+    rows.close()?;
+    let stats = db.stats();
+    assert_eq!(stats.pending_writers, 0);
+    assert_eq!(stats.active_writers, 0);
+    assert_eq!(stats.cancelled_writers, 1);
+    assert_eq!(stats.rejected_writers, 2);
+    assert_eq!(db.check_integrity()?.rows, 7);
+    Ok(())
+}
+
+#[test]
 fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
     use mqldb::Value;
     use std::sync::{Arc, Barrier};
@@ -462,5 +578,10 @@ fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqldb:
     assert!(cursor.next()?.is_none());
     assert_eq!(db.stats().active_readers, 0);
     cursor.close()?;
+    let mut cursor = reader.query("SELECT id FROM t", &[])?;
+    assert_eq!(db.stats().active_readers, 1);
+    assert!(cursor.next()?.is_some());
+    drop(cursor);
+    assert_eq!(db.stats().active_readers, 0);
     Ok(())
 }

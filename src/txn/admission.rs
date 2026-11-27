@@ -127,6 +127,12 @@ pub struct DatabaseStats {
     pub writer_cancelled_waits: DurationHistogram,
     pub writer_hold_times: DurationHistogram,
     pub writer_commit_times: DurationHistogram,
+    /// Released writers that executed at least one bound DDL statement.
+    pub ddl_writers: u64,
+    pub ddl_writer_hold: Duration,
+    pub ddl_writer_commit: Duration,
+    pub ddl_writer_hold_times: DurationHistogram,
+    pub ddl_writer_commit_times: DurationHistogram,
 }
 
 impl DatabaseStats {
@@ -139,9 +145,14 @@ impl DatabaseStats {
             _ => {}
         }
     }
-    fn record_hold(&mut self, duration: Duration) {
+    fn record_hold(&mut self, duration: Duration, ddl: bool) {
         self.writer_hold += duration;
         self.writer_hold_times.observe(duration);
+        if ddl {
+            self.ddl_writers += 1;
+            self.ddl_writer_hold += duration;
+            self.ddl_writer_hold_times.observe(duration);
+        }
     }
 }
 
@@ -302,16 +313,27 @@ pub(super) enum Permit {
         granted: Instant,
         finished: bool,
         started: bool,
+        ddl: bool,
     },
     Write {
         admission: Admission,
         granted: Instant,
         finished: bool,
         started: bool,
+        ddl: bool,
     },
 }
 
 impl Permit {
+    pub(super) fn mark_ddl(&mut self) {
+        match self {
+            Self::Write { ddl, .. } => *ddl = true,
+            #[cfg(feature = "mmdb-prototype")]
+            Self::Optimistic { ddl, .. } => *ddl = true,
+            _ => {}
+        }
+    }
+
     pub(super) fn started(&mut self) {
         match self {
             Self::Write { started, .. } => *started = true,
@@ -322,24 +344,30 @@ impl Permit {
     }
 
     pub(super) fn finish_write(&mut self, result: &Result<()>, commit: bool, duration: Duration) {
-        let (admission, finished) = match self {
+        let (admission, finished, ddl) = match self {
             Self::Write {
                 admission,
                 finished,
+                ddl,
                 ..
-            } => (admission, finished),
+            } => (admission, finished, *ddl),
             #[cfg(feature = "mmdb-prototype")]
             Self::Optimistic {
                 admission,
                 finished,
+                ddl,
                 ..
-            } => (admission, finished),
+            } => (admission, finished, *ddl),
             _ => return,
         };
         let mut state = admission.0.state.lock().unwrap();
         if commit {
             state.stats.writer_commit += duration;
             state.stats.writer_commit_times.observe(duration);
+            if ddl {
+                state.stats.ddl_writer_commit += duration;
+                state.stats.ddl_writer_commit_times.observe(duration);
+            }
         }
         match result {
             Ok(()) if commit => state.stats.committed_writes += 1,
@@ -379,10 +407,11 @@ impl Drop for Permit {
                 granted,
                 finished,
                 started,
+                ddl,
             } => {
                 let mut state = admission.0.state.lock().unwrap();
                 state.optimistic_writers.remove(ticket);
-                state.stats.record_hold(granted.elapsed());
+                state.stats.record_hold(granted.elapsed(), *ddl);
                 if *started && !*finished {
                     state.stats.rolled_back_writes += 1;
                 }
@@ -393,11 +422,12 @@ impl Drop for Permit {
                 granted,
                 finished,
                 started,
+                ddl,
             } => {
                 let mut state = admission.0.state.lock().unwrap();
                 state.writer = None;
                 state.prune_waiters();
-                state.stats.record_hold(granted.elapsed());
+                state.stats.record_hold(granted.elapsed(), *ddl);
                 if *started && !*finished {
                     // Covers ordinary guard drop, including rollback by native Drop.
                     state.stats.rolled_back_writes += 1;
@@ -530,6 +560,7 @@ impl Admission {
             granted,
             finished: false,
             started: false,
+            ddl: false,
         })
     }
 
@@ -630,6 +661,7 @@ impl Admission {
             granted,
             finished: false,
             started: false,
+            ddl: false,
         }
     }
 

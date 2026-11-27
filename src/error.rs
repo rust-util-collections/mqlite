@@ -46,6 +46,9 @@ pub enum ErrorKind {
     InvalidArgument,
     /// An application-level rejection, not a database or SQL failure.
     Application,
+    InvalidTextRepresentation,
+    Grouping,
+    InvalidColumnReference,
 }
 
 #[derive(Debug)]
@@ -152,10 +155,13 @@ impl Error {
             ErrorKind::InvalidState => "25000",
             ErrorKind::Syntax => "42601",
             ErrorKind::InvalidParameter => "22023",
+            ErrorKind::InvalidTextRepresentation => "22P02",
             ErrorKind::TypeMismatch => "42804",
+            ErrorKind::Grouping => "42803",
             ErrorKind::TableNotFound => "42P01",
             ErrorKind::ColumnNotFound => "42703",
             ErrorKind::AmbiguousColumn => "42702",
+            ErrorKind::InvalidColumnReference => "42P10",
             ErrorKind::DuplicateObject => "42710",
             ErrorKind::UniqueViolation => "23505",
             ErrorKind::NotNullViolation => "23502",

@@ -454,6 +454,92 @@ impl redb::StorageBackend for FaultBackend {
 }
 
 #[test]
+fn public_transaction_closure_is_not_replayed_after_native_commit_failure() -> crate::Result<()> {
+    use crate::{Database, ErrorKind, Mode, ValueRef};
+    use std::{
+        fs::OpenOptions,
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let fault = Arc::new(AtomicU8::new(0));
+    let store = Store::create_test_backend(
+        &path,
+        FaultBackend {
+            file: redb::backends::FileBackend::new(file),
+            fault: fault.clone(),
+        },
+        &Default::default(),
+    )?;
+    let db = Database::from_store(store, Default::default());
+    let mut connection = db.connect()?;
+    connection.execute(
+        "CREATE TABLE task(id INTEGER PRIMARY KEY, token TEXT UNIQUE)",
+        &[],
+    )?;
+    connection.execute(
+        "CREATE TABLE receipt(id INTEGER PRIMARY KEY, task_id INTEGER REFERENCES task(id))",
+        &[],
+    )?;
+    connection.execute("INSERT INTO task VALUES(1,'confirmed')", &[])?;
+    let mut calls = 0;
+    let error = connection
+        .with_transaction(Mode::ReadWrite, |tx| {
+            calls += 1;
+            tx.execute("UPDATE task SET token='uncertain' WHERE id=1", &[])?;
+            tx.execute("INSERT INTO receipt VALUES(1,1)", &[])?;
+            // The closure has completed its SQL work. Fail the actual native sync
+            // rather than synthesizing an error at the public API boundary.
+            fault.store(1, Ordering::Release);
+            Ok(())
+        })
+        .unwrap_err();
+    fault.store(0, Ordering::Release);
+    assert_eq!(calls, 1);
+    assert_eq!(error.kind(), ErrorKind::CommitUnknown);
+    assert_eq!(db.stats().unknown_commits, 1);
+    assert_eq!(connection.last_completion(), None);
+    assert_eq!(
+        connection
+            .execute("INSERT INTO task VALUES(2,'blocked')", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Storage
+    );
+    drop(connection);
+    let _ = db.close();
+    let db = Database::open(&path, Default::default())?;
+    let mut connection = db.connect()?;
+    let receipt = connection
+        .query_optional("SELECT id FROM receipt WHERE id=1", &[])?
+        .is_some();
+    let row = connection
+        .query_optional("SELECT token FROM task WHERE id=1", &[])?
+        .unwrap();
+    assert_eq!(
+        row.get(0),
+        Some(ValueRef::Text(if receipt {
+            "uncertain"
+        } else {
+            "confirmed"
+        }))
+    );
+    assert_eq!(db.check_integrity()?.rows, 1 + u64::from(receipt));
+    drop(connection);
+    db.close()
+}
+
+#[test]
 fn failure_during_native_commit_is_unknown_and_requires_reopening() -> crate::Result<()> {
     use crate::{
         ErrorKind, WriteWait,

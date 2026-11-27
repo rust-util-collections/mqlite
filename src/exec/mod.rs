@@ -35,6 +35,15 @@ pub(crate) fn execute(
     params: Params<'_>,
     txn: &mut TxnView,
 ) -> Result<(u64, StatementStats)> {
+    if matches!(
+        plan,
+        PhysicalPlan::Noop
+            | PhysicalPlan::CreateTable(_)
+            | PhysicalPlan::CreateIndex(..)
+            | PhysicalPlan::DropTables(_)
+    ) {
+        txn.mark_ddl();
+    }
     let mutation = mutate::run(plan, params, txn)?;
     Ok((mutation.affected, mutation.stats))
 }

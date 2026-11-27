@@ -141,6 +141,27 @@ mod postgres18 {
         Ok(())
     }
 
+    fn assert_query_error(
+        reference: &Reference,
+        connection: &mut Connection,
+        sql: &str,
+        state: &str,
+    ) -> Result<()> {
+        let pg = reference.sql(sql)?;
+        assert!(!pg.status.success(), "reference accepted {sql}");
+        assert!(
+            String::from_utf8_lossy(&pg.stderr).contains(&format!("{state}:")),
+            "reference: {}",
+            String::from_utf8_lossy(&pg.stderr)
+        );
+        assert_eq!(
+            connection.query_optional(sql, &[]).unwrap_err().sqlstate(),
+            Some(state),
+            "{sql}"
+        );
+        Ok(())
+    }
+
     fn render(value: ValueRef<'_>) -> String {
         match value {
             ValueRef::Null => "\\N".into(),
@@ -233,9 +254,22 @@ mod postgres18 {
                 "SELECT project_id, COUNT(*), COUNT(value), SUM(value) FROM tasks GROUP BY project_id ORDER BY project_id",
                 true,
             ),
+            (
+                "SELECT project_id, COUNT(*) FROM tasks GROUP BY 1 ORDER BY 1",
+                true,
+            ),
+            (
+                "SELECT project_id AS project, COUNT(*) FROM tasks GROUP BY project ORDER BY project",
+                true,
+            ),
+            ("SELECT id FROM tasks ORDER BY (1) DESC", true),
             ("SELECT COUNT(*), SUM(value) FROM tasks WHERE id=0", true),
             (
                 "SELECT NULL AND FALSE, NULL OR TRUE, NULL = NULL, '42'::INTEGER, -2147483648::BIGINT, 'a' || 'b'",
+                true,
+            ),
+            (
+                "SELECT '-9223372036854775808'::BIGINT % '-1'::BIGINT, 'tr'::BOOLEAN, 'of'::BOOLEAN",
                 true,
             ),
             ("SELECT id FROM tasks WHERE value BETWEEN 2 AND 9", false),
@@ -245,6 +279,17 @@ mod postgres18 {
             ),
         ] {
             compare(&reference, &mut conn, sql, ordered)?;
+        }
+        for (sql, state) in [
+            ("SELECT '2147483648'::INTEGER", "22003"),
+            ("SELECT '9223372036854775808'::BIGINT", "22003"),
+            ("SELECT 'not an integer'::INTEGER", "22P02"),
+            ("SELECT 'o'::BOOLEAN", "22P02"),
+            ("SELECT COUNT(*) FROM tasks GROUP BY 1", "42803"),
+            ("SELECT 1 AS n ORDER BY -1", "42P10"),
+            ("SELECT COUNT(*) FROM tasks GROUP BY -1", "42P10"),
+        ] {
+            assert_query_error(&reference, &mut conn, sql, state)?;
         }
         // A targeted conflict can skip a row that would also hit another
         // unique index. A conflict solely on a different index still fails.

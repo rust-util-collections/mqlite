@@ -47,7 +47,7 @@ impl Database {
         Ok(database)
     }
 
-    fn from_store(store: Store, options: DatabaseOptions) -> Self {
+    pub(crate) fn from_store(store: Store, options: DatabaseOptions) -> Self {
         Self(Arc::new(DatabaseInner {
             store,
             admission: Admission::default(),

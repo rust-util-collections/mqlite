@@ -408,17 +408,21 @@ fn bind_select(
         .as_ref()
         .map(|e| binder.predicate(e))
         .transpose()?;
+    // GROUP BY positions and output aliases refer to the projected expressions.
+    // Still bind an unqualified input column first when its name collides.
+    binder.allow_aggregates(true);
+    let projection = binder.project(&select.projection)?;
+    binder.allow_aggregates(false);
     let group = match &select.group_by {
         ast::GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => {
             expressions
                 .iter()
-                .map(|e| binder.bind(e))
+                .map(|e| group_expression(&mut binder, e, &projection))
                 .collect::<Result<Vec<_>>>()?
         }
         _ => return Err(Error::not_implemented("GROUP BY modifiers")),
     };
     binder.allow_aggregates(true);
-    let projection = binder.project(&select.projection)?;
     let having = select
         .having
         .as_ref()
@@ -455,7 +459,7 @@ fn bind_select(
         {
             if !grouped(expr, &group) {
                 return Err(Error::new(
-                    ErrorKind::TypeMismatch,
+                    ErrorKind::Grouping,
                     "column must appear in GROUP BY or an aggregate",
                 ));
             }
@@ -498,6 +502,89 @@ fn bind_select(
     })
 }
 
+fn group_expression(
+    binder: &mut Binder<'_>,
+    ast: &ast::Expr,
+    projection: &[Projection],
+) -> Result<Expr> {
+    let expression = if let Some(position) = projection_position(ast) {
+        projected_position(projection, position, "GROUP BY")?
+    } else if let ast::Expr::Identifier(identifier) = ast {
+        match binder.bind(ast) {
+            Ok(expression) => expression,
+            Err(error) if error.kind() == ErrorKind::ColumnNotFound => {
+                let name = sql::identifier(identifier);
+                let mut matches = projection.iter().filter(|item| item.name == name);
+                let found = matches.next().ok_or(error)?;
+                if matches.any(|other| other.expr != found.expr) {
+                    return Err(Error::new(
+                        ErrorKind::AmbiguousColumn,
+                        "GROUP BY projection is ambiguous",
+                    ));
+                }
+                found.expr.clone()
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        binder.bind(ast)?
+    };
+    fn has_aggregate(expr: &Expr) -> bool {
+        use crate::expr::ExprKind;
+        match &expr.kind {
+            ExprKind::Aggregate(_) => true,
+            ExprKind::Unary(_, child) | ExprKind::Cast(child, _) | ExprKind::Is(_, _, child) => {
+                has_aggregate(child)
+            }
+            ExprKind::Binary(_, left, right) => has_aggregate(left) || has_aggregate(right),
+            _ => false,
+        }
+    }
+    if has_aggregate(&expression) {
+        return Err(Error::new(
+            ErrorKind::Grouping,
+            "aggregate cannot be a GROUP BY key",
+        ));
+    }
+    Ok(expression)
+}
+
+fn projection_position(ast: &ast::Expr) -> Option<i64> {
+    match ast {
+        ast::Expr::Value(value) => match &value.value {
+            ast::Value::Number(number, _) => number.parse().ok(),
+            _ => None,
+        },
+        ast::Expr::Nested(child) => projection_position(child),
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr,
+        } => {
+            if let ast::Expr::Value(value) = expr.as_ref()
+                && let ast::Value::Number(number, _) = &value.value
+            {
+                return format!("-{number}").parse().ok();
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn projected_position(projection: &[Projection], position: i64, clause: &str) -> Result<Expr> {
+    usize::try_from(position)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| projection.get(i))
+        .map(|item| item.expr.clone())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidColumnReference,
+                format!("{clause} position is out of range"),
+            )
+        })
+}
+
 fn order_expression(
     binder: &mut Binder<'_>,
     ast: &ast::Expr,
@@ -516,20 +603,8 @@ fn order_expression(
             return Ok(found.expr.clone());
         }
     }
-    if let ast::Expr::Value(value) = ast
-        && let ast::Value::Number(number, _) = &value.value
-        && let Ok(index) = number.parse::<usize>()
-    {
-        return index
-            .checked_sub(1)
-            .and_then(|i| projection.get(i))
-            .map(|p| p.expr.clone())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidParameter,
-                    "ORDER BY position is out of range",
-                )
-            });
+    if let Some(position) = projection_position(ast) {
+        return projected_position(projection, position, "ORDER BY");
     }
     binder.bind(ast)
 }

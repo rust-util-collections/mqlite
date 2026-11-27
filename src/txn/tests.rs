@@ -160,6 +160,39 @@ fn fatal_fault_wakes_waiters_and_prevents_future_admission() {
 }
 
 #[test]
+fn recoverable_native_open_failure_returns_the_admission_slot() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create_new(&dir.path().join("db"), &Default::default())?;
+    let admission = Admission::default();
+    // The raw native holder is only reachable in this internal test. A normal
+    // application cannot acquire it outside the shared admission protocol.
+    let native_holder = store.begin_write()?;
+    let begin = || {
+        TxnView::begin(
+            &store,
+            &admission,
+            Mode::ReadWrite,
+            WriteWait::NoWait,
+            None,
+            (4096, 4096),
+            None,
+        )
+    };
+    assert_eq!(begin().unwrap_err().kind(), ErrorKind::Busy);
+    let stats = admission.stats();
+    assert_eq!(stats.active_writers, 0);
+    assert_eq!(stats.committed_writes, 0);
+    assert_eq!(stats.rolled_back_writes, 0);
+    assert_eq!(stats.writer_hold_times.observations(), 1);
+    native_holder.rollback()?;
+    let mut tx = begin()?;
+    tx.put(PhysicalTable::Rows, b"next", b"value")?;
+    tx.commit()?;
+    assert_eq!(admission.stats().committed_writes, 1);
+    store.close()
+}
+
+#[test]
 fn a_read_lease_keeps_lifecycle_registration_until_it_is_released() {
     let admission = Admission::default();
     let connection = admission.register_connection().unwrap();

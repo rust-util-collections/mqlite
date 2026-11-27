@@ -53,6 +53,8 @@ Maintenance stops new admissions and wakes waiters before draining granted trans
 
 `DatabaseStats` includes bounded cumulative timing histograms for admission success, Busy rejection, cancellation, granted-writer hold and commit attempts. The histograms preserve exact event counts in inclusive base-two nanosecond buckets and expose quantile upper bounds independently of the exact cumulative durations. Snapshot metrics before and after a completed measurement window to obtain the window's distribution. The performance harness retains these histograms; they do not replace exact end-to-end business-request latency.
 
+Writers executing at least one bound DDL statement are also counted separately by `ddl_writers`, `ddl_writer_hold`, `ddl_writer_commit`, and their matching duration histograms. These are transaction metrics, not a sum of individual DDL statement times. They include the entire granted hold duration of a writer that executes DDL, including rolled-back DDL, and count a commit attempt only when the native commit is attempted. Ordinary data-only transactions do not change the DDL subset. This provides an application-visible indication of schema-change occupancy without changing writer admission or durability.
+
 ## Session state and result delivery
 
 ```mermaid
@@ -102,6 +104,8 @@ Each frame stores its name, the ordered keys first modified in the frame, and th
 ## Delivery and acceptance
 
 M0 delivers the queue, native transaction guard, database lifecycle, and commit error mapping. Use barriers and a controlled clock for head cancellation, deadline/grant races, NoWait fairness, native open failure, and wakeup on storage shutdown. M1 exercises the same state machine through Rust and SQL and checks explicit and autocommit delivery. M2 exercises duplicate names, failure recovery, DDL undo, and budget exhaustion against physical tables. After rollback to a savepoint, read balances, events, and indexes inside that transaction and repeat the rollback. Observation by another reader tests isolation only. M3 reconciles confirmed, rolled-back, and unknown requests using external receipts and fault injection. Existing probes cover native snapshots, writer admission, and process termination. The SQL queue and statement rollback require engine-level tests. [Native transaction probe](../research/redb_probe.rs), [system acceptance](../design.md#8-implementation-and-acceptance)
+
+The public acceptance suite queues eight SQL writers in a known order while holding a native writer. It cancels one queued request, expires another, rejects an immediate closure without invoking it, and verifies the exact grant order from committed rows. A recoverable native `try_begin_write` failure releases the permit. An actual injected native commit sync error invokes the public transaction closure once, returns `CommitUnknown`, and reconciles all related rows after reopening. A test-only error after two successful undo edits demonstrates that a partially restored savepoint cannot commit. Additional tests verify prepared bindings across private DDL rollback and reuse of unpublished object IDs, early cursor release, and deferred cursor errors. See the [test guide](../../tests/README.md).
 
 ## Reusing committed read roots
 

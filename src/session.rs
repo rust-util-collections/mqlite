@@ -117,7 +117,7 @@ enum Resolved<'a> {
 }
 
 impl<'a> Resolved<'a> {
-    fn new(input: Input<'a>, identity: &ConnectionIdentity, params: Params<'_>) -> Result<Self> {
+    fn new(input: Input<'a>, identity: &ConnectionIdentity) -> Result<Self> {
         let statement = match input {
             Input::Sql(sql) => Self::Direct(Box::new(sql::parse(sql)?)),
             Input::Prepared(statement) => {
@@ -125,7 +125,6 @@ impl<'a> Resolved<'a> {
                 Self::Prepared(statement)
             }
         };
-        statement.parsed().check_parameters(params)?;
         Ok(statement)
     }
 
@@ -212,6 +211,8 @@ impl Connection {
     }
 
     pub fn transaction(&mut self, mode: Mode) -> Result<Transaction<'_>> {
+        self.last_completion = None;
+        self.last_stats = StatementStats::default();
         self.begin(mode)?;
         Ok(Transaction { connection: self })
     }
@@ -243,8 +244,7 @@ impl Connection {
     ) -> Result<u64> {
         self.last_completion = None;
         self.last_stats = StatementStats::default();
-        let statement = Resolved::new(input, &self.identity, args)
-            .map_err(|error| self.statement_error(error))?;
+        let statement = self.resolve(input, args)?;
         match statement.parsed().class() {
             StatementClass::Control(control) => {
                 let control = control.clone();
@@ -303,8 +303,7 @@ impl Connection {
     ) -> Result<Rows<'_>> {
         self.last_completion = None;
         self.last_stats = StatementStats::default();
-        let statement = Resolved::new(input, &self.identity, args)
-            .map_err(|error| self.statement_error(error))?;
+        let statement = self.resolve(input, args)?;
         let mode = match statement.parsed().class() {
             StatementClass::Data {
                 mode,
@@ -429,6 +428,7 @@ impl Connection {
     }
 
     fn end(&mut self, commit: bool, sql: bool) -> Result<()> {
+        self.last_completion = None;
         let txn = self
             .active
             .take()
@@ -461,6 +461,26 @@ impl Connection {
         } else {
             error
         }
+    }
+
+    fn resolve<'q>(&mut self, input: Input<'q>, args: Params<'_>) -> Result<Resolved<'q>> {
+        let statement =
+            Resolved::new(input, &self.identity).map_err(|error| self.statement_error(error))?;
+        // Once a statement has been classified, a failed transaction accepts
+        // only termination or rollback to a savepoint. Check this before
+        // ordinary parameter and execute/query entry validation.
+        if !matches!(
+            statement.parsed().class(),
+            StatementClass::Control(Control::Commit | Control::Rollback | Control::RollbackTo(_))
+        ) && let Some(txn) = &self.active
+        {
+            txn.check_active()?;
+        }
+        statement
+            .parsed()
+            .check_parameters(args)
+            .map_err(|error| self.statement_error(error))?;
+        Ok(statement)
     }
 }
 
@@ -636,6 +656,94 @@ impl Drop for Rows<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partially_replayed_savepoint_never_commits_after_a_storage_failure() -> Result<()> {
+        use crate::{Backend, DatabaseOptions, ValueRef};
+        let backends = [
+            Backend::Redb,
+            #[cfg(feature = "mmdb-prototype")]
+            Backend::MmdbPrototype,
+        ];
+        for backend in backends {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let options = DatabaseOptions {
+                backend,
+                ..Default::default()
+            };
+            let db = Database::create_new(&path, options.clone())?;
+            let mut connection = db.connect()?;
+            connection.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, token TEXT UNIQUE)",
+                &[],
+            )?;
+            connection.execute("INSERT INTO t VALUES(1,'original')", &[])?;
+            connection.execute("BEGIN", &[])?;
+            connection.execute("SAVEPOINT s", &[])?;
+            connection.execute("UPDATE t SET token='temporary' WHERE id=1", &[])?;
+            connection.execute("INSERT INTO t VALUES(2,'other')", &[])?;
+            connection.execute("CREATE TABLE ephemeral(id INTEGER PRIMARY KEY)", &[])?;
+            connection
+                .active
+                .as_mut()
+                .unwrap()
+                .inject_undo_replay_failure_after(2);
+            let error = connection.execute("ROLLBACK TO s", &[]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Storage);
+            assert_eq!(
+                connection
+                    .execute("INSERT INTO t VALUES(3,'blocked')", &[])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::FailedTransaction
+            );
+            connection.execute("COMMIT", &[])?;
+            assert_eq!(connection.last_completion(), Some(Completion::Rollback));
+            assert_eq!(
+                connection
+                    .execute("INSERT INTO t VALUES(3,'blocked')", &[])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Storage
+            );
+            drop(connection);
+            db.close()?;
+
+            let db = Database::open(&path, options)?;
+            let mut connection = db.connect()?;
+            let row = connection
+                .query_optional("SELECT token FROM t WHERE id=1", &[])?
+                .unwrap();
+            assert_eq!(row.get(0), Some(ValueRef::Text("original")));
+            assert!(
+                connection
+                    .query_optional("SELECT id FROM t WHERE token='original'", &[])?
+                    .is_some()
+            );
+            assert!(
+                connection
+                    .query_optional("SELECT id FROM t WHERE token='temporary'", &[])?
+                    .is_none()
+            );
+            assert!(
+                connection
+                    .query_optional("SELECT id FROM t WHERE id=2", &[])?
+                    .is_none()
+            );
+            assert_eq!(
+                connection
+                    .query_optional("SELECT id FROM ephemeral", &[])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::TableNotFound
+            );
+            assert_eq!(db.check_integrity()?.rows, 1);
+            drop(connection);
+            db.close()?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn prepared_statement_identity_is_connection_specific() {

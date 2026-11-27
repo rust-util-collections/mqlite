@@ -35,3 +35,40 @@ fn storage_gauges_are_available_throughout_open_lifetime() -> mqldb::Result<()> 
     assert_eq!(db.storage_stats().unwrap_err().kind(), ErrorKind::Closed);
     Ok(())
 }
+
+#[test]
+fn ddl_writer_hold_and_commit_metrics_are_separate_from_data_writes() -> mqldb::Result<()> {
+    use mqldb::Mode;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)", &[])?;
+    let created = db.stats();
+    assert_eq!(created.ddl_writers, 1);
+    assert_eq!(created.ddl_writer_hold_times.observations(), 1);
+    assert_eq!(created.ddl_writer_commit_times.observations(), 1);
+    assert!(created.ddl_writer_hold >= created.ddl_writer_commit);
+    connection.execute("INSERT INTO t VALUES(1,10)", &[])?;
+    let data = db.stats();
+    assert_eq!(data.ddl_writers, created.ddl_writers);
+    assert_eq!(data.ddl_writer_hold, created.ddl_writer_hold);
+    assert_eq!(data.ddl_writer_commit, created.ddl_writer_commit);
+    let mut tx = connection.transaction(Mode::ReadWrite)?;
+    tx.execute("CREATE INDEX by_v ON t(v)", &[])?;
+    tx.execute("CREATE TABLE ephemeral(id INTEGER PRIMARY KEY)", &[])?;
+    tx.rollback()?;
+    let rolled_back = db.stats();
+    assert_eq!(rolled_back.ddl_writers, 2);
+    assert_eq!(rolled_back.ddl_writer_hold_times.observations(), 2);
+    assert_eq!(rolled_back.ddl_writer_commit_times.observations(), 1);
+    assert_eq!(rolled_back.ddl_writer_commit, data.ddl_writer_commit);
+    connection.execute("CREATE INDEX by_v ON t(v)", &[])?;
+    let committed = db.stats();
+    assert_eq!(committed.ddl_writers, 3);
+    assert_eq!(committed.ddl_writer_commit_times.observations(), 2);
+    assert!(committed.ddl_writer_hold <= committed.writer_hold);
+    assert!(committed.ddl_writer_commit <= committed.writer_commit);
+    assert!(committed.ddl_writer_hold >= committed.ddl_writer_commit);
+    assert_eq!(db.check_integrity()?.index_entries, 1);
+    Ok(())
+}

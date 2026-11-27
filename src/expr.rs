@@ -255,6 +255,9 @@ fn binary(op: Binary, left: Value, right: Value) -> Result<Value> {
         Sub => a.checked_sub(b),
         Mul => a.checked_mul(b),
         Div => a.checked_div(b),
+        // The mathematical remainder is zero even for MIN % -1. Unlike
+        // division, PostgreSQL integer remainder does not overflow here.
+        Rem if b == -1 => Some(0),
         Rem => a.checked_rem(b),
         _ => unreachable!(),
     }
@@ -272,26 +275,43 @@ fn cast(value: Value, ty: SqlType) -> Result<Value> {
     use Value::*;
     let invalid = || {
         Error::new(
-            ErrorKind::InvalidParameter,
+            ErrorKind::InvalidTextRepresentation,
             format!("invalid cast to {ty:?}"),
         )
+    };
+    let integer_error = |error: std::num::ParseIntError| match error.kind() {
+        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => overflow(),
+        _ => invalid(),
     };
     match (value, ty) {
         (Text(value), SqlType::Integer) => value
             .trim()
             .parse::<i32>()
             .map(Integer)
-            .map_err(|_| invalid()),
+            .map_err(integer_error),
         (Text(value), SqlType::BigInt) => value
             .trim()
             .parse::<i64>()
             .map(BigInt)
-            .map_err(|_| invalid()),
-        (Text(value), SqlType::Boolean) => match value.trim().to_ascii_lowercase().as_str() {
-            "true" | "t" | "yes" | "y" | "on" | "1" => Ok(Boolean(true)),
-            "false" | "f" | "no" | "n" | "off" | "0" => Ok(Boolean(false)),
-            _ => Err(invalid()),
-        },
+            .map_err(integer_error),
+        (Text(value), SqlType::Boolean) => {
+            let value = value.trim().to_ascii_lowercase();
+            let affirmative = value == "1"
+                || (!value.is_empty()
+                    && ["true", "yes", "on"]
+                        .iter()
+                        .any(|word| word.starts_with(&value)));
+            let negative = value == "0"
+                || (!value.is_empty()
+                    && ["false", "no", "off"]
+                        .iter()
+                        .any(|word| word.starts_with(&value)));
+            if affirmative != negative {
+                Ok(Boolean(affirmative))
+            } else {
+                Err(invalid())
+            }
+        }
         (Text(value), SqlType::Bytea) => {
             if let Some(hex) = value.strip_prefix("\\x") {
                 if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
