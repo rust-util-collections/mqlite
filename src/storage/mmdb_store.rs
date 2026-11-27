@@ -245,6 +245,7 @@ struct CommitState {
     history_bytes: usize,
     writers: BTreeMap<u64, usize>,
     pending: VecDeque<Request>,
+    committing: bool,
     closing: bool,
 }
 
@@ -273,13 +274,15 @@ struct Core {
     limit: usize,
     history_limit: usize,
     #[cfg(test)]
-    panic_gate: Mutex<Option<PanicGate>>,
+    panic_gate: Mutex<Option<CommitGate>>,
+    #[cfg(test)]
+    hold_gate: Mutex<Option<CommitGate>>,
     #[cfg(test)]
     commit_fault: Mutex<Option<CommitFault>>,
 }
 
 #[cfg(test)]
-struct PanicGate {
+struct CommitGate {
     entered: mpsc::SyncSender<()>,
     proceed: mpsc::Receiver<()>,
 }
@@ -339,7 +342,7 @@ impl Core {
     }
 
     fn enqueue(&self, request: Request, receive: mpsc::Receiver<Result<()>>) -> Result<()> {
-        {
+        let direct = {
             let mut state = self.lock_state()?;
             if state.closing || self.faulted.load(Ordering::Acquire) {
                 return Err(Error::new(
@@ -347,24 +350,72 @@ impl Core {
                     "MMDB commit coordinator cannot accept writes",
                 ));
             }
-            state.pending.push_back(request);
-            self.changed.notify_one();
+            if !state.committing
+                && state.pending.is_empty()
+                && state.writers.len() == 1
+                && state.writers.values().next() == Some(&1)
+            {
+                // No other active writer can benefit from grouping. Use the
+                // same validation, WAL sync and publication path on the caller
+                // without a round trip through the worker thread.
+                state.committing = true;
+                Some(request)
+            } else {
+                state.pending.push_back(request);
+                self.changed.notify_one();
+                None
+            }
+        };
+        if let Some(request) = direct {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.commit_group(vec![request])
+            })) {
+                Ok(()) => self.release_commit(),
+                Err(_) => self.fail_pending(),
+            }
         }
         receive
             .recv()
             .map_err(|_| Error::new(ErrorKind::CommitUnknown, "MMDB commit worker disappeared"))?
     }
 
+    fn release_commit(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        debug_assert!(state.committing);
+        state.committing = false;
+        self.changed.notify_all();
+    }
+
+    fn fail_pending(&self) {
+        self.faulted.store(true, Ordering::Release);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.committing = false;
+        for request in state.pending.drain(..) {
+            let _ = request.reply.send(Err(Error::new(
+                ErrorKind::Storage,
+                "MMDB commit coordinator stopped",
+            )));
+        }
+        self.changed.notify_all();
+    }
+
     fn run(&self) {
         loop {
             let group = {
                 let mut state = self.state.lock().unwrap();
-                while state.pending.is_empty() && !state.closing {
+                while state.pending.is_empty() || state.committing {
+                    if state.pending.is_empty() && state.closing && !state.committing {
+                        return;
+                    }
                     state = self.changed.wait(state).unwrap();
                 }
-                if state.pending.is_empty() && state.closing {
-                    return;
-                }
+                state.committing = true;
                 let mut queued = Vec::new();
                 let mut bytes = 0usize;
                 while let Some(next) = state.pending.front() {
@@ -380,6 +431,7 @@ impl Core {
                 queued
             };
             self.commit_group(group);
+            self.release_commit();
         }
     }
 
@@ -464,6 +516,11 @@ impl Core {
         }
         if accepted.is_empty() {
             return;
+        }
+        #[cfg(test)]
+        if let Some(gate) = self.hold_gate.lock().unwrap().take() {
+            gate.entered.send(()).unwrap();
+            gate.proceed.recv().unwrap();
         }
         if self.faulted.load(Ordering::Acquire) {
             for reply in accepted {
@@ -812,6 +869,8 @@ impl Store {
             #[cfg(test)]
             panic_gate: Mutex::new(None),
             #[cfg(test)]
+            hold_gate: Mutex::new(None),
+            #[cfg(test)]
             commit_fault: Mutex::new(None),
         });
         let worker_core = core.clone();
@@ -821,15 +880,7 @@ impl Store {
                 if let Err(payload) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_core.run()))
                 {
-                    worker_core.faulted.store(true, Ordering::Release);
-                    let mut state = worker_core.state.lock().unwrap_or_else(|p| p.into_inner());
-                    for request in state.pending.drain(..) {
-                        let _ = request.reply.send(Err(Error::new(
-                            ErrorKind::Storage,
-                            "MMDB commit worker stopped",
-                        )));
-                    }
-                    drop(state);
+                    worker_core.fail_pending();
                     std::panic::resume_unwind(payload);
                 }
             })
@@ -1439,6 +1490,65 @@ mod tests {
     }
 
     #[test]
+    fn caller_commit_and_queued_group_share_one_serialization_owner() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create_new(&dir.path().join("db"), &DatabaseOptions::default())?;
+        let core = store.opened.read().unwrap().as_ref().unwrap().core.clone();
+        let old = store.begin_read()?;
+        let first = store.begin_write()?;
+        first.put(PhysicalTable::Rows, b"a", b"first")?;
+        let (entered, waiting) = mpsc::sync_channel(0);
+        let (proceed, release) = mpsc::sync_channel(0);
+        *core.hold_gate.lock().unwrap() = Some(CommitGate {
+            entered,
+            proceed: release,
+        });
+        let a = thread::spawn(move || first.commit());
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = store.begin_write()?;
+        second.put(PhysicalTable::Rows, b"b", b"second")?;
+        let concurrent = store.begin_write()?;
+        concurrent.put(PhysicalTable::Rows, b"a", b"conflict")?;
+        let b = thread::spawn(move || second.commit());
+        let c = thread::spawn(move || concurrent.commit());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reached = loop {
+            let state = core.state.lock().unwrap();
+            if state.pending.len() == 2 {
+                break state.committing && state.epoch == 0;
+            }
+            drop(state);
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+        assert!(old.with_value(PhysicalTable::Rows, b"a", |value| Ok(value.is_none()))?);
+        proceed.send(()).unwrap();
+        a.join().unwrap()?;
+        b.join().unwrap()?;
+        assert_eq!(
+            c.join().unwrap().unwrap_err().kind(),
+            ErrorKind::SerializationFailure
+        );
+        assert!(reached);
+        assert!(old.with_value(PhysicalTable::Rows, b"a", |value| Ok(value.is_none()))?);
+        let fresh = store.begin_read()?;
+        fresh.with_value(PhysicalTable::Rows, b"a", |value| {
+            assert_eq!(value, Some(b"first".as_slice()));
+            Ok(())
+        })?;
+        fresh.with_value(PhysicalTable::Rows, b"b", |value| {
+            assert_eq!(value, Some(b"second".as_slice()));
+            Ok(())
+        })?;
+        drop(old);
+        drop(fresh);
+        store.close()?;
+        Ok(())
+    }
+
+    #[test]
     fn worker_panic_reports_every_pending_commit_and_allows_close() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -1451,7 +1561,7 @@ mod tests {
 
         let (entered, waiting) = mpsc::sync_channel(0);
         let (proceed, release) = mpsc::sync_channel(0);
-        *core.panic_gate.lock().unwrap() = Some(PanicGate {
+        *core.panic_gate.lock().unwrap() = Some(CommitGate {
             entered,
             proceed: release,
         });
@@ -1497,5 +1607,68 @@ mod tests {
         assert!(!tx.with_value(PhysicalTable::Rows, b"b", |v| Ok(v.is_some()))?);
         tx.commit()?;
         reopened.close()
+    }
+
+    #[test]
+    fn inline_commit_panic_disconnects_its_reply_and_drains_new_waiters() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::create_new(&path, &DatabaseOptions::default())?;
+        let core = store.opened.read().unwrap().as_ref().unwrap().core.clone();
+        let first = store.begin_write()?;
+        first.put(PhysicalTable::Rows, b"a", b"first")?;
+        let (entered, waiting) = mpsc::sync_channel(0);
+        let (proceed, release) = mpsc::sync_channel(0);
+        *core.panic_gate.lock().unwrap() = Some(CommitGate {
+            entered,
+            proceed: release,
+        });
+        let (first_result, first_wait) = mpsc::channel();
+        let a = thread::spawn(move || {
+            first_result
+                .send(first.commit().unwrap_err().kind())
+                .unwrap()
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = store.begin_write()?;
+        second.put(PhysicalTable::Rows, b"b", b"second")?;
+        let (second_result, second_wait) = mpsc::channel();
+        let b = thread::spawn(move || {
+            second_result
+                .send(second.commit().unwrap_err().kind())
+                .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let queued = loop {
+            if !core.state.lock().unwrap().pending.is_empty() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+        proceed.send(()).unwrap();
+        assert!(queued);
+        assert_eq!(
+            first_wait.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ErrorKind::CommitUnknown
+        );
+        assert_eq!(
+            second_wait.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ErrorKind::Storage
+        );
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(store.begin_write().unwrap_err().kind(), ErrorKind::Storage);
+        let _ = store.close();
+        let reopened = Store::open(&path, &DatabaseOptions::default())?;
+        let read = reopened.begin_read()?;
+        for key in [b"a", b"b"] {
+            assert!(read.with_value(PhysicalTable::Rows, key, |value| Ok(value.is_none()))?);
+        }
+        drop(read);
+        reopened.close()?;
+        Ok(())
     }
 }
