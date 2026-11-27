@@ -100,12 +100,13 @@ const MANIFEST: &str = "manifest.txt";
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackupTestPhase {
-    BeforePublication,
-    AfterPublication,
+    AfterFirstCopyChunk,
+    BeforeRename,
+    AfterRenameBeforeParentSync,
 }
 
 #[cfg(test)]
-type BackupPhaseHook = (BackupTestPhase, Box<dyn FnOnce()>);
+type BackupPhaseHook = (BackupTestPhase, Box<dyn FnOnce() -> Result<()>>);
 
 #[cfg(test)]
 thread_local! {
@@ -114,14 +115,14 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn on_backup_phase(phase: BackupTestPhase, hook: impl FnOnce() + 'static) {
+pub(super) fn on_backup_phase(phase: BackupTestPhase, hook: impl FnOnce() -> Result<()> + 'static) {
     BACKUP_PHASE_HOOK.with(|slot| {
         assert!(slot.borrow_mut().replace((phase, Box::new(hook))).is_none());
     });
 }
 
 #[cfg(test)]
-fn backup_test_phase(phase: BackupTestPhase) {
+fn backup_test_phase(phase: BackupTestPhase) -> Result<()> {
     let hook = BACKUP_PHASE_HOOK.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_some_and(|(wanted, _)| *wanted == phase) {
@@ -131,8 +132,9 @@ fn backup_test_phase(phase: BackupTestPhase) {
         }
     });
     if let Some(hook) = hook {
-        hook();
+        hook()?;
     }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,6 +195,8 @@ fn copy_and_digest(source: &mut File, mut dest: impl Write) -> Result<Fingerprin
         length += read as u64;
         digest.update(&buf[..read]);
         dest.write_all(&buf[..read]).map_err(Error::io)?;
+        #[cfg(test)]
+        backup_test_phase(BackupTestPhase::AfterFirstCopyChunk)?;
     }
     Ok(Fingerprint {
         length,
@@ -308,11 +312,11 @@ pub(crate) fn backup_file(source: &Path, target: &Path) -> (Publication, Result<
         manifest.sync_all().map_err(Error::io)?;
         sync_dir(temp.path())?;
         #[cfg(test)]
-        backup_test_phase(BackupTestPhase::BeforePublication);
+        backup_test_phase(BackupTestPhase::BeforeRename)?;
         publish_directory(temp.path(), target)?;
         published = Publication::Unknown;
         #[cfg(test)]
-        backup_test_phase(BackupTestPhase::AfterPublication);
+        backup_test_phase(BackupTestPhase::AfterRenameBeforeParentSync)?;
         sync_dir(parent(target))?;
         published = Publication::Published;
         Ok(())
@@ -528,11 +532,11 @@ mod directory {
             write_manifest(&temp.path().join(MANIFEST), &manifest)?;
             sync_dir(temp.path())?;
             #[cfg(test)]
-            backup_test_phase(BackupTestPhase::BeforePublication);
+            backup_test_phase(BackupTestPhase::BeforeRename)?;
             publish_directory(temp.path(), target)?;
             publication = Publication::Unknown;
             #[cfg(test)]
-            backup_test_phase(BackupTestPhase::AfterPublication);
+            backup_test_phase(BackupTestPhase::AfterRenameBeforeParentSync)?;
             sync_dir(parent(target))?;
             publication = Publication::Published;
             Ok(())

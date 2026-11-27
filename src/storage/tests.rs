@@ -151,8 +151,9 @@ fn interrupted_backup_worker() -> Result<(), Box<dyn std::error::Error>> {
         value => panic!("unexpected backup backend: {value}"),
     };
     let phase = match std::env::var(BACKUP_TEST_PHASE)?.as_str() {
-        "before" => BackupTestPhase::BeforePublication,
-        "after" => BackupTestPhase::AfterPublication,
+        "copy" => BackupTestPhase::AfterFirstCopyChunk,
+        "before" => BackupTestPhase::BeforeRename,
+        "after" => BackupTestPhase::AfterRenameBeforeParentSync,
         value => panic!("unexpected backup phase: {value}"),
     };
     let db = Database::open(
@@ -164,7 +165,7 @@ fn interrupted_backup_worker() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let ready = root.join("ready");
     on_backup_phase(phase, move || {
-        fs::write(ready, b"verified copy reached requested phase").unwrap();
+        fs::write(ready, b"backup reached requested phase").unwrap();
         loop {
             thread::park();
         }
@@ -199,7 +200,7 @@ fn terminated_backup_preserves_last_copy_source_and_atomic_publication()
         ("mmdb", Backend::MmdbPrototype),
     ];
     for (name, backend) in backends {
-        for phase in ["before", "after"] {
+        for phase in ["copy", "before", "after"] {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
             let options = DatabaseOptions {
@@ -226,7 +227,11 @@ fn terminated_backup_preserves_last_copy_source_and_atomic_publication()
 
             let mut worker = Worker(
                 Command::new(std::env::current_exe()?)
-                    .args(["--exact", "storage::tests::interrupted_backup_worker"])
+                    .args([
+                        "--exact",
+                        "storage::tests::interrupted_backup_worker",
+                        "--test-threads=1",
+                    ])
                     .env(BACKUP_TEST_ROOT, root)
                     .env(BACKUP_TEST_BACKEND, name)
                     .env(BACKUP_TEST_PHASE, phase)
@@ -261,7 +266,7 @@ fn terminated_backup_preserves_last_copy_source_and_atomic_publication()
                 Some(ValueRef::Integer(20))
             );
             drop(connection);
-            if phase == "before" {
+            if phase != "after" {
                 // A leftover unpublished directory cannot block the intended
                 // new name or turn a partial attempt into a published copy.
                 db.backup(&new_backup)?;
@@ -301,6 +306,104 @@ fn terminated_backup_preserves_last_copy_source_and_atomic_publication()
             drop(connection);
             db.close()?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn backup_publication_race_and_parent_sync_failure_preserve_complete_copies()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::backup::{BackupTestPhase, on_backup_phase};
+    use crate::{
+        Backend, BackupPublication, Database, DatabaseOptions, Error, ErrorKind, ValueRef,
+    };
+    use std::fs;
+
+    let backends = [
+        Backend::Redb,
+        #[cfg(feature = "mmdb-prototype")]
+        Backend::MmdbPrototype,
+    ];
+    for backend in backends {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let options = DatabaseOptions {
+            backend,
+            ..Default::default()
+        };
+        let db = Database::create_new(&root.join("source"), options.clone())?;
+        let mut connection = db.connect()?;
+        connection.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
+            &[],
+        )?;
+        connection.execute("INSERT INTO t VALUES(1,10)", &[])?;
+        drop(connection);
+        let competitor = root.join("competing-backup");
+        let target = root.join("target");
+        db.backup(&competitor)?;
+        let manifest = fs::read(competitor.join("manifest.txt"))?;
+        let mut connection = db.connect()?;
+        connection.execute("UPDATE t SET v=20 WHERE id=1", &[])?;
+        drop(connection);
+
+        // The competing completed backup takes the destination only after
+        // this attempt has staged and synchronized its replacement data.
+        let occupied = target.clone();
+        on_backup_phase(BackupTestPhase::BeforeRename, move || {
+            fs::rename(competitor, occupied).map_err(Error::io)
+        });
+        let error = db.backup(&target).unwrap_err();
+        assert_eq!(error.publication, BackupPublication::NotPublished);
+        assert!(error.source_available);
+        assert_eq!(
+            error.operation_error().unwrap().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(target.join("manifest.txt"))?, manifest);
+        let old = Database::restore(&target, &root.join("old-restore"), options.clone())?;
+        let mut connection = old.connect()?;
+        assert_eq!(
+            connection
+                .query_optional("SELECT v FROM t WHERE id=1", &[])?
+                .unwrap()
+                .get(0),
+            Some(ValueRef::Integer(10))
+        );
+        drop(connection);
+        old.close()?;
+
+        // Simulate a failed directory synchronization immediately before the
+        // actual parent sync. Rename is already visible, but no durable
+        // publication receipt may be issued. The source still resumes.
+        on_backup_phase(BackupTestPhase::AfterRenameBeforeParentSync, || {
+            Err(Error::io(std::io::Error::other(
+                "injected backup parent sync failure",
+            )))
+        });
+        let uncertain = root.join("uncertain-backup");
+        let error = db.backup(&uncertain).unwrap_err();
+        assert_eq!(error.publication, BackupPublication::Unknown);
+        assert!(error.source_available);
+        assert_eq!(error.operation_error().unwrap().kind(), ErrorKind::Storage);
+        let restored = Database::restore(&uncertain, &root.join("new-restore"), options)?;
+        let mut connection = restored.connect()?;
+        assert_eq!(
+            connection
+                .query_optional("SELECT v FROM t WHERE id=1", &[])?
+                .unwrap()
+                .get(0),
+            Some(ValueRef::Integer(20))
+        );
+        drop(connection);
+        restored.close()?;
+        assert_eq!(fs::read(target.join("manifest.txt"))?, manifest);
+        let mut connection = db.connect()?;
+        connection.execute("INSERT INTO t VALUES(2,30)", &[])?;
+        drop(connection);
+        assert_eq!(db.check_integrity()?.rows, 2);
+        db.close()?;
     }
     Ok(())
 }
