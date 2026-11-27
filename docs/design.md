@@ -91,7 +91,7 @@ let inserted = conn.with_transaction(Mode::ReadWrite, |tx| {
 })?;
 ```
 
-The API returns `Result<T, mqldb::Error>`. Applications use `kind()` and the optional `sqlstate()` to distinguish contention, constraint violations, and unknown commit outcomes. `source()` exposes the underlying cause. The SDK never automatically replays the closure after an execution or commit error. A caller can reschedule after a `Busy` known to precede admission, or reconcile a lost response using the business request ID.
+The API returns `Result<T, mqldb::Error>`. Applications use `kind()` and the optional `sqlstate()` to distinguish contention, constraint violations, and unknown commit outcomes. `source()` exposes the underlying cause. `Error::application(message)` creates an application-level rejection without a SQLSTATE or engine fault; returning it from a transaction closure aborts all its writes, including successfully executed earlier statements. The SDK never automatically replays the closure after an execution or commit error. A caller can reschedule after a `Busy` known to precede admission, or reconcile a lost response using the business request ID.
 
 ## 4. Transactions, admission and errors
 

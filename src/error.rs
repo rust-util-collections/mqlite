@@ -44,6 +44,8 @@ pub enum ErrorKind {
     Corrupt,
     Storage,
     InvalidArgument,
+    /// An application-level rejection, not a database or SQL failure.
+    Application,
 }
 
 #[derive(Debug)]
@@ -60,6 +62,15 @@ enum Detail {
 }
 
 impl Error {
+    /// Reject a business operation inside a transaction closure.
+    ///
+    /// Returning this error from `Connection::with_transaction` rolls back
+    /// the transaction just as returning a database error would. It cannot
+    /// manufacture an engine-specific outcome such as `CommitUnknown`.
+    pub fn application(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Application, message)
+    }
+
     pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self(Detail::Message {
             kind,
@@ -205,6 +216,20 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotImplemented);
         assert_eq!(err.sqlstate(), Some("0A000"));
         assert!(err.to_string().contains("prepare"));
+    }
+
+    #[test]
+    fn application_rejection_has_no_engine_failure_or_sqlstate() {
+        let error = Error::application("insufficient funds");
+        assert_eq!(error.kind(), ErrorKind::Application);
+        assert_eq!(error.to_string(), "insufficient funds");
+        assert_eq!(error.sqlstate(), None);
+        assert!(!error.requires_reopen());
+        let error = error.after_rollback(Err(Error::new(ErrorKind::Storage, "abort failed")));
+        let (original, rollback) = error.rollback_errors().unwrap();
+        assert_eq!(original.kind(), ErrorKind::Application);
+        assert_eq!(rollback.kind(), ErrorKind::Storage);
+        assert!(error.requires_reopen());
     }
 
     #[test]

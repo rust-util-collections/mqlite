@@ -12,6 +12,7 @@ Run `cargo test --locked` for unit, integration and rustdoc tests.
 | SQL results and access paths | [queries.rs](queries.rs) covers prepared statements, rebinds, coverage, ordering, types, joins and grouping. |
 | Optimizer reference | [access_paths.rs](access_paths.rs) compares seeded indexed execution with an unindexed table that must scan and sort, including bounded ranges, residuals, NULL ordering, grouping and writes. |
 | Constraints and SQL transactions | [constraints.rs](constraints.rs) and [transactions.rs](transactions.rs) cover unique and foreign keys, write targets, savepoints, RETURNING, rollback, and concurrent increments. |
+| Application transaction | [application_workflow.rs](application_workflow.rs) tests a prepared conditional debit, credit and durable request receipt, business rejection before and after a successful debit, duplicate receipt rollback, an old reader and close/reopen. |
 | Serializable histories | [serial_histories.rs](serial_histories.rs) executes seeded concurrent read/write SQL histories and enumerates real-time-compatible serial orders for every acknowledged transaction, comparing read results, affected counts, and final state. |
 | Savepoint model | [savepoint_sequences.rs](savepoint_sequences.rs) replays seeded transaction sequences against a complete reference snapshot model and verifies row and index results. |
 | MMDB prototype | [mmdb_prototype.rs](mmdb_prototype.rs) exercises overlapping writers, conflicts, range overlays, schema and foreign-key races, snapshots, reopen and directory backup. |
