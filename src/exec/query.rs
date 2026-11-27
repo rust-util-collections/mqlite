@@ -488,6 +488,9 @@ pub(super) fn short_range(
         return Ok(Some(output));
     }
     let mut produced = 0;
+    let physical_limit = (access.covered && access.exact_predicate)
+        .then(|| offset.checked_add(limit))
+        .flatten();
     // The plan guarantees the native scan order, while the residual determines
     // whether a candidate contributes to LIMIT.
     super::scan::visit_range(
@@ -496,6 +499,7 @@ pub(super) fn short_range(
         access,
         params,
         stats,
+        physical_limit,
         |row| {
             if !access.exact_predicate && !matches_predicate(select, row, params)? {
                 return Ok(true);

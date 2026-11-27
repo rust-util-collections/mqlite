@@ -90,6 +90,123 @@ fn stale_read_modify_write_is_aborted_instead_of_losing_an_increment() -> Result
 }
 
 #[test]
+fn memoized_points_and_bounded_ranges_respect_commits_and_old_snapshots() -> Result<()> {
+    use mqldb::ValueRef;
+    let (_dir, db) = database();
+    let mut writer = db.connect()?;
+    let mut reader = db.connect()?;
+    writer.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,bucket INTEGER,label TEXT)",
+        &[],
+    )?;
+    writer.execute("CREATE INDEX by_bucket ON t(bucket)", &[])?;
+    writer.execute(
+        "INSERT INTO t VALUES (1,7,'one'),(2,7,'two'),(3,7,'three'),(4,8,'four')",
+        &[],
+    )?;
+    let point = reader.prepare("SELECT label FROM t WHERE id=$1")?;
+    let forward =
+        reader.prepare("SELECT id FROM t WHERE bucket=$1 ORDER BY id LIMIT 2 OFFSET 1")?;
+    let reverse = reader.prepare("SELECT id FROM t WHERE bucket=$1 ORDER BY id DESC LIMIT 2")?;
+    let range = |rows: &mut mqldb::Rows<'_>| -> Result<Vec<i32>> {
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Some(ValueRef::Integer(id)) = row.get(0) else {
+                panic!("expected integer")
+            };
+            ids.push(id);
+        }
+        Ok(ids)
+    };
+    let id = [ValueRef::Integer(2)];
+    let bucket = [ValueRef::Integer(7)];
+    for _ in 0..4 {
+        assert_eq!(
+            reader.query_optional(&point, &id)?.unwrap().get(0),
+            Some(ValueRef::Text("two"))
+        );
+        assert_eq!(range(&mut reader.query(&forward, &bucket)?)?, vec![2, 3]);
+        assert_eq!(range(&mut reader.query(&reverse, &bucket)?)?, vec![3, 2]);
+    }
+    let mut old = reader.transaction(Mode::ReadOnly)?;
+    writer.execute("UPDATE t SET label='changed',bucket=8 WHERE id=2", &[])?;
+    writer.execute("DELETE FROM t WHERE id=3", &[])?;
+    writer.execute("INSERT INTO t VALUES(5,7,'five'),(6,7,'six')", &[])?;
+    assert_eq!(
+        old.query_optional(&point, &id)?.unwrap().get(0),
+        Some(ValueRef::Text("two"))
+    );
+    assert_eq!(range(&mut old.query(&forward, &bucket)?)?, vec![2, 3]);
+    assert_eq!(range(&mut old.query(&reverse, &bucket)?)?, vec![3, 2]);
+    let mut fresh = db.connect()?;
+    for _ in 0..4 {
+        assert_eq!(
+            fresh
+                .query_optional("SELECT label FROM t WHERE id=2", &[])?
+                .unwrap()
+                .get(0),
+            Some(ValueRef::Text("changed"))
+        );
+        assert!(
+            fresh
+                .query_optional("SELECT label FROM t WHERE id=3", &[])?
+                .is_none()
+        );
+        assert_eq!(
+            range(&mut fresh.query(
+                "SELECT id FROM t WHERE bucket=7 ORDER BY id LIMIT 2 OFFSET 1",
+                &[]
+            )?)?,
+            vec![5, 6]
+        );
+        assert_eq!(
+            range(&mut fresh.query(
+                "SELECT id FROM t WHERE bucket=7 ORDER BY id DESC LIMIT 2",
+                &[]
+            )?)?,
+            vec![6, 5]
+        );
+        assert!(
+            range(&mut fresh.query("SELECT id FROM t WHERE bucket=99 ORDER BY id LIMIT 2", &[])?)?
+                .is_empty()
+        );
+    }
+    let mut aborted = writer.transaction(Mode::ReadWrite)?;
+    aborted.execute("UPDATE t SET label='uncommitted' WHERE id=2", &[])?;
+    aborted.execute("INSERT INTO t VALUES(7,99,'temporary')", &[])?;
+    assert_eq!(
+        aborted
+            .query_optional("SELECT label FROM t WHERE id=2", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Text("uncommitted"))
+    );
+    assert_eq!(
+        range(&mut aborted.query("SELECT id FROM t WHERE bucket=99 ORDER BY id LIMIT 2", &[])?)?,
+        vec![7]
+    );
+    aborted.rollback()?;
+    assert_eq!(
+        fresh
+            .query_optional("SELECT label FROM t WHERE id=2", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Text("changed"))
+    );
+    assert!(
+        range(&mut fresh.query("SELECT id FROM t WHERE bucket=99 ORDER BY id LIMIT 2", &[])?)?
+            .is_empty()
+    );
+    writer.execute("INSERT INTO t VALUES(8,99,'new')", &[])?;
+    assert_eq!(
+        range(&mut fresh.query("SELECT id FROM t WHERE bucket=99 ORDER BY id LIMIT 2", &[])?)?,
+        vec![8]
+    );
+    old.commit()?;
+    Ok(())
+}
+
+#[test]
 fn predicate_validation_prevents_write_skew_and_empty_range_inserts() -> Result<()> {
     let (_dir, db) = database();
     let mut a = db.connect()?;

@@ -282,6 +282,7 @@ pub(super) fn visit_range(
     access: &Access,
     params: Params<'_>,
     stats: &mut StatementStats,
+    physical_limit: Option<usize>,
     mut visit: impl FnMut(&[Value]) -> Result<bool>,
 ) -> Result<()> {
     use std::ops::Bound;
@@ -308,14 +309,25 @@ pub(super) fn visit_range(
         }
         AccessPath::IndexRange(index) => {
             stats.index_scans += 1;
-            txn.visit(PhysicalTable::Indexes, bounds, access.reverse, |key, _| {
+            let read = |key: &[u8], _: &[u8]| {
                 stats.index_visits += 1;
                 let primary = decode_index_into(table, index, key, None, &mut row)?;
                 if !access.covered {
                     fetch_primary(txn, table, primary, &mut row, stats)?;
                 }
                 visit(&row)
-            })
+            };
+            if let Some(count) = physical_limit {
+                txn.native()?.visit_bounded(
+                    PhysicalTable::Indexes,
+                    bounds,
+                    access.reverse,
+                    count,
+                    read,
+                )
+            } else {
+                txn.visit(PhysicalTable::Indexes, bounds, access.reverse, read)
+            }
         }
         _ => Err(Error::new(ErrorKind::InvalidState, "expected a scan plan")),
     }

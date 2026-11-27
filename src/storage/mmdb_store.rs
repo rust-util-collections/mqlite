@@ -18,6 +18,7 @@ use std::{
 use arc_swap::ArcSwapOption;
 use mmdb::{ArcSnapshot, DB, DBIterator, DbOptions, DurabilityMode, WriteBatch, WriteOptions};
 
+use super::mmdb_cache::{MAX_RANGE_BYTES, ReadCache};
 use super::{DatabaseOptions, PhysicalTable, backup, layout};
 use crate::{Error, ErrorKind, Result};
 
@@ -82,6 +83,21 @@ pub(crate) struct Published {
     schema: u64,
     snapshot: ArcSnapshot,
     faulted: Arc<AtomicBool>,
+    cache: Arc<ReadCache>,
+}
+
+pub(crate) enum PinnedBytes {
+    Native(mmdb::PinnedSlice),
+    Cached(Arc<[u8]>),
+}
+
+impl PinnedBytes {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Native(value) => value.as_ref(),
+            Self::Cached(value) => value.as_ref(),
+        }
+    }
 }
 
 impl Published {
@@ -89,10 +105,22 @@ impl Published {
         &self,
         table: PhysicalTable,
         suffix: &[u8],
-    ) -> Result<Option<mmdb::PinnedSlice>> {
-        self.snapshot
+    ) -> Result<Option<PinnedBytes>> {
+        if table == PhysicalTable::Rows
+            && let Some(bytes) = self.cache.point(self.epoch, suffix)
+        {
+            return Ok(Some(PinnedBytes::Cached(bytes)));
+        }
+        let value = self
+            .snapshot
             .get_pinned(&key(table, suffix))
-            .map_err(storage_error)
+            .map_err(storage_error)?;
+        if table == PhysicalTable::Rows
+            && let Some(bytes) = &value
+        {
+            self.cache.observe_point(self.epoch, suffix, bytes.as_ref());
+        }
+        Ok(value.map(PinnedBytes::Native))
     }
 }
 
@@ -222,6 +250,7 @@ struct Core {
     state: Mutex<CommitState>,
     changed: Condvar,
     faulted: Arc<AtomicBool>,
+    cache: Arc<ReadCache>,
     limit: usize,
     history_limit: usize,
     #[cfg(test)]
@@ -427,6 +456,11 @@ impl Core {
                     .iter()
                     .map(|key| key.len() + size_of::<Key>())
                     .sum::<usize>();
+                self.cache.publish(
+                    epoch,
+                    keys.iter()
+                        .filter_map(|key| key.strip_prefix(&[PhysicalTable::Rows as u8])),
+                );
                 state.history_bytes += bytes;
                 state.history.push_back(History { epoch, keys, bytes });
                 self.published.store(Some(Arc::new(Published {
@@ -434,6 +468,7 @@ impl Core {
                     schema,
                     snapshot,
                     faulted: self.faulted.clone(),
+                    cache: self.cache.clone(),
                 })));
                 state.trim(self.history_limit);
                 drop(state);
@@ -695,6 +730,7 @@ impl Store {
             return Err(Error::new(ErrorKind::Corrupt, "invalid object allocator"));
         }
         let faulted = Arc::new(AtomicBool::new(false));
+        let cache = Arc::new(ReadCache::new(options.cache_size));
         let core = Arc::new(Core {
             db,
             published: ArcSwapOption::from(Some(Arc::new(Published {
@@ -702,10 +738,12 @@ impl Store {
                 schema,
                 snapshot,
                 faulted: faulted.clone(),
+                cache: cache.clone(),
             }))),
             state: Mutex::new(CommitState::default()),
             changed: Condvar::new(),
             faulted,
+            cache,
             limit: options.mmdb_transaction_memory_limit,
             history_limit: options.cache_size.saturating_mul(2).max(1024 * 1024),
             #[cfg(test)]
@@ -1033,6 +1071,72 @@ impl StorageTxn {
                     break;
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_bounded(
+        &self,
+        table: PhysicalTable,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+        reverse: bool,
+        count: usize,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let published = self.published();
+        let cache_key = if matches!(self, Self::Read(_)) && table == PhysicalTable::Indexes {
+            let interval = Interval::new(table, bounds);
+            if interval.lower >= interval.upper {
+                return Ok(());
+            }
+            published.cache.range_key(
+                published.epoch,
+                interval.lower,
+                interval.upper,
+                reverse,
+                count,
+            )
+        } else {
+            None
+        };
+        if let Some(cache_key) = &cache_key
+            && let Some(items) = published.cache.range(cache_key)
+        {
+            for (key, value) in items.iter() {
+                if !visit(key, value)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let mut captured = cache_key
+            .as_ref()
+            .filter(|key| published.cache.observe_range(key))
+            .map(|_| Vec::with_capacity(count));
+        let mut charge = 128usize;
+        let mut visited = 0usize;
+        let mut stopped_early = false;
+        self.visit(table, bounds, reverse, |key, value| {
+            visited += 1;
+            charge = charge
+                .saturating_add(key.len())
+                .saturating_add(value.len())
+                .saturating_add(64);
+            if charge > MAX_RANGE_BYTES {
+                captured = None;
+            }
+            if let Some(items) = &mut captured {
+                items.push((key.to_vec(), value.to_vec()));
+            }
+            let more = visit(key, value)?;
+            stopped_early = !more && visited < count;
+            Ok(more && visited < count)
+        })?;
+        if !stopped_early && let (Some(key), Some(items)) = (cache_key, captured) {
+            published.cache.insert_range(key, items);
         }
         Ok(())
     }

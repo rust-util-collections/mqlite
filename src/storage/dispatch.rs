@@ -121,7 +121,7 @@ impl Store {
 pub(crate) enum StorageBytes {
     Redb(redb::OwnedAccessGuard<&'static [u8]>),
     #[cfg(feature = "mmdb-prototype")]
-    Mmdb(mmdb::PinnedSlice),
+    Mmdb(super::mmdb_store::PinnedBytes),
 }
 
 impl StorageBytes {
@@ -129,7 +129,7 @@ impl StorageBytes {
         match self {
             Self::Redb(value) => value.value(),
             #[cfg(feature = "mmdb-prototype")]
-            Self::Mmdb(value) => value.as_ref(),
+            Self::Mmdb(value) => value.as_slice(),
         }
     }
 }
@@ -234,6 +234,32 @@ impl StorageTxn {
             Self::Redb(txn) => txn.visit(table, bounds, reverse, visit),
             #[cfg(feature = "mmdb-prototype")]
             Self::Mmdb(txn) => txn.visit(table, bounds, reverse, visit),
+        }
+    }
+
+    /// Visit no more than count ordered physical entries. Only the candidate
+    /// may memoize this exact prefix, and only on an immutable read root.
+    pub(crate) fn visit_bounded(
+        &self,
+        table: PhysicalTable,
+        bounds: (Bound<&[u8]>, Bound<&[u8]>),
+        reverse: bool,
+        count: usize,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        match self {
+            #[cfg(feature = "mmdb-prototype")]
+            Self::Mmdb(txn) => txn.visit_bounded(table, bounds, reverse, count, visit),
+            Self::Redb(txn) => {
+                let mut remaining = count;
+                if remaining == 0 {
+                    return Ok(());
+                }
+                txn.visit(table, bounds, reverse, |key, value| {
+                    remaining -= 1;
+                    Ok(visit(key, value)? && remaining != 0)
+                })
+            }
         }
     }
 }

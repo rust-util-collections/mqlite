@@ -8,6 +8,8 @@ mod redb_store;
 pub(crate) use layout::{CATALOG_VERSION, NEXT_OBJECT_ID, PhysicalTable};
 mod dispatch;
 #[cfg(feature = "mmdb-prototype")]
+mod mmdb_cache;
+#[cfg(feature = "mmdb-prototype")]
 mod mmdb_store;
 
 pub(crate) use dispatch::{RangeCursor, StorageBytes, StorageTxn, Store};
