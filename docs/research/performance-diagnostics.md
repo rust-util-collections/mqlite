@@ -1,8 +1,8 @@
 # Implementation performance diagnostics
 
-These are short calibration and bottleneck investigations, not M3 release results.
+These historical studies trace the adoption of the MMDB SQL adapter and later experiments on modified MMDB builds. The release uses published MMDB 6.0.5. Its independent calibration and registered paired trials have a separate record. [Storage decision](../decisions/0001-storage-engine.md) · [M3 run record](m3-acceptance.md)
 
-The checked-in copies use `mqlite` as the engine label. Their sample-file checksums cover the relabelled bytes. Dataset, executable, seed-file and oracle digests identify the original runs. Git revision `74bd910` preserves the original archive bytes. Its research notes also list the paths and branches used on the measurement host.
+The checked-in copies use `mqlite` as the engine label. Their sample-file checksums cover the relabelled bytes. Dataset, executable, seed-file and oracle digests identify the original runs. Git revision `74bd910` preserves the original archive bytes.
 
 | To inspect… | Start with |
 |---|---|
@@ -15,7 +15,7 @@ The checked-in copies use `mqlite` as the engine label. Their sample-file checks
 Run the storage-only diagnostic on the same filesystem:
 
 ```sh
-cargo run --release --locked --manifest-path benchmarks/Cargo.toml --features storage-study --bin storage-study -- /path/to/local/scratch 1.5
+cargo run --release --locked --manifest-path benchmarks/Cargo.toml --bin storage-study -- /path/to/local/scratch 1.5
 ```
 
 The native MMDB diagnostic issues independent blind WalSync writes of 256-byte values and checks the final value of each writer's key. Medians across three short rounds:
@@ -28,7 +28,7 @@ The native MMDB diagnostic issues independent blind WalSync writes of 256-byte v
 
 ## MMDB comparison through public SQL
 
-A 72-trial diagnostic with closed seed databases, isolated child processes, a 4,096-row database, a 1,024-row active set, one and four connections, and 0.8 s measurements completed all business-state checks. It used the experimental MMDB adapter and the same SQLite and Turso versions. The [checked-in dataset](results/closed-seed-smoke) includes all samples, the input manifest and the environment. Its relabelled sample file has SHA-256 `f492ff50c4c74347f8def418c24749fc921bca18d384206d0224bb99c0d953ea`. This was deliberately a dirty-tree development run, before the full payload/index oracle and borrowed-row optimization; its binary is not a release candidate.
+A 72-trial diagnostic with closed seed databases, isolated child processes, a 4,096-row database, a 1,024-row active set, one and four connections, and 0.8 s measurements completed all business-state checks. It tested an early MMDB SQL adapter against the pinned SQLite and Turso versions. The [checked-in dataset](results/closed-seed-smoke) includes all samples, the input manifest and the environment. Its relabelled sample file has SHA-256 `f492ff50c4c74347f8def418c24749fc921bca18d384206d0224bb99c0d953ea`. This was deliberately a dirty-tree development run, before the full payload/index oracle and borrowed-row optimization; its binary is not a release candidate.
 
 | Family | Connections | MMDB SQL requests/s | SQLite requests/s | Turso requests/s |
 |---|---:|---:|---:|---:|
@@ -45,11 +45,11 @@ A 72-trial diagnostic with closed seed databases, isolated child processes, a 4,
 | 50:50 read/transfer mix | 1 | 4,307 | 4,656 | 4,421 |
 | 50:50 read/transfer mix | 4 | 8,043 | 3,583 | 3,349 |
 
-The write-concurrency benefit persists through SQL, while resident reads and single-connection transfers need further work. The matching latency trials offered only 100 requests/s for every family and lasted 0.8 s; they contain too few tail observations to support a release comparison. Subsequent calibration must use independent data and sustainable workload-specific offered rates, not these smoke defaults.
+The write-concurrency benefit persists through SQL, while resident reads and single-connection transfers need further work. The matching latency trials offered only 100 requests/s for every family and lasted 0.8 s; they contain too few tail observations to support a release comparison. The M3 protocol calibrates workload-specific rates on independent data.
 
 ## Million-row paired diagnostics
 
-Two non-release runs used 1,000,000 rows, deterministic varied payloads, a 16 MiB requested cache budget, 4,096 resident keys and the full large key set. Both isolated each trial process and verified successful request replay. The second run also used the candidate's bounded immutable read caches, pre-read each closed seed copy into the OS page cache, and used a common 20 ms native wait with bounded retry jitter and precise arrival pacing.
+Two non-release runs used 1,000,000 rows, deterministic varied payloads, a 16 MiB requested cache budget, 4,096 resident keys and the full large key set. Both isolated each trial process and verified successful request replay. The second run also used the MMDB adapter's bounded snapshot read caches, pre-read each closed seed copy into the OS page cache, and used a common 20 ms native wait with bounded retry jitter and precise arrival pacing.
 
 | Diagnostic | Trials | Valid | Raw sample SHA-256 |
 |---|---:|---:|---|
@@ -70,7 +70,7 @@ Selected warm-run successful requests per second:
 | Transfer mix | 1 | Large | 3,674 | 3,728 | 3,764 |
 | Transfer mix | 16 | Large | 31,503 | 1,553 | 3,943 |
 
-The warm diagnostic has an unweighted geometric mean gain across its 64 available throughput/p99 cells of about 2.04 against SQLite and 1.51 against Turso. These are **not** the registered six-family score or a confidence bound. Nineteen cells are below each baseline; 15 against SQLite and 17 against Turso exceed the individual regression magnitude caps. The large point and range cells and some mixed-workload tail observations remain substantial deficits. The next investigation isolates native SST block layout and admission policy under the same cache budget. The full M3 gate is unchanged.
+The warm diagnostic has an unweighted geometric mean gain across its 64 available throughput/p99 cells of about 2.04 against SQLite and 1.51 against Turso. These are **not** the registered six-family score or a confidence bound. Nineteen cells are below each baseline; 15 against SQLite and 17 against Turso exceed the individual regression magnitude caps. The large point and range cells and some mixed-workload tail observations remain substantial deficits. The following native study varied SST block layout and cache admission within the same cache budget.
 
 ## Native MMDB SST point-read layout
 
@@ -83,21 +83,21 @@ The warm diagnostic has an unweighted geometric mean gain across its 64 availabl
 | 8 KiB / 4 / always | 203,094 | 275,068 | 19.4 | 131.4 |
 | 8 KiB / 4 / repeated-key admission | 256,532 | 811,088 | 7.2 | 13.3 |
 
-The larger blocks and reduced cache admission on one-pass random keys materially improve the native large-read path. Smaller blocks performed worse in this dataset, likely because of increased index and cache pressure; that explanation is a hypothesis rather than a profiler result. The layout is a candidate for SQL-level tuning, not an adopted release setting. Further tests must confirm behavior under the complete SQL workload, budget and durability requirements.
+The larger blocks and reduced cache admission on one-pass random keys materially improve the native large-read path. Smaller blocks performed worse in this dataset, likely because of increased index and cache pressure; that explanation is a hypothesis rather than a profiler result. mqlite subsequently adopted 8 KiB blocks and a restart interval of four for its MMDB store. The registered comparison uses that layout. [Storage options](../../src/storage/mmdb_store.rs) · [Verified layout comparison](m3-acceptance.md#calibration-findings)
 
-A second native run extended the study to 16/32 KiB blocks, 4/8 MiB native caches, optional seed compaction and a two-second warmup. Its [20 raw cases](results/mmdb-block-tuning.csv) have SHA-256 `50e2ec318022a172098c2d2c4ef1d7575f80c5380db8baa36f5d4ac63e08c2b1`. For the 8 KiB, four-restart, 4 MiB setting, the uncompacted large set returned 284,216 and 777,632 lookups/s with one and four readers; the compacted files returned 279,277 and 840,192. Increasing the native cache did not materially improve the single-reader result in this uniform workload. The candidate therefore experiments with the measured 8 KiB layout and repeated-key admission without growing the native cache or requiring manual seed compaction. The native cache's weighted occupancy is recorded; it is not a complete process memory measure.
+A second native run extended the study to 16/32 KiB blocks, 4/8 MiB native caches, optional seed compaction and a two-second warmup. Its [20 raw cases](results/mmdb-block-tuning.csv) have SHA-256 `50e2ec318022a172098c2d2c4ef1d7575f80c5380db8baa36f5d4ac63e08c2b1`. For the 8 KiB, four-restart, 4 MiB setting, the uncompacted large set returned 284,216 and 777,632 lookups/s with one and four readers; the compacted files returned 279,277 and 840,192. Increasing the native cache did not materially improve the single-reader result in this uniform workload. The subsequent SQL study used the 8 KiB layout with repeated-key admission and the same native cache capacity. The native cache's weighted occupancy is recorded; it is not a complete process memory measure.
 
 ## Actual two-stage calibration smoke
 
 The complete two-stage calibration command was exercised on a clean, identified release-profile build at `6c04c633f32710e3916893c6685f04edbd4a5f5c`, using one deliberately small scenario (16 connections, resident single-row writes, 4,096 rows). All six ten-second throughput and open-loop trials reconciled. The three throughput rates were 17,270 (MMDB SQL), 2,014 (SQLite), and 2,342 (Turso) requests/s. The first common rate of 1,410 requests/s completed successfully on all three engines and preserved the same business-state digest. This validates the calibration workflow and rate registration; the subset is not a full release matrix and cannot pass the release scorer. [Original manifest, environment and raw trial records](results/calibration-smoke) are retained and independently checked by `benchmarks/verify_calibration.py`.
 
-## Tuned SQL paths and direct backend comparison
+## Tuned MMDB SQL paths against SQLite and Turso
 
-A focused million-row diagnostic using 8 KiB SST blocks, repeated-key admission, a three-second warmup and three-second measurements completed 72 of 72 verified trials. The [summary](results/tuned-sql-summary.json) records the raw SHA-256 `98c81fb03ca92625feb0699317527e7e5b5bc31af12bd2e7c6a2588bd0fc7ab6` and environment. For the candidate, large one-reader point throughput improved from the preceding short warm-run 103,785 to 231,452 requests/s. Large 16-reader point and range throughput reached 1,655,148 and 970,138 requests/s. These runs change both layout and timing, and are not an isolated causal estimate.
+A focused million-row diagnostic using 8 KiB SST blocks, repeated-key admission, a three-second warmup and three-second measurements completed 72 of 72 verified trials. The [summary](results/tuned-sql-summary.json) records the raw SHA-256 `98c81fb03ca92625feb0699317527e7e5b5bc31af12bd2e7c6a2588bd0fc7ab6` and environment. With the tuned adapter, large one-reader point throughput improved from the preceding short warm-run 103,785 to 231,452 requests/s. Large 16-reader point and range throughput reached 1,655,148 and 970,138 requests/s. These runs change both layout and timing, and are not an isolated causal estimate.
 
 A million-row MMDB run with five-second warmup and three-second measurement intervals verified 47 of 48 trials. One saturated Turso writer case missed its deadline. The incomplete pairing remains invalid. [MMDB summary](results/paired-mmdb-summary.json)
 
-| Selected workload | Candidate MMDB SQL requests/s | Its SQLite / Turso baselines  |
+| Selected workload | MMDB SQL requests/s | Its SQLite / Turso baselines  |
 |---|---:|---: |
 | Large point, 1 connection | 217,502 | 207,095 / 316,371  |
 | Large point, 4 connections | 562,305 | 912,384 / 817,978  |
@@ -108,9 +108,9 @@ A million-row MMDB run with five-second warmup and three-second measurement inte
 | Resident durable write, 16 connections | 17,692 | 1,946 / invalid  |
 | Large 50:50 transfer mix, 1 connection | 4,064 | 3,778 / 3,617  |
 
-For the candidate's large covered ranges, the one- and four-reader p99 values were 4.3 and 5.0 us, versus the corresponding SQLite 7.7 and 10.1 us and Turso 8.3 and 10.4 us. Large point throughput and tail latency still regress against Turso; the one-writer durable p99 was 1,649 us versus 1,354 and 1,341 us. The release gate remains open.
+For this adapter's large covered ranges, the one- and four-reader p99 values were 4.3 and 5.0 us, versus the corresponding SQLite 7.7 and 10.1 us and Turso 8.3 and 10.4 us. Large point throughput and tail latency still regress against Turso; the one-writer durable p99 was 1,649 us versus 1,354 and 1,341 us. The release gate remains open.
 
-The same study identifies native single-writer starvation in some saturated baseline runs. The next manifest uses an identical optional FIFO client write-admission policy for both baselines while keeping their native WAL/FULL acknowledgments. Wait is measured inside the business request. This strengthens the comparison and requires independent recalibration; earlier native-admission results remain intact.
+Some saturated baseline runs showed single-writer admission delays. Subsequent manifests enabled the same FIFO client admission policy for SQLite and Turso, preserved their native WAL/FULL acknowledgments and included waiting in each business request. [Independent calibration](m3-acceptance.md#calibration-findings)
 
 ## Rejected native point-cache experiments
 
@@ -130,7 +130,7 @@ A scratch-only read study changed only the immutable SST read transport from pos
 
 The mapped process reported a 377,572 KiB high-water RSS compared with 60,528 KiB at the end of the positional process's runs. Mapping file pages is distinct from retaining heap blocks, but the additional resident-address-space footprint is material. [Positional data](results/mmdb-native-read-buffered.csv), SHA-256 `822d0e80fc1f495d6d06e8791e4a5cea61ab5a824bb6f0324ffc446e247f73b5`; [mapped data](results/mmdb-native-read-mapped.csv), SHA-256 `e556c06125262be7ad13c07d33919bbcb9233afef2dd2d39769c3c3a7641d082`.
 
-This justified the explicitly authorized **local, optional** native experiment. MMDB revision `e74abe5` adds a bounded read-only raw SST mapping budget, positional fallback, resource gauges, and exact copy/validation tests while preserving the ordinary reader as the default. The sibling mqlite branch `experiment/mmdb-mapped-sst` at `472b51a` compares buffered and mapping-enabled SQL against SQLite with an equivalent verified `mmap_size` allowance and the pinned Turso SDK (no configurable file mapping option). It samples live PSS as well as peak RSS. Neither branch is pushed; the original MMDB master and mqlite default dependency are unchanged. The explicit mapping-fault failure trade-off is documented in the native branch.
+Experimental MMDB revision `e74abe5` added bounded read-only SST mappings, positional fallback and resource gauges. mqlite revision `472b51a` compared that build with SQLite using a verified `mmap_size` allowance. Turso 0.8.4 used its ordinary file path. The experiment measured live PSS and peak RSS. [Mapped-reader review and fault behavior](implementation-review.md#isolated-native-mapped-reader-experiment)
 
 A separate scratch-only WAL experiment preallocated 8 MiB physical extents per new WAL without changing its logical length or sync policy. Medians over three raw native write rounds were:
 
@@ -158,7 +158,7 @@ The isolated SQL experiment compared three independently seeded configurations w
 | Mapping allowance 512 MiB | 289,586 | 316,179 | 280,490 | 328,510 | 8.91 |
 | Mapping allowance 64 MiB | 228,852 | 263,069 | 328,252 | 63,216 | 10.12 |
 
-Mapping alone does not resolve the large-point tail or four-reader shortfall; the full allowance also increases file-backed process residency substantially. It remains optional, not the recommended default.
+The mapped build still missed the large-point tail and four-reader throughput targets. Raising the allowance to 512 MiB increased its PSS from 30,182 to 328,510 KiB. mqlite uses the positional reader in published MMDB 6.0.5.
 
 Scratch-only native read experiments then separated index-leaf lookup from data-block I/O. Native 8 KiB blocks with the original leaf path, a flattened decoded index, and retained existing validated partitioned leaves were compared across smaller data-block sizes. All [raw study CSVs](results/native-retained-index) are preserved. The native seed and workload use the same million-row data shape and native 4 MiB block cache; the scratch retention variants were unbounded prototypes, so these are not equal-budget SQL results.
 
@@ -171,11 +171,11 @@ Scratch-only native read experiments then separated index-leaf lookup from data-
 | Retained leaves, 1 KiB blocks | 448,941 | 1,210,266 | 4.92 / 10.60 | 73,376 |
 | Retained leaves, mapped 2 KiB blocks | 680,851 | 1,677,435 | 3.93 / 9.11 | 356,988 |
 
-Retaining the existing validated partitioned index is simpler and requires less metadata than flattening decoded index entries. The 2 KiB buffered path is the next measured candidate because it improves scalar throughput without requiring file mappings or the flattened metadata. The independent native experiment's commit `b27b963` implements an explicit whole-file index reservation and fallback, reconciles actual allocation sizes, and retains native CRC, structural validation and MVCC semantics. The downstream comparison reserves its index allowance within a common all-engine cache budget and records actual memory and retention coverage. None of these short studies is a formal M3 pass.
+Retaining the existing validated partitioned index is simpler and requires less metadata than flattening decoded index entries. The next SQL experiment used the 2 KiB buffered layout with validated index leaves. Experimental MMDB revision `b27b963` reserved capacity for a file’s index, reconciled actual allocation sizes and fell back to the ordinary read path when the reservation failed. It retained native CRC, structural validation and MVCC semantics. The downstream comparison reserves its index allowance within a common all-engine cache budget and records actual memory and retention coverage. None of these short studies is a formal M3 pass.
 
 ### Bounded retained-index SQL results
 
-The local native revision `b27b963` and downstream revision `6511041` ran 12 selected million-row scenarios with a common 32 MiB requested cache budget, including a 12 MiB allowance for validated retained leaves subtracted from the candidate's ordinary cache budget. The SST block size was 2 KiB and file mapping was disabled. All 72 trials reconciled. See the [actual per-trial summary and resource data](results/retained-index-sql-summary.json), raw sample SHA-256 `c46e5b10962ef32f18807cab102ecbaf5cfabd71f9220835693777592917e54d`. The candidate reported approximately 11.1 MB of retained index and no capacity fallback in the one-reader point trial.
+Experimental MMDB revision `b27b963` and mqlite revision `6511041` ran 12 selected million-row scenarios with a common 32 MiB requested cache budget, including a 12 MiB allowance for validated retained leaves subtracted from the candidate's ordinary cache budget. The SST block size was 2 KiB and file mapping was disabled. All 72 trials reconciled. See the [actual per-trial summary and resource data](results/retained-index-sql-summary.json), raw sample SHA-256 `c46e5b10962ef32f18807cab102ecbaf5cfabd71f9220835693777592917e54d`. The candidate reported approximately 11.1 MB of retained index and no capacity fallback in the one-reader point trial.
 
 | Workload | Connections | Candidate throughput | SQLite | Turso | Candidate / SQLite / Turso p99 (us) |
 |---|---:|---:|---:|---:|---:|
@@ -189,7 +189,7 @@ The local native revision `b27b963` and downstream revision `6511041` ran 12 sel
 | Large read-heavy mix | 1 | 35,649 | 34,536 | 34,386 | 575 / 6,946 / 10,295 |
 | Large transfer mix | 1 | 3,965 | 3,702 | 3,631 | 1,068 / 18,977 / 18,018 |
 
-The selected regular read/write paths are closer to both baselines with much lower process residency than the full mapping configuration. Large point tail latency, some point-throughput cells and high-concurrency durable acknowledgment tails remain outside the strict individual cap. Subsequent candidate work avoids duplicate native cold-block validation/search work and hot shared read metrics/root acquisition overhead. Full-matrix diagnostics and independent calibration are still required.
+The selected regular read/write paths are closer to both baselines with much lower process residency than the full mapping configuration. Large point tail latency, some point-throughput cells and high-concurrency durable acknowledgment tails remain outside the strict individual cap. Subsequent MMDB experiments changed cold-block lookup and read counters. mqlite also reduced the cost of acquiring the published snapshot. The 60-scenario diagnostic below measured those changes together.
 
 ### Actual release journal interruption smoke
 
@@ -220,12 +220,12 @@ Selected large-set throughput at 16 connections (confirmed business requests/s):
 | 95:5 read/write mix | 359,484 | 25,386 | 26,278 |
 | 50:50 cross-table transfer mix | 28,850 | 2,814 | 2,748 |
 
-The subsequent independent calibration used the frozen follow-up downstream revision `1a0d18eedf07aacb3fb4b252f61612992fccbc35` (same native revision and storage geometry; writer distributions and host-affinity provenance added), the full 60-scenario template, distinct dataset seed, common FIFO baseline admission, and a fixed affinity of 24 distinct physical cores for all three engines. The run recorded its environment and every completed trial. The eventual registration retains 12 paired rounds, 30-second warmup and 180-second measurement intervals. The timed portions alone total about 252 hours for 4,320 trials, not counting data reset, verification, and maintenance. The official statistical and individual-regression gate is unchanged.
+The subsequent independent calibration used the frozen follow-up downstream revision `1a0d18eedf07aacb3fb4b252f61612992fccbc35` (same native revision and storage geometry; writer distributions and host-affinity provenance added), the full 60-scenario template, distinct dataset seed, common FIFO baseline admission, and a fixed affinity of 24 distinct physical cores for all three engines. The run recorded its environment and every completed trial. The planned registration required 12 paired rounds with 30-second warmup and 180-second measurement intervals. The timed portions alone total about 252 hours for 4,320 trials, not counting data reset, verification, and maintenance. The official statistical and individual-regression gate is unchanged.
 
 ### First independent calibration: incomplete saturation stage
 
 The calibration on the identified binary SHA-256 `32cd08952189c069e1dc4b8fd16de7f20573e49704938b5dfe11d59a9f7a9594` stopped according to the registered invalid-trial rule after all three observations of scenario 38 (`batch_write`, 16 connections, resident set). Of 117 completed throughput observations, 116 fully verified. SQLite's trial recorded 5,276 measured business requests, 5,261 successes, 15 known client-writer admission deadline failures, one late success, zero unknown outcomes and zero retries. All 16 worker counts were nearly identical. The candidate and Turso trials in that same scenario verified. No latency-stage manifest or calibrated release manifest was created.
 
-The failure is consistent with one prolonged writer service interval (or a scheduling stall) delaying the other FIFO writers, rather than starvation by repeated successful acquisition. The raw sample does not attribute the stall to a particular syscall or engine stage. Do not score it using surviving successes, construct rates from the incomplete matrix, or select a favorable rerun. All [117 compact trial records](results/candidate-first-calibration-incomplete.json) are retained; raw 280,458-byte JSONL SHA-256 `0ff9d24d6eed434c122c2992e5414923c0c0d220b31580b36d61a8506e543a9c`. The original raw file, stderr, template and environment remain in the first calibration directory. Further targeted diagnosis and a new complete independent calibration are deferred until after the functional implementation goal. No performance measurements remain running under that goal.
+The failure is consistent with one prolonged writer service interval (or a scheduling stall) delaying the other FIFO writers, rather than starvation by repeated successful acquisition. The raw sample does not attribute the stall to a particular syscall or engine stage. Do not score it using surviving successes, construct rates from the incomplete matrix, or select a favorable rerun. All [117 compact trial records](results/candidate-first-calibration-incomplete.json) are retained; raw 280,458-byte JSONL SHA-256 `0ff9d24d6eed434c122c2992e5414923c0c0d220b31580b36d61a8506e543a9c`. The original raw file, stderr, template and environment remain in the first calibration directory. Subsequent release calibration used published MMDB 6.0.5 and completed all 60 scenarios. [Published-engine calibration](m3-acceptance.md#calibration-findings)
 
-The exact unpublished native and downstream source histories are also preserved in local Git bundles. Git bundle recovery into fresh bare repositories with the appropriate base histories reproduced their original commit identities; `git fsck` passed for both reconstructed candidate histories. The native bundle SHA-256 is `00593171c3a588a3e6d18f9d92ada16fc3d807bca574f1fd5fd9d9c31ccccab3`; the downstream bundle is `1290b75d3521cc0efeac857bd71ffc6e36f1290f88faf591dc80769a5d630fb8`. Both worktrees and the native master remain unchanged. The archives are not dependencies of the main branch and have not been pushed.
+The exact unpublished native and downstream source histories are also preserved in local Git bundles. Git bundle recovery into fresh bare repositories with the appropriate base histories reproduced their original commit identities; `git fsck` passed for both reconstructed candidate histories. The native bundle SHA-256 is `00593171c3a588a3e6d18f9d92ada16fc3d807bca574f1fd5fd9d9c31ccccab3`; the downstream bundle is `1290b75d3521cc0efeac857bd71ffc6e36f1290f88faf591dc80769a5d630fb8`. The archived calibration sources are mqlite `1a0d18eedf07aacb3fb4b252f61612992fccbc35` and MMDB `70e11de48ca0c3c3a04a470915e5af1523cb9702`.
