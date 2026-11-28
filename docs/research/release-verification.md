@@ -1,56 +1,21 @@
-# Implementation verification status
-
-The supported SQL, transaction and lifecycle contracts passed functional verification. The [acceptance matrix](functional-completion.md#acceptance-matrix) maps them to tests. The formal M3 performance comparison and deployment-specific power-loss checks remain open.
+# MMDB implementation verification
 
 ## Test run
 
-On the Linux x86_64 development host with redb 5.0.0, optional MMDB 6.0.5, and the official PostgreSQL 18.1 reference process:
-
-| Command or configuration | Result |
-|---|---:|
-| `cargo test --locked --offline` | 89 passed, one PostgreSQL test excluded by its explicit external-process flag |
-| `cargo test --locked --offline --all-features` | 111 passed, one external-process test excluded |
-| `MQLITE_TEST_BACKEND=mmdb cargo test --locked --offline --all-features` | 111 passed, one external-process test excluded |
-| PostgreSQL 18.1 differential test, explicitly run with redb | Passed |
-| PostgreSQL 18.1 differential test, explicitly run with MMDB | Passed |
-| `cargo clippy --locked --offline --all-targets --all-features -- -D warnings` | Passed |
-| Benchmark workload, round journal and scoring tests | Nine Rust and twenty Python tests passed |
-
-The counts include unit, integration and rustdoc tests. Backend-specific cases select their required native backend. The PostgreSQL test launches a separate PostgreSQL 18.1 process with C collation. [Reproduction commands](../../tests/README.md) · [Physical image provenance](../../tests/fixtures/README.md)
-
-### Isolated native experiments
-
-| Checkpoint | Result |
-|---|---|
-| Native MMDB experiment `70e11de` | 477 native library tests passed. The matching downstream candidate passed 93 shared/feature tests, a PostgreSQL 18.1 comparison and a separate public API serial-history test. |
-| Archived downstream source `1a0d18e` | Seven storage unit tests and eight backup/migration integration tests passed with the same local native dependency and the added backup hooks. |
-| No-replace publication race and parent sync | The targeted seven-test storage suite passed on both main configurations. |
+On the Linux x86_64 development host, the MMDB-only build passed 107 unit, integration and documentation tests. The normally ignored external PostgreSQL 18.1 comparison also passed when invoked explicitly. The benchmark harness passed nine Rust and twenty Python tests. [Commands](../../tests/README.md) · [Scope of the functional contract](functional-completion.md)
 
 ## Recovery and consistency evidence
 
-| Scenario | redb default | Optional MMDB candidate |
-|---|---|---|
-| SQL rollback, failed explicit transaction, savepoint replay, DDL and secondary index consistency | Actual tests, including seeded full-snapshot reference | Same shared tests |
-| Business rejection after an earlier successful SQL statement, successful cross-table transfer and duplicate receipt | Public application workflow, durable reopen and old-snapshot comparison | Same public workflow |
-| Failure after two successful savepoint replay edits | Test-only injection during real SQL rollback-to-savepoint; the whole writer is abandoned, SQL COMMIT reports rollback, and reopen preserves all prior row/index/catalog state | Same shared test |
-| Public closure during native commit sync failure | Actual native I/O injection, closure invoked exactly once, `CommitUnknown`, blocked new writes and all-or-none recovery | Separate native WAL/group-fault injection and application closure tests; the redb synchronization-hook regression is backend-specific |
-| Read snapshots overlapping confirmed writers, fresh reads after acknowledgment | Actual concurrent tests | Actual concurrent tests plus stale cache insertion interleaving |
-| Concurrent unique and foreign-key operations | Serialized native writer tests | Serializable dependency and group-conflict tests |
-| Actual concurrent SQL history against a serial model | 32 seeds, four concurrent writers, eight operations each; all committed read/affected outcomes and final rows match a real-time-compatible serial order | Same history test on the published MMDB adapter and the isolated tuned native candidate, with primary/secondary ranges, writes, inserts and deletes |
-| Conflict on missing point, empty range, stale read-modify-write and write skew | Native serializable writer model plus SQL tests | Deterministic conflicting histories rejected with SQLSTATE 40001 |
-| Native commit synchronization error and disk-full write error | Actual injected redb StorageBackend errors, CommitUnknown, admission fault latch and reopen reconciliation | [Actual test-only native WAL injection](native-mmdb-faults/README.md) through public SQL with one and eight writers; eight pinned upstream native fault/recovery tests also passed |
-| Failure before a grouped native write | Native redb failure tests cover unknown commit outcomes | Deterministic coordinator injection; no group rows or indexes become durable |
-| Failure after an actual successful WalSync and before publication/acknowledgment | Not a separate native hook | Deterministic coordinator injection; all disjoint accepted rows and indexes are recovered, callers see CommitUnknown, subsequent admission requires reopen |
-| Commit worker panic with a pending request | No separate coordinator thread | Deterministic poisoned-queue test; all callers complete and close attempts native cleanup |
-| Process terminated before commit or after commit before receipt | Actual child termination with an external confirmed receipt, repeated reopen | Same recovery test with MMDB selected |
-| Verified cold backup, corrupt backup rejection, restore and continued writing | Actual tests, including archived physical format | Actual directory backup and restore tests |
-| Destination failure after a successful native close; interruption during copy, before rename and after rename before parent sync; competing backup and uncertain publication | Actual failed-destination test, three subprocess interruption points, no-replace race and injected parent-sync boundary error; old and new copies are independently verified and the source remains readable | Same tests with the selected directory backend and native publication path |
-| Future physical or logical format, unknown required feature flags | Test-owned native metadata and a checksum-consistent future transfer stream; rejected repeatedly without rewriting the metadata or publishing the target | Same future physical metadata cases and cross-engine logical transfers |
-| Versioned logical format and cross-engine migration | Real archived redb image, verified logical export and import | Bidirectional migration with byte-identical re-export, bounded offline batches and reconstructed indexes |
-| Physical power loss or device write-cache failure | Not tested on physical hardware | Not tested on physical hardware |
-
-The coordinator injections and native I/O hooks prove their respective classification and publication boundaries, not an actual device failure. Process termination is not physical power loss. The platform still needs target-device validation appropriate to the deployment filesystem and hardware. See the [implementation review](implementation-review.md) for independent source review dispositions.
+| Scenario | Evidence |
+|---|---|
+| Concurrent writers, absent reads and overlapping ranges | Optimistic validation rejects stale decisions. Independent writes can commit. [Transaction acceptance](../../tests/mmdb.rs) · [Serial histories](../../tests/serial_histories.rs) |
+| Future metadata or damaged logical exports | Invalid formats are rejected before publication. [Physical format tests](../../src/storage/tests.rs) · [Logical import](../../tests/logical_migration.rs) |
+| Savepoint replay fails partway | The session abandons the transaction and a partial restore cannot commit. [Session regression](../../src/session.rs) |
+| Commit fault before write or after durable sync | The coordinator distinguishes a rejected group from an uncertain receipt. Native append and sync hooks exercise real MMDB error paths in a disposable build. [Coordinator tests](../../src/storage/mmdb_store.rs) · [Native reproduction](native-mmdb-faults/README.md) |
+| Process termination and interrupted backup | External receipts, verified directory backups and no-replace publication are checked after reopen. [Recovery](../../tests/recovery.rs) · [Backup](../../tests/backup.rs) |
+| Existing data | The current library opens, backs up, restores, modifies and reopens a closed MMDB 6.0.5 fixture from mqlite revision `62fb936`. [Fixture](../../tests/fixtures/README.md) |
+| Device power loss | Hardware-specific power-loss validation remains open. |
 
 ## Performance status
 
-The [diagnostics](performance-diagnostics.md) retain preliminary measurements and structural bottleneck investigations, including a complete, valid, 360-trial one-round candidate diagnosis. Its descriptive geometric gains are about 2.85 against SQLite and 3.09 against Turso, but isolated p99 cells still exceed the release magnitude cap. The [benchmark package](../../benchmarks/README.md) implements independent calibration, exact request verification, paired scoring, resource measurement and interruption-safe registered rounds. The first independent calibration stopped after 117 throughput observations because a saturated SQLite trial had admission deadline failures and a late success. Its complete observations remain archived; no accepted release manifest exists. At the revised implementation checkpoint, performance evaluation was deliberately deferred to the next phase while the functional contract was completed. No complete valid registered M3 matrix with both required confidence bounds and all regression caps has been produced yet. There is no release approval for either backend.
+The [operator measurements](query-operator-performance.md) and [million-row diagnostics](performance-diagnostics.md) describe particular builds and workloads. The complete registered M3 calibration and paired release comparison against both SQLite and Turso remain open.

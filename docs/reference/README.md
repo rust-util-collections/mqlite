@@ -1,6 +1,6 @@
 # Engineering reference
 
-Use the [system design](../design.md) for mqlite's public contract and the guides below to trace its implementation. Both storage backends share the SQL frontend, catalog, logical encoding and application API.
+Use the [system design](../design.md) for the public SQL contract and the guides below to trace its implementation.
 
 | Question | Guide |
 |---|---|
@@ -19,4 +19,4 @@ Use the [system design](../design.md) for mqlite's public contract and the guide
 | M2 · Application workflows | Indexes, constraints, joins, aggregation, savepoints, bounded execution and verified restore | [Functional acceptance matrix](../research/functional-completion.md#acceptance-matrix) |
 | M3 · Release verification | Fault and recovery evidence, format fixtures, platform resource reports and two independent SQL performance comparisons | [Verification matrix and open work](../research/release-verification.md) |
 
-The [test guide](../../tests/README.md) gives commands for both backends and PostgreSQL 18 comparisons. The [storage decision](../decisions/0001-storage-engine.md) explains when the team would reconsider redb. Use the [research index](../research/README.md) to find the original reviews, probes and measured results.
+The [test guide](../../tests/README.md) gives reproduction commands. See the [storage decision](../decisions/0001-storage-engine.md) and the [research index](../research/README.md) for the implementation rationale and measured results.

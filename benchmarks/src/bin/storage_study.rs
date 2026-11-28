@@ -8,10 +8,8 @@ use std::{
 };
 
 use mmdb::{DB, DbOptions, DurabilityMode, WriteBatch, WriteOptions};
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rows");
 
 fn exercise(
     threads: usize,
@@ -60,41 +58,6 @@ fn exercise(
     })
 }
 
-fn redb(dir: &std::path::Path, count: usize, seconds: f64) -> Result<(f64, f64)> {
-    let mut builder = redb::Database::builder();
-    builder.set_cache_size(16 * 1024 * 1024);
-    let db = builder.create(dir.join("redb"))?;
-    let mut init = db.begin_write()?;
-    init.set_durability(redb::Durability::Immediate)?;
-    {
-        init.open_table(TABLE)?;
-    }
-    init.commit()?;
-    let (rate, p99, counts) = exercise(count, seconds, |id, value| {
-        let mut tx = db.begin_write()?;
-        tx.set_durability(redb::Durability::Immediate)?;
-        {
-            tx.open_table(TABLE)?
-                .insert(id.to_be_bytes().as_slice(), value)?;
-        }
-        tx.commit()?;
-        Ok(())
-    })?;
-    let read = db.begin_read()?;
-    let table = read.open_table(TABLE)?;
-    for (id, expected) in counts.iter().enumerate() {
-        let value = table.get(id.to_be_bytes().as_slice())?.unwrap();
-        assert_eq!(
-            u64::from_be_bytes(value.value()[..8].try_into().unwrap()),
-            *expected
-        );
-    }
-    drop(table);
-    read.close()?;
-    db.close()?;
-    Ok((rate, p99))
-}
-
 fn mmdb(dir: &std::path::Path, count: usize, seconds: f64) -> Result<(f64, f64)> {
     let db = DB::open(DbOptions::default(), dir.join("mmdb"))?;
     let options = WriteOptions::default().with_durability(DurabilityMode::WalSync);
@@ -127,16 +90,7 @@ fn main() -> Result<()> {
             let dir = tempfile::Builder::new()
                 .prefix("native-")
                 .tempdir_in(&path)?;
-            let (redb, mmdb) = if round % 2 == 0 {
-                (
-                    redb(dir.path(), count, seconds)?,
-                    mmdb(dir.path(), count, seconds)?,
-                )
-            } else {
-                let m = mmdb(dir.path(), count, seconds)?;
-                (redb(dir.path(), count, seconds)?, m)
-            };
-            println!("{count},{round},redb,{:.2},{:.2}", redb.0, redb.1);
+            let mmdb = mmdb(dir.path(), count, seconds)?;
             println!("{count},{round},mmdb,{:.2},{:.2}", mmdb.0, mmdb.1);
         }
     }

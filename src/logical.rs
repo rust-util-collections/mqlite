@@ -337,13 +337,7 @@ impl Database {
         // This is an early-flush target, not a second transaction limit. A
         // single oversized row may own a batch. The row, dependency and
         // overlay paths still enforce their individual configured hard limits.
-        let batch_budget = budget / 4;
-        #[cfg(feature = "mmdb-prototype")]
-        let batch_budget = if options.backend == crate::Backend::MmdbPrototype {
-            batch_budget.min(options.mmdb_transaction_memory_limit / 8)
-        } else {
-            batch_budget
-        };
+        let batch_budget = (budget / 4).min(options.mmdb_transaction_memory_limit / 8);
         let mut active: Option<TxnView> = None;
         let mut batch_bytes = 0usize;
         let mut batch_rows = 0usize;

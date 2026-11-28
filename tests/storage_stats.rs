@@ -1,13 +1,11 @@
 //! Resource gauges are accessible without exposing native storage handles.
 
-mod support;
-
 use mqlite::{Database, ErrorKind};
 
 #[test]
 fn storage_gauges_are_available_throughout_open_lifetime() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let options = support::options();
+    let options = mqlite::DatabaseOptions::default();
     let db = Database::create_new(&dir.path().join("db"), options.clone())?;
     let before = db.storage_stats()?;
     let mut c = db.connect()?;
@@ -22,12 +20,10 @@ fn storage_gauges_are_available_throughout_open_lifetime() -> mqlite::Result<()>
     let after = db.storage_stats()?;
     assert!(after.cache_read_hits >= before.cache_read_hits);
     assert!(after.cache_read_misses >= before.cache_read_misses);
-    #[cfg(feature = "mmdb-prototype")]
-    if options.backend == mqlite::Backend::MmdbPrototype {
-        assert!(after.bytes_written.unwrap() > before.bytes_written.unwrap());
-        assert!(after.logical_cache_bytes > 0);
-        assert!(after.memtable_bytes > 0);
-    }
+
+    assert!(after.bytes_written.unwrap() > before.bytes_written.unwrap());
+    assert!(after.logical_cache_bytes > 0);
+    assert!(after.memtable_bytes > 0);
     drop(c);
     db.checkpoint()?;
     db.storage_stats()?;
@@ -40,7 +36,7 @@ fn storage_gauges_are_available_throughout_open_lifetime() -> mqlite::Result<()>
 fn ddl_writer_hold_and_commit_metrics_are_separate_from_data_writes() -> mqlite::Result<()> {
     use mqlite::Mode;
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut connection = db.connect()?;
     connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)", &[])?;
     let created = db.stats();
@@ -79,7 +75,7 @@ fn offline_checkpoint_and_compaction_preserve_data_and_require_drained_connectio
     use mqlite::ValueRef;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let options = support::options();
+    let options = mqlite::DatabaseOptions::default();
     let db = Database::create_new(&path, options.clone())?;
     let mut c = db.connect()?;
     c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT UNIQUE)", &[])?;

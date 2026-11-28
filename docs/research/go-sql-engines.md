@@ -1,6 +1,6 @@
 # What mqlite can learn from Go SQL engines
 
-At mqlite revision `de53441`, the clearest opportunity is to evaluate an index-resident filter before fetching a row needed only for output. A second opportunity is to keep only the columns a group needs. Both showed up through the public Rust API on redb and MMDB. The observations below are operation counts and memory-limit outcomes. Latency and throughput gains still require measurement.
+At mqlite revision `de53441`, the clearest opportunity is to evaluate an index-resident filter before fetching a row needed only for output. A second opportunity is to keep only the columns a group needs. Both showed up through the public Rust API on MMDB. The observations below are operation counts and memory-limit outcomes. Latency and throughput gains still require measurement.
 
 ## Implementations examined
 
@@ -17,7 +17,7 @@ With `CGO_ENABLED=0`, ChaiSQL's `TestEncoding` and `TestIndexScan` passed with i
 
 ChaiSQL's index iterator returns a key-backed `LazyRow`. The first column access can load the base row, which the object then reuses. mqlite already goes further for fully covered queries. The missing case is **a covered filter with an uncovered projection**. Its secondary index entry already contains the indexed values and primary-key suffix. Both the streaming scan and the short-range scan fetch the base row as soon as `access.covered` is false. The residual predicate runs downstream. [ChaiSQL index scan](https://github.com/chaisql/chai/blob/e53516f8185cac23ea7437592022c5852adc01fd/internal/stream/index/scan.go#L148-L165) · [LazyRow](https://github.com/chaisql/chai/blob/e53516f8185cac23ea7437592022c5852adc01fd/internal/database/row.go#L25-L69) · [mqlite scans](../../src/exec/scan.rs)
 
-**Local probe.** Create `t(id INTEGER PRIMARY KEY, bucket INTEGER, note TEXT)` with an index on `bucket`. Insert IDs 1 through 64, all in bucket 7, with notes `row-1` through `row-64`. Execute each query and exhaust its cursor. Read `Rows::stats()`. Both backends gave the same results.
+**Local probe.** Create `t(id INTEGER PRIMARY KEY, bucket INTEGER, note TEXT)` with an index on `bucket`. Insert IDs 1 through 64, all in bucket 7, with notes `row-1` through `row-64`. Execute each query and exhaust its cursor. Read `Rows::stats()`. The figures are from MMDB.
 
 ```sql
 SELECT id   FROM t WHERE bucket=7 AND id % 32=0 ORDER BY id LIMIT 2;
@@ -30,7 +30,7 @@ SELECT note FROM t WHERE bucket=7 AND id % 32=0 ORDER BY id LIMIT 2;
 | `note` | row-32, row-64 | 64 | 64 |
 | Covered ID scan, then two primary-key lookups in one read-only transaction | row-32, row-64 | 64 | 2 |
 
-The last row is a control using today's public API. Read and drop the ID cursor, then reuse `SELECT note FROM t WHERE id=$1` for each returned ID inside the same transaction. It returned identical notes with 62 fewer logical row lookups on each backend. A single-statement implementation could avoid the extra SQL calls.
+The last row is a control using today's public API. Read and drop the ID cursor, then reuse `SELECT note FROM t WHERE id=$1` for each returned ID inside the same transaction. It returned identical notes with 62 fewer logical row lookups on MMDB. A single-statement implementation could avoid the extra SQL calls.
 
 **First experiment.** Start with single-table, read-only plans where the *whole* residual can be evaluated from the index and primary-key suffix. Keep its original expression and SQL NULL/error semantics. Fetch the base row only after the residual yields TRUE. The target for the second query is **64 visits and 2 lookups**. Check selective and unselective filters, both scan paths, reverse order, OFFSET and old snapshots. Count LIMIT after all applicable filters. Extending this to optimistic writers also requires verifying point and range dependencies. [Access selection](../../src/plan/access.rs) · [Expression evaluation](../../src/expr.rs) · [MMDB transaction view](../../src/storage/mmdb_store.rs)
 
@@ -38,7 +38,7 @@ The last row is a control using today's public API. Read and drop the ID cursor,
 
 immudb's planner checks whether index order covers the grouping columns and arranges a sort when needed. Its group reader updates one current group and emits it at the next boundary. mqlite currently disables covering access for grouped plans. Its hash table stores the group key, a clone of the entire first input row and the aggregate values for each group. [immudb scan selection](https://github.com/codenotary/immudb/blob/86e956fc33214c0f69154587908446d15cc22a88/embedded/sql/stmt.go#L3309-L3381) · [Group reader](https://github.com/codenotary/immudb/blob/86e956fc33214c0f69154587908446d15cc22a88/embedded/sql/grouped_row_reader.go#L184-L228) · [mqlite planner](../../src/plan/mod.rs) · [mqlite group state](../../src/exec/query.rs)
 
-**Local probe.** Use the schema above and a 16 KiB statement memory budget. Insert 64 IDs with `bucket = id % 8` and index `bucket`. Run `SELECT bucket, COUNT(*) FROM t GROUP BY bucket ORDER BY bucket`. With one ASCII byte in each `note`, each backend returned eight groups of eight. With 4,096 ASCII bytes in each `note`, both returned `ResourceLimit`. Both plans showed `TableScan → Aggregate → Sort`. The query never references `note`.
+**Local probe.** Use the schema above and a 16 KiB statement memory budget. Insert 64 IDs with `bucket = id % 8` and index `bucket`. Run `SELECT bucket, COUNT(*) FROM t GROUP BY bucket ORDER BY bucket`. With one ASCII byte in each `note`, MMDB returned eight groups of eight. With 4,096 ASCII bytes in each `note`, MMDB returned `ResourceLimit`. Both table layouts used `TableScan → Aggregate → Sort`. The query never references `note`.
 
 **First experiment.** Retain only the bound values needed for grouping, projection, HAVING and final ordering, plus the aggregate state. Re-run both inputs under the same budget. A second experiment can exploit an index that proves each group is contiguous. Restrict the first streaming implementation to simple grouped columns on one source. Check nullable keys, empty input, aggregate overflow, HAVING and incompatible output order. Ordered input bounds the number of *active groups*. A later sort can still require output buffering.
 
@@ -46,7 +46,7 @@ immudb's planner checks whether index order covers the grouping columns and arra
 
 go-mysql-server rewrites a sort followed by a finite limit into Top-N, with a heap capacity based on `OFFSET + LIMIT`. It consumes the input, discards worse candidates and puts the retained rows in output order. mqlite already stops early when an index supplies the required order. For an unordered input it currently builds every output row and sort key, sorts the entire vector and then applies OFFSET and LIMIT. [Go planner rule](https://github.com/dolthub/go-mysql-server/blob/5d724882692f259bcd232753076f18e38343dec8/sql/analyzer/topn.go#L24-L55) · [Go heap operator](https://github.com/dolthub/go-mysql-server/blob/5d724882692f259bcd232753076f18e38343dec8/sql/iters/rel_iters.go#L77-L109) · [mqlite materialization](../../src/exec/query.rs)
 
-The existing resource test expects an unordered `ORDER BY score DESC LIMIT 3` over 64 rows to exceed a 1 KiB budget. It passed on both backends. A bounded operator still examines every qualifying input, but retains at most `OFFSET + LIMIT` candidates between iterations. Charge actual live bytes, including variable-width values and the incoming candidate. Use checked arithmetic and the existing ordering and NULL rules. Compare with full sort using a unique tie-breaker, and keep a separate case that genuinely exceeds the budget. Measure peak bytes and comparisons as well as elapsed time. [Resource-limit regression](../../tests/resource_limits.rs)
+The existing resource test expects an unordered `ORDER BY score DESC LIMIT 3` over 64 rows to exceed a 1 KiB budget. It passed on MMDB at the study revision. A bounded operator still examines every qualifying input, but retains at most `OFFSET + LIMIT` candidates between iterations. Charge actual live bytes, including variable-width values and the incoming candidate. Use checked arithmetic and the existing ordering and NULL rules. Compare with full sort using a unique tie-breaker, and keep a separate case that genuinely exceeds the budget. Measure peak bytes and comparisons as well as elapsed time. [Resource-limit regression](../../tests/resource_limits.rs)
 
 ### Try a projection map before changing the row format
 

@@ -5,8 +5,8 @@ The [system design](../design.md) describes supported behavior. The records belo
 | Question | Record |
 |---|---|
 | Which application contracts have passed? | [Functional acceptance matrix and test counts](functional-completion.md) |
-| What happened under commit faults, process termination and interrupted backup? | [Verification matrix by backend](release-verification.md#recovery-and-consistency-evidence) · [Native MMDB fault reproduction](native-mmdb-faults/README.md) |
-| Why is redb the default? | [Adopted storage decision](../decisions/0001-storage-engine.md) · [Original comparison of redb, MMDB and VSDB](storage-evaluation.md) |
+| What happened under commit faults, process termination and interrupted backup? | [MMDB verification matrix](release-verification.md#recovery-and-consistency-evidence) · [Native MMDB fault reproduction](native-mmdb-faults/README.md) |
+| Why MMDB, and what could improve the integration? | [Storage decision](../decisions/0001-storage-engine.md) · [Upstream proposal](../proposals/mmdb-durable-write-report.md) · [Native storage research](storage-evaluation.md) |
 | Which Go SQL engine designs are worth testing in mqlite? | [Index lookups, group state, Top-N, row layout and commit timings](go-sql-engines.md) |
 | What did the SQL operator optimizations change in measured workloads? | [Paired before/after results and SQLite/Turso diagnostics](query-operator-performance.md) |
 | What changed after independent review? | [Design review and experiments](design-review.md) · [Engineering reference review](technical-reference-review.md) · [Implementation review log](implementation-review.md) |
@@ -14,6 +14,6 @@ The [system design](../design.md) describes supported behavior. The records belo
 
 ## Reproduce a result
 
-- Run the shared SQL, transaction and recovery suites using the [test guide](../../tests/README.md). The [redb format fixture](../../tests/fixtures/README.md) includes the producer revision, input SQL and image checksum.
+- Run the [test guide](../../tests/README.md) and verify the [archived MMDB directory](../../tests/fixtures/README.md).
 - Follow the [design experiments](design-review.md#experiments-performed) for native probes and the savepoint model. The [reference checks](technical-reference-review.md#checks-performed-for-the-reference) cover physical access paths and cursor lifetimes.
 - Follow the [benchmark guide](../../benchmarks/README.md) to generate and audit new trials. The [complete candidate diagnostic](performance-diagnostics.md#complete-60-scenario-candidate-diagnostic) and the subsequent incomplete calibration record the limits of the available performance evidence.

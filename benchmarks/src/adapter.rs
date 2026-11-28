@@ -337,7 +337,6 @@ impl Database {
         cache_bytes: usize,
         connections: usize,
         timeout: Duration,
-        mmdb_candidate: bool,
         baseline_fair_writes: bool,
     ) -> Result<Self> {
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
@@ -346,16 +345,6 @@ impl Database {
                 let mut options = mqlite::DatabaseOptions::default();
                 options.cache_size = cache_bytes;
                 options.write_wait = mqlite::WriteWait::Timeout(timeout);
-                if mmdb_candidate {
-                    #[cfg(feature = "mmdb-candidate")]
-                    {
-                        options.backend = mqlite::Backend::MmdbPrototype;
-                    }
-                    #[cfg(not(feature = "mmdb-candidate"))]
-                    {
-                        return Err(Failure::invalid("build with --features mmdb-candidate"));
-                    }
-                }
                 let db = mqlite::Database::create_new(path, options)?;
                 let mut conn = db.connect()?;
                 for sql in SCHEMA {
@@ -415,7 +404,6 @@ impl Database {
         cache_bytes: usize,
         connections: usize,
         timeout: Duration,
-        mmdb_candidate: bool,
         baseline_fair_writes: bool,
     ) -> Result<Self> {
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
@@ -424,16 +412,6 @@ impl Database {
                 let mut options = mqlite::DatabaseOptions::default();
                 options.cache_size = cache_bytes;
                 options.write_wait = mqlite::WriteWait::Timeout(timeout);
-                if mmdb_candidate {
-                    #[cfg(feature = "mmdb-candidate")]
-                    {
-                        options.backend = mqlite::Backend::MmdbPrototype;
-                    }
-                    #[cfg(not(feature = "mmdb-candidate"))]
-                    {
-                        return Err(Failure::invalid("build with --features mmdb-candidate"));
-                    }
-                }
                 Ok(Self::Mqlite(mqlite::Database::open(path, options)?))
             }
             Engine::Sqlite => {

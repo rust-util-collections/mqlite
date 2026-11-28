@@ -1,13 +1,11 @@
 //! Bounded execution must preserve statement and transaction boundaries.
 
-mod support;
-
 use mqlite::{Database, ErrorKind, Mode, Result, ValueRef};
 
 #[test]
 fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let mut options = support::options();
+    let mut options = mqlite::DatabaseOptions::default();
     options.statement_memory_limit = 1024;
     let db = Database::create_new(&dir.path().join("db"), options)?;
     let mut connection = db.connect()?;
@@ -116,7 +114,7 @@ fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes(
 #[test]
 fn grouped_output_keeps_key_and_totals_under_a_small_budget() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let mut opts = support::options();
+    let mut opts = mqlite::DatabaseOptions::default();
     opts.statement_memory_limit = 16 * 1024;
     let db = Database::create_new(&dir.path().join("groups"), opts)?;
     let mut c = db.connect()?;

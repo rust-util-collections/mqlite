@@ -1,13 +1,12 @@
 //! Exercise real native WAL errors through the public SQL API in a disposable database.
-use mqlite::{Backend, Database, DatabaseOptions, ErrorKind, Mode, ValueRef};
+use mqlite::{Database, DatabaseOptions, ErrorKind, Mode, ValueRef};
 use std::sync::{Arc, Barrier};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn exercise(fault: u8, writers: usize) -> Result<()> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("db");
-    let mut options = DatabaseOptions::default();
-    options.backend = Backend::MmdbPrototype;
+    let options = DatabaseOptions::default();
     let db = Database::create_new(&path, options.clone())?;
     let mut c = db.connect()?;
     c.execute(
@@ -28,17 +27,22 @@ fn exercise(fault: u8, writers: usize) -> Result<()> {
         let release = release.clone();
         handles.push(std::thread::spawn(move || -> mqlite::Result<ErrorKind> {
             let mut c = db.connect()?;
-            let mut tx = c.transaction(Mode::ReadWrite)?;
-            let token = format!("request-{id}");
-            tx.execute(
-                "INSERT INTO account VALUES($1,$1,$2)",
-                &[ValueRef::Integer(id), ValueRef::Text(&token)],
-            )?;
-            tx.execute("INSERT INTO receipt VALUES($1)", &[ValueRef::Integer(id)])?;
-            ready.wait();
-            release.wait();
-            Ok(tx
-                .commit()
+            let mut calls = 0;
+            let result = c.with_transaction(Mode::ReadWrite, |tx| {
+                calls += 1;
+                assert_eq!(calls, 1);
+                let token = format!("request-{id}");
+                tx.execute(
+                    "INSERT INTO account VALUES($1,$1,$2)",
+                    &[ValueRef::Integer(id), ValueRef::Text(&token)],
+                )?;
+                tx.execute("INSERT INTO receipt VALUES($1)", &[ValueRef::Integer(id)])?;
+                ready.wait();
+                release.wait();
+                Ok(())
+            });
+            assert_eq!(calls, 1);
+            Ok(result
                 .expect_err("native fault must prevent acknowledgement")
                 .kind())
         }));

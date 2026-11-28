@@ -1,7 +1,5 @@
 //! Compare optimized index paths with a table that can only scan and sort.
 
-mod support;
-
 use mqlite::{Connection, Database, Mode, Result, Value, ValueRef};
 
 fn rows(
@@ -22,7 +20,7 @@ fn rows(
 #[test]
 fn seeded_index_ranges_and_mutations_match_unindexed_reference() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut connection = db.connect()?;
     for table in ["indexed", "reference"] {
         connection.execute(format!("CREATE TABLE {table}(id INTEGER PRIMARY KEY,bucket INTEGER,label TEXT,picked BOOLEAN)").as_str(), &[])?;

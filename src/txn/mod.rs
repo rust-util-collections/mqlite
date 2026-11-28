@@ -28,8 +28,6 @@ pub(crate) struct TxnView {
     admission: Admission,
     mode: Mode,
     failed: bool,
-    changed_catalog: bool,
-    optimistic: bool,
     catalog_generation: Option<u64>,
     savepoints: Savepoints,
     statement_limit: usize,
@@ -49,36 +47,26 @@ impl TxnView {
         connection: Option<&ConnectionPermit>,
     ) -> Result<Self> {
         let (statement_limit, undo_limit) = limits;
-        let optimistic = store.optimistic_writes();
         let mut permit = match mode {
             Mode::ReadOnly => match connection {
                 Some(connection) => admission.read_connection(connection)?,
                 None => admission.read()?,
             },
-            #[cfg(feature = "mmdb-prototype")]
-            Mode::ReadWrite if optimistic => admission.optimistic_write(wait, cancellation)?,
             Mode::ReadWrite => admission.write(wait, cancellation)?,
         };
-        let before = (!optimistic).then(|| admission.schema_generation());
         let native = match mode {
             Mode::ReadOnly => store.begin_read(),
             Mode::ReadWrite => store.begin_write(),
         };
         let native = native.inspect_err(|error| admission.report_error(error))?;
         permit.started();
-        let catalog_generation = native.schema_hint()?.or_else(|| {
-            let before = before?;
-            let after = admission.schema_generation();
-            (before == after && before & 1 == 0).then_some(before)
-        });
+        let catalog_generation = Some(native.schema_version());
         Ok(Self {
             native: Some(native),
             permit: Some(permit),
             admission: admission.clone(),
             mode,
             failed: false,
-            changed_catalog: false,
-            optimistic,
             catalog_generation,
             savepoints: Savepoints::default(),
             statement_limit,
@@ -89,7 +77,6 @@ impl TxnView {
     }
 
     pub(crate) fn catalog_changed(&mut self) {
-        self.changed_catalog = true;
         self.catalog_generation = None;
     }
 
@@ -180,17 +167,11 @@ impl TxnView {
             return result;
         }
         let start = Instant::now();
-        // An odd generation spans the native DDL commit. A reader that overlaps
-        // it binds from its actual snapshot and does not publish a cached plan.
-        let publication =
-            (commit && self.changed_catalog && self.mode == Mode::ReadWrite && !self.optimistic)
-                .then(|| self.admission.publish_schema());
         let result = if commit {
             native.commit()
         } else {
             native.rollback()
         };
-        drop(publication);
         if let Err(error) = &result {
             self.admission.report_error(error);
         }

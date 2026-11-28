@@ -1,9 +1,9 @@
-//! Lifecycle registration and FIFO admission to the single native writer.
+//! Connection leases, optimistic writer admission, and exclusive maintenance.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -22,42 +22,15 @@ pub enum WriteWait {
 /// A one-way cancellation signal for pending writer admission.
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken {
-    inner: Arc<Cancellation>,
-}
-
-#[derive(Debug, Default)]
-struct Cancellation {
-    cancelled: AtomicBool,
-    listeners: Mutex<Vec<Weak<Shared>>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancelled.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
-
     pub fn cancel(&self) {
-        self.inner.cancelled.store(true, Ordering::Release);
-        let listeners = std::mem::take(&mut *self.inner.listeners.lock().unwrap());
-        for listener in listeners {
-            if let Some(shared) = listener.upgrade() {
-                // Coordinate the notification with the waiter entering the condition variable.
-                let _state = shared.state.lock().unwrap();
-                shared.changed.notify_all();
-            }
-        }
-    }
-
-    fn register(&self, shared: &Arc<Shared>) {
-        let mut listeners = self.inner.listeners.lock().unwrap();
-        if self.is_cancelled() {
-            return;
-        }
-        listeners.retain(|listener| listener.strong_count() > 0);
-        let weak = Arc::downgrade(shared);
-        if !listeners.iter().any(|listener| listener.ptr_eq(&weak)) {
-            listeners.push(weak);
-        }
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -106,6 +79,8 @@ impl DurationHistogram {
 #[derive(Debug, Clone, Default)]
 pub struct DatabaseStats {
     pub connections: usize,
+    /// Writers queued for SQL admission. Optimistic writers register immediately;
+    /// transactions waiting for commit validation are already active.
     pub pending_writers: usize,
     pub active_writer: bool,
     pub active_writers: usize,
@@ -170,56 +145,17 @@ enum Lifecycle {
 #[derive(Debug, Default)]
 struct State {
     lifecycle: Lifecycle,
-    queue: VecDeque<QueuedWriter>,
     next_ticket: u64,
-    writer: Option<Instant>,
-    #[cfg(feature = "mmdb-prototype")]
-    optimistic_writers: BTreeMap<u64, Instant>,
+
+    writers: BTreeMap<u64, Instant>,
     readers: BTreeMap<u64, Instant>,
     connections: BTreeMap<u64, Arc<ReadActivity>>,
     stats: DatabaseStats,
 }
 
-#[derive(Debug)]
-struct QueuedWriter {
-    ticket: u64,
-    deadline: Option<Instant>,
-    cancellation: Option<CancellationToken>,
-}
-
-impl QueuedWriter {
-    fn eligible(&self, now: Instant) -> bool {
-        self.deadline.is_none_or(|end| now < end)
-            && !self
-                .cancellation
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-    }
-}
-
 impl State {
-    fn prune_waiters(&mut self) {
-        let now = Instant::now();
-        self.queue.retain(|request| request.eligible(now));
-    }
-
-    fn optimistic_count(&self) -> usize {
-        #[cfg(feature = "mmdb-prototype")]
-        {
-            self.optimistic_writers.len()
-        }
-        #[cfg(not(feature = "mmdb-prototype"))]
-        {
-            0
-        }
-    }
-
     fn drained(&self) -> bool {
-        self.stats.connections == 0
-            && self.queue.is_empty()
-            && self.writer.is_none()
-            && self.readers.is_empty()
-            && self.optimistic_count() == 0
+        self.stats.connections == 0 && self.readers.is_empty() && self.writers.is_empty()
     }
 }
 
@@ -232,7 +168,6 @@ pub(super) struct ReadActivity {
 #[derive(Debug)]
 struct Shared {
     state: Mutex<State>,
-    schema_generation: AtomicU64,
     lifecycle: AtomicU8,
     origin: Instant,
     changed: Condvar,
@@ -242,7 +177,6 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             state: Mutex::new(State::default()),
-            schema_generation: AtomicU64::new(0),
             lifecycle: AtomicU8::new(Lifecycle::Open as u8),
             origin: Instant::now(),
             changed: Condvar::new(),
@@ -306,17 +240,10 @@ pub(super) enum Permit {
         admission: Admission,
         ticket: u64,
     },
-    #[cfg(feature = "mmdb-prototype")]
-    Optimistic {
-        admission: Admission,
-        ticket: u64,
-        granted: Instant,
-        finished: bool,
-        started: bool,
-        ddl: bool,
-    },
+
     Write {
         admission: Admission,
+        ticket: u64,
         granted: Instant,
         finished: bool,
         started: bool,
@@ -326,33 +253,20 @@ pub(super) enum Permit {
 
 impl Permit {
     pub(super) fn mark_ddl(&mut self) {
-        match self {
-            Self::Write { ddl, .. } => *ddl = true,
-            #[cfg(feature = "mmdb-prototype")]
-            Self::Optimistic { ddl, .. } => *ddl = true,
-            _ => {}
+        if let Self::Write { ddl, .. } = self {
+            *ddl = true;
         }
     }
 
     pub(super) fn started(&mut self) {
-        match self {
-            Self::Write { started, .. } => *started = true,
-            #[cfg(feature = "mmdb-prototype")]
-            Self::Optimistic { started, .. } => *started = true,
-            _ => {}
+        if let Self::Write { started, .. } = self {
+            *started = true;
         }
     }
 
     pub(super) fn finish_write(&mut self, result: &Result<()>, commit: bool, duration: Duration) {
         let (admission, finished, ddl) = match self {
             Self::Write {
-                admission,
-                finished,
-                ddl,
-                ..
-            } => (admission, finished, *ddl),
-            #[cfg(feature = "mmdb-prototype")]
-            Self::Optimistic {
                 admission,
                 finished,
                 ddl,
@@ -400,8 +314,8 @@ impl Drop for Permit {
                 state.readers.remove(ticket);
                 admission.0.changed.notify_all();
             }
-            #[cfg(feature = "mmdb-prototype")]
-            Self::Optimistic {
+
+            Self::Write {
                 admission,
                 ticket,
                 granted,
@@ -410,26 +324,9 @@ impl Drop for Permit {
                 ddl,
             } => {
                 let mut state = admission.0.state.lock().unwrap();
-                state.optimistic_writers.remove(ticket);
+                state.writers.remove(ticket);
                 state.stats.record_hold(granted.elapsed(), *ddl);
                 if *started && !*finished {
-                    state.stats.rolled_back_writes += 1;
-                }
-                admission.0.changed.notify_all();
-            }
-            Self::Write {
-                admission,
-                granted,
-                finished,
-                started,
-                ddl,
-            } => {
-                let mut state = admission.0.state.lock().unwrap();
-                state.writer = None;
-                state.prune_waiters();
-                state.stats.record_hold(granted.elapsed(), *ddl);
-                if *started && !*finished {
-                    // Covers ordinary guard drop, including rollback by native Drop.
                     state.stats.rolled_back_writes += 1;
                 }
                 admission.0.changed.notify_all();
@@ -469,17 +366,6 @@ fn next_ticket(state: &mut State) -> Result<u64> {
 }
 
 impl Admission {
-    pub(super) fn schema_generation(&self) -> u64 {
-        self.0.schema_generation.load(Ordering::Acquire)
-    }
-
-    pub(super) fn publish_schema(&self) -> SchemaPublication<'_> {
-        // The native writer is unique, including the code that publishes DDL.
-        let previous = self.0.schema_generation.fetch_add(1, Ordering::AcqRel);
-        debug_assert_eq!(previous & 1, 0);
-        SchemaPublication(&self.0.schema_generation)
-    }
-
     pub(crate) fn register_connection(&self) -> Result<ConnectionPermit> {
         let mut state = self.0.state.lock().unwrap();
         ready(&state)?;
@@ -525,8 +411,7 @@ impl Admission {
         })
     }
 
-    #[cfg(feature = "mmdb-prototype")]
-    pub(super) fn optimistic_write(
+    pub(super) fn write(
         &self,
         wait: WriteWait,
         cancellation: Option<&CancellationToken>,
@@ -551,10 +436,10 @@ impl Admission {
         }
         let ticket = next_ticket(&mut state)?;
         let granted = Instant::now();
-        state.optimistic_writers.insert(ticket, granted);
+        state.writers.insert(ticket, granted);
         state.stats.admitted_writers += 1;
         state.stats.record_wait(granted.duration_since(start), None);
-        Ok(Permit::Optimistic {
+        Ok(Permit::Write {
             admission: self.clone(),
             ticket,
             granted,
@@ -562,107 +447,6 @@ impl Admission {
             started: false,
             ddl: false,
         })
-    }
-
-    pub(super) fn write(
-        &self,
-        wait: WriteWait,
-        cancellation: Option<&CancellationToken>,
-    ) -> Result<Permit> {
-        let start = Instant::now();
-        let deadline = match wait {
-            WriteWait::Timeout(timeout) => Some(start.checked_add(timeout).ok_or_else(|| {
-                Error::new(ErrorKind::InvalidArgument, "writer timeout is too large")
-            })?),
-            _ => None,
-        };
-        if let Some(token) = cancellation {
-            token.register(&self.0);
-        }
-        let cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
-        let mut state = self.0.state.lock().unwrap();
-        ready(&state)?;
-        if cancelled() {
-            state.stats.cancelled_writers += 1;
-            state
-                .stats
-                .record_wait(start.elapsed(), Some(ErrorKind::Cancelled));
-            return Err(cancelled_error());
-        }
-        state.prune_waiters();
-        if deadline.is_some_and(|end| Instant::now() >= end)
-            && wait != WriteWait::Timeout(Duration::ZERO)
-        {
-            state.stats.rejected_writers += 1;
-            state
-                .stats
-                .record_wait(start.elapsed(), Some(ErrorKind::Busy));
-            return Err(busy(start));
-        }
-        if state.writer.is_none() && state.queue.is_empty() {
-            return Ok(self.grant(&mut state, start));
-        }
-        if matches!(wait, WriteWait::NoWait | WriteWait::Timeout(Duration::ZERO)) {
-            state.stats.rejected_writers += 1;
-            state
-                .stats
-                .record_wait(start.elapsed(), Some(ErrorKind::Busy));
-            return Err(busy(start));
-        }
-        let ticket = next_ticket(&mut state)?;
-        state.queue.push_back(QueuedWriter {
-            ticket,
-            deadline,
-            cancellation: cancellation.cloned(),
-        });
-        loop {
-            let failure = if let Err(error) = ready(&state) {
-                Some(error)
-            } else if cancelled() {
-                state.stats.cancelled_writers += 1;
-                Some(cancelled_error())
-            } else if deadline.is_some_and(|end| Instant::now() >= end) {
-                state.stats.rejected_writers += 1;
-                Some(busy(start))
-            } else {
-                None
-            };
-            if let Some(error) = failure {
-                state.queue.retain(|queued| queued.ticket != ticket);
-                state.stats.record_wait(start.elapsed(), Some(error.kind()));
-                self.0.changed.notify_all();
-                return Err(error);
-            }
-            if state.writer.is_none()
-                && state
-                    .queue
-                    .front()
-                    .is_some_and(|queued| queued.ticket == ticket)
-            {
-                state.queue.pop_front();
-                return Ok(self.grant(&mut state, start));
-            }
-            state = if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                self.0.changed.wait_timeout(state, remaining).unwrap().0
-            } else {
-                self.0.changed.wait(state).unwrap()
-            };
-        }
-    }
-
-    fn grant(&self, state: &mut State, start: Instant) -> Permit {
-        let granted = Instant::now();
-        state.writer = Some(granted);
-        state.stats.admitted_writers += 1;
-        state.stats.record_wait(granted.duration_since(start), None);
-        Permit::Write {
-            admission: self.clone(),
-            granted,
-            finished: false,
-            started: false,
-            ddl: false,
-        }
     }
 
     pub(super) fn check_commit_allowed(&self) -> Result<()> {
@@ -692,7 +476,6 @@ impl Admission {
         ) {
             return Err(ready(&state).unwrap_err());
         }
-        state.prune_waiters();
         if !state.drained() {
             return Err(Error::new(
                 ErrorKind::InUse,
@@ -724,7 +507,6 @@ impl Admission {
         };
         let mut state = self.0.state.lock().unwrap();
         ready(&state)?;
-        state.prune_waiters();
         if wait == WriteWait::NoWait && !state.drained() {
             return Err(Error::new(
                 ErrorKind::InUse,
@@ -767,8 +549,7 @@ impl Admission {
     pub(crate) fn stats(&self) -> DatabaseStats {
         let state = self.0.state.lock().unwrap();
         let mut stats = state.stats.clone();
-        stats.pending_writers = state.queue.len();
-        stats.active_writers = usize::from(state.writer.is_some()) + state.optimistic_count();
+        stats.active_writers = state.writers.len();
         stats.active_writer = stats.active_writers != 0;
         stats.active_readers = state.readers.len();
         stats.oldest_read_age = state.readers.values().next().map(Instant::elapsed);
@@ -785,23 +566,9 @@ impl Admission {
                 stats.oldest_read_connection = Some(*ticket);
             }
         }
-        stats.oldest_write_age = state.writer.as_ref().map(Instant::elapsed);
-        #[cfg(feature = "mmdb-prototype")]
-        if let Some(oldest) = state.optimistic_writers.values().next() {
-            let age = oldest.elapsed();
-            if stats.oldest_write_age.is_none_or(|previous| age > previous) {
-                stats.oldest_write_age = Some(age);
-            }
-        }
+
+        stats.oldest_write_age = state.writers.values().next().map(Instant::elapsed);
         stats
-    }
-}
-
-pub(super) struct SchemaPublication<'a>(&'a AtomicU64);
-
-impl Drop for SchemaPublication<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -843,6 +610,6 @@ fn cancelled_error() -> Error {
 fn busy(start: Instant) -> Error {
     Error::new(
         ErrorKind::Busy,
-        format!("writer slot unavailable after {:?}", start.elapsed()),
+        format!("writer admission timed out after {:?}", start.elapsed()),
     )
 }

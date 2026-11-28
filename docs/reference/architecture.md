@@ -1,6 +1,6 @@
 # Rust modules and ownership
 
-The `mqlite` crate exposes a synchronous SQL interface. Applications share a `Database` handle and obtain a separate `Connection` for each caller. Backend selection happens at database creation or open. [Public exports](../../src/lib.rs) · [SQL call path](../design.md#2-modules-and-call-path)
+The `mqlite` crate exposes a synchronous SQL interface. Applications share a `Database` handle and obtain a separate `Connection` for each caller. Each handle owns an MMDB directory. [Public exports](../../src/lib.rs) · [SQL call path](../design.md#2-modules-and-call-path)
 
 ## Module boundaries
 
@@ -11,8 +11,8 @@ The `mqlite` crate exposes a synchronous SQL interface. Applications share a `Da
 | [SQL](../../src/sql/mod.rs) and [planner](../../src/plan/mod.rs) | Parse the supported syntax, bind names and types to the visible catalog, and select physical access paths. |
 | [Executor](../../src/exec/mod.rs) and [catalog](../../src/catalog.rs) | Run operators and mutations, enforce constraints, and maintain table and index definitions inside the transaction. |
 | [Transactions](../../src/txn/mod.rs) | Hold admission permits and storage views, track failed state and savepoints, and classify commit and rollback outcomes. |
-| [Storage](../../src/storage/dispatch.rs) | Dispatch point reads, ranges, writes and lifecycle operations to redb or the optional MMDB adapter. Keep native handles behind this boundary. |
-| [Logical transfer](../../src/logical.rs) | Export a consistent snapshot and import a verified database using the selected backend. |
+| [MMDB storage](../../src/storage/mmdb_store.rs) | Own directory lifecycle, point and range access, conflict validation, grouped writes and publication of committed snapshots. |
+| [Logical transfer](../../src/logical.rs) | Export a consistent snapshot and import a verified database in a fresh directory. |
 
 ## Calling conventions
 
@@ -41,4 +41,4 @@ A Rust transaction guard owns transaction termination. Use `tx.execute`, `tx.que
 
 `Rows::next` lends a row for the current step. An application that needs the values across steps can copy selected values or call `to_owned()`. The compiler enforces the borrow when a caller advances the cursor, modifies its transaction or consumes the transaction to commit. [Compiling and compile-fail examples](../../tests/borrow_contracts.md)
 
-At the storage boundary, redb read cursors can retain a snapshot range. A scan in a write transaction uses scoped native borrows and a continuation key. Resuming after the last examined key preserves forward or reverse order even when a batch contains only filtered rows. Joins track the two inputs separately. [Scan implementation](../../src/exec/scan.rs) · [redb range access](../../src/storage/redb_store.rs)
+Read cursors retain a committed snapshot. A writer merges its ordered private overlay with that snapshot for point and range reads. Joins track the two inputs separately. [Scan implementation](../../src/exec/scan.rs) · [MMDB adapter](../../src/storage/mmdb_store.rs)

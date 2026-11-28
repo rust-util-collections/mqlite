@@ -10,22 +10,6 @@ The checked-in copies use `mqlite` as the engine label. Their sample-file checks
 | Changes to native storage | [SST point reads](#native-mmdb-sst-point-read-layout) · [Mapped reads and index retention](#mapped-sql-comparison-and-alternative-index-retention) |
 | What the benchmark infrastructure verified | [Calibration smoke run](#actual-two-stage-calibration-smoke) · [Interrupted journal run](#actual-release-journal-interruption-smoke) · [Incomplete independent calibration](#first-independent-calibration-incomplete-saturation-stage) |
 
-## Local SQL diagnosis
-
-The harness executed all six families at one and four connections with a 4,096-row database, resident 1,024-row active set, about 256 bytes of payload, 16 MiB cache budget and short measurement intervals. All 72 initial trials reconciled their business state. The linked SQLite was 3.54.1 and the local Turso SDK was 0.8.4 with WAL and FULL synchronization readbacks. The filesystem was local btrfs with Zstandard compression. The host was an AMD EPYC 9474F (Linux x86_64).
-
-The subsequent point/range/single-write diagnostic used the same workload and a 0.6 s measurement interval. Each optimization run completed 36 reconciled trials.
-
-| Workload | mqlite before optimization (requests/s) | mqlite after prepared-plan, row-buffer and cached-root work | SQLite in the latter run | Turso in the latter run |
-|---|---:|---:|---:|---:|
-| Point, 1 connection | 465,035 (small initial point run) | 1,392,563 | 411,949 | 882,978 |
-| Point, 4 connections | 532,525 (prior row-buffer run) | 1,732,776 | 689,345 | 1,296,540 |
-| Range, 1 connection | 115,283 | 262,387 | 277,617 | 260,362 |
-| Single write, 1 connection | 1,402 (prior row-buffer run) | 1,385 | 2,321 | 2,422 |
-| Single write, 4 connections | 887 (prior row-buffer run) | 873 | 1,727 | 1,672 |
-
-The figures are illustrative, from individual short runs. They do not establish confidence bounds or the individual-regression cap. The durable single-row write remains a material shortfall.
-
 ## Native storage investigation
 
 Run the storage-only diagnostic on the same filesystem:
@@ -34,15 +18,13 @@ Run the storage-only diagnostic on the same filesystem:
 cargo run --release --locked --manifest-path benchmarks/Cargo.toml --features storage-study --bin storage-study -- /path/to/local/scratch 1.5
 ```
 
-Each writer performs independent blind updates on its own key with 256-byte values. Native redb uses Immediate and MMDB 6.0.5 uses one atomic WalSync batch per logical request. Each engine is checked for the last confirmed value of every key. Three short rounds were alternated per connection count. Medians on the host above were:
+The native MMDB diagnostic issues independent blind WalSync writes of 256-byte values and checks the final value of each writer's key. Medians across three short rounds:
 
-| Concurrent writers | redb commits/s | MMDB commits/s | redb p99 (us) | MMDB p99 (us) |
-|---:|---:|---:|---:|---:|
-| 1 | 1,753 | 2,642 | 1,265 | 830 |
-| 4 | 1,495 | 5,925 | 1,156 | 1,515 |
-| 16 | 1,492 | 15,187 | 1,320 | 1,958 |
-
-MMDB's concurrent raw batches share synchronization work, and redb's native writer serializes entire transactions. MMDB's raw results cannot substitute for SQL isolation or tail latency under an equal offered load. They justify the storage decision's next prototype stage: exercise a snapshot plus serializable validation and durable grouped commits through the same SQL workloads, while retaining the verified redb implementation. Neither backend is declared a release winner here.
+| Concurrent writers | MMDB commits/s | Sampled p99 (µs) |
+|---:|---:|---:|
+| 1 | 2,642 | 830 |
+| 4 | 5,925 | 1,515 |
+| 16 | 15,187 | 1,958 |
 
 ## MMDB comparison through public SQL
 
@@ -63,7 +45,7 @@ A 72-trial diagnostic with closed seed databases, isolated child processes, a 4,
 | 50:50 read/transfer mix | 1 | 4,307 | 4,656 | 4,421 |
 | 50:50 read/transfer mix | 4 | 8,043 | 3,583 | 3,349 |
 
-The write-concurrency benefit persists through SQL, while resident reads and single-connection transfers need further work. The matching latency trials offered only 100 requests/s for every family and lasted 0.8 s; they contain too few tail observations to support a release comparison. Subsequent calibration must use independent data and sustainable workload-specific offered rates, not these smoke defaults. The candidate is not a release replacement for redb.
+The write-concurrency benefit persists through SQL, while resident reads and single-connection transfers need further work. The matching latency trials offered only 100 requests/s for every family and lasted 0.8 s; they contain too few tail observations to support a release comparison. Subsequent calibration must use independent data and sustainable workload-specific offered rates, not these smoke defaults.
 
 ## Million-row paired diagnostics
 
@@ -113,20 +95,20 @@ The complete two-stage calibration command was exercised on a clean, identified 
 
 A focused million-row diagnostic using 8 KiB SST blocks, repeated-key admission, a three-second warmup and three-second measurements completed 72 of 72 verified trials. The [summary](results/tuned-sql-summary.json) records the raw SHA-256 `98c81fb03ca92625feb0699317527e7e5b5bc31af12bd2e7c6a2588bd0fc7ab6` and environment. For the candidate, large one-reader point throughput improved from the preceding short warm-run 103,785 to 231,452 requests/s. Large 16-reader point and range throughput reached 1,655,148 and 970,138 requests/s. These runs change both layout and timing, and are not an isolated causal estimate.
 
-The next diagnostic compared both mqlite backends with the same baseline workloads, one million rows, five-second warmup, three-second intervals, and eight selected scenarios. The candidate included prefix-packed index captures, inline typed point keys and uncontended caller commits. Both runs verified 47 of 48 trials: one saturated Turso writer case and one saturated SQLite writer case failed their request deadline, respectively. Their incomplete pairings remain invalid, rather than being scored on the surviving requests. [MMDB summary](results/paired-mmdb-summary.json), raw SHA-256 `5c2259aaccd8f668abdc8e3974da66153c7662d48491b47fe9c7ef9c9a1a0a23`, and [redb summary](results/paired-redb-summary.json), raw SHA-256 `4492410ac16ec1fe843cec3d9482a88848e232d67d1f1ece0b910e5d0c735b2a`.
+A million-row MMDB run with five-second warmup and three-second measurement intervals verified 47 of 48 trials. One saturated Turso writer case missed its deadline. The incomplete pairing remains invalid. [MMDB summary](results/paired-mmdb-summary.json)
 
-| Selected workload | Candidate MMDB SQL requests/s | Its SQLite / Turso baselines | Redb SQL requests/s |
-|---|---:|---:|---:|
-| Large point, 1 connection | 217,502 | 207,095 / 316,371 | 326,006 |
-| Large point, 4 connections | 562,305 | 912,384 / 817,978 | 757,541 |
-| Large covered range, 1 connection | 395,050 | 276,917 / 236,232 | 175,685 |
-| Large covered range, 4 connections | 1,216,399 | 1,015,461 / 683,836 | 506,145 |
-| Resident durable write, 1 connection | 2,314 | 2,267 / 2,211 | 1,216 |
-| Resident durable write, 4 connections | 4,570 | 2,363 / 2,438 | 901 |
-| Resident durable write, 16 connections | 17,692 | 1,946 / invalid | 846 |
-| Large 50:50 transfer mix, 1 connection | 4,064 | 3,778 / 3,617 | 1,273 |
+| Selected workload | Candidate MMDB SQL requests/s | Its SQLite / Turso baselines  |
+|---|---:|---: |
+| Large point, 1 connection | 217,502 | 207,095 / 316,371  |
+| Large point, 4 connections | 562,305 | 912,384 / 817,978  |
+| Large covered range, 1 connection | 395,050 | 276,917 / 236,232  |
+| Large covered range, 4 connections | 1,216,399 | 1,015,461 / 683,836  |
+| Resident durable write, 1 connection | 2,314 | 2,267 / 2,211  |
+| Resident durable write, 4 connections | 4,570 | 2,363 / 2,438  |
+| Resident durable write, 16 connections | 17,692 | 1,946 / invalid  |
+| Large 50:50 transfer mix, 1 connection | 4,064 | 3,778 / 3,617  |
 
-For the candidate's large covered ranges, the one- and four-reader p99 values were 4.3 and 5.0 us, versus the corresponding SQLite 7.7 and 10.1 us and Turso 8.3 and 10.4 us. Large point throughput and tail latency still regress against Turso; the one-writer durable p99 was 1,649 us versus 1,354 and 1,341 us. The redb read path remains competitive on large point throughput, but its native single-connection durable-write rate is substantially below both other engines. Merely grouping multiple logical redb writers would not remove that single-connection deficit. No backend passes the full registered release rules on these diagnostics.
+For the candidate's large covered ranges, the one- and four-reader p99 values were 4.3 and 5.0 us, versus the corresponding SQLite 7.7 and 10.1 us and Turso 8.3 and 10.4 us. Large point throughput and tail latency still regress against Turso; the one-writer durable p99 was 1,649 us versus 1,354 and 1,341 us. The release gate remains open.
 
 The same study identifies native single-writer starvation in some saturated baseline runs. The next manifest uses an identical optional FIFO client write-admission policy for both baselines while keeping their native WAL/FULL acknowledgments. Wait is measured inside the business request. This strengthens the comparison and requires independent recalibration; earlier native-admission results remain intact.
 

@@ -1,5 +1,4 @@
-//! Experimental MMDB adapter with snapshot reads and serializable grouped commits.
-//! The production redb adapter remains the default while this candidate is measured.
+//! MMDB storage with snapshot reads and serializable grouped commits.
 
 use std::{
     cell::RefCell,
@@ -729,7 +728,7 @@ pub(crate) struct Store {
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MmdbPrototype")
+        f.debug_struct("MmdbStore")
             .field("path", &self.path)
             .finish()
     }
@@ -1108,8 +1107,22 @@ impl StorageTxn {
         }
     }
 
-    pub(crate) fn schema_version(&self) -> Result<u64> {
-        Ok(self.published().schema)
+    pub(crate) fn read_pinned(
+        &self,
+        table: PhysicalTable,
+        key: &[u8],
+    ) -> Result<Option<PinnedBytes>> {
+        match self {
+            Self::Read(root) => root.get_pinned(table, key),
+            Self::Write(_) => Err(Error::new(
+                ErrorKind::InvalidState,
+                "borrowed row requires a read snapshot",
+            )),
+        }
+    }
+
+    pub(crate) fn schema_version(&self) -> u64 {
+        self.published().schema
     }
 
     pub(crate) fn commit(self) -> Result<()> {

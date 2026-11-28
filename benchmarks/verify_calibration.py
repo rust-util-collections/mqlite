@@ -59,9 +59,11 @@ def capacity_only(counts):
 
 
 def engine_configuration(manifest, engine):
-    candidate = manifest.get("mmdb_candidate", False)
+    # Archived, hash-sealed calibration runs record this earlier MMDB label.
+    archived = "storage_engine" not in manifest and manifest.get("mmdb_candidate") is True
+    require(archived or manifest.get("storage_engine") == "mmdb", "expected MMDB manifest")
     configurations = {
-        "mqlite": "experimental MMDB WalSync; serializable validation and grouped commits" if candidate else "redb Immediate; FIFO bounded admission",
+        "mqlite": ("experimental " if archived else "") + "MMDB WalSync; serializable validation and grouped commits",
         "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
         "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
     }
@@ -72,14 +74,14 @@ def engine_configuration(manifest, engine):
     mapping = manifest.get("sst_mapping_bytes", 0)
     if mapping:
         detail = {
-            "mqlite": f"bounded native SST mapping allowance {mapping} bytes" if candidate else "positional storage reader",
+            "mqlite": f"bounded native SST mapping allowance {mapping} bytes",
             "sqlite": f"verified mmap_size={mapping} bytes per connection",
             "turso": "no configurable file-mapping option in pinned SDK",
         }[engine]
         result += "; " + detail
     index = manifest.get("sst_index_bytes", 0)
     block = manifest.get("sst_block_bytes", 8192)
-    if engine == "mqlite" and candidate and (index or block != 8192):
+    if engine == "mqlite" and (index or block != 8192):
         result += f"; retained SST index budget {index} bytes (inside common engine-cache budget); block size {block} bytes"
     return result
 

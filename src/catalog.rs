@@ -345,7 +345,7 @@ pub(crate) fn drop_table(txn: &mut TxnView, table: &Table) -> Result<()> {
             PhysicalTable::Catalog,
             &encode_name(INDEX_NAME, &index.name),
         )?;
-        // Primary entries live in mq_rows; secondary query and uniqueness entries are separate.
+        // Primary entries live in the rows key space; secondary query and uniqueness entries are separate.
         delete_prefix(txn, PhysicalTable::Indexes, &index.id.to_be_bytes())?;
         delete_prefix(txn, PhysicalTable::Unique, &index.id.to_be_bytes())?;
     }

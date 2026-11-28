@@ -1,4 +1,4 @@
-//! Cold file copies published atomically alongside a SHA-256 manifest.
+//! Cold directory backups published atomically alongside a SHA-256 manifest.
 
 use std::{
     fmt,
@@ -94,7 +94,6 @@ impl ColdResult {
     }
 }
 
-const DATA_FILE: &str = "database.mqlite";
 const MANIFEST: &str = "manifest.txt";
 
 #[cfg(test)]
@@ -141,46 +140,6 @@ fn backup_test_phase(phase: BackupTestPhase) -> Result<()> {
 struct Fingerprint {
     length: u64,
     sha256: String,
-}
-
-impl Fingerprint {
-    fn manifest(&self) -> String {
-        format!(
-            "mqlite-backup=1\nlength={}\nsha256={}\n",
-            self.length, self.sha256
-        )
-    }
-
-    fn read(dir: &Path) -> Result<Self> {
-        let file = File::open(dir.join(MANIFEST)).map_err(Error::io)?;
-        let mut manifest = String::new();
-        file.take(1024)
-            .read_to_string(&mut manifest)
-            .map_err(Error::io)?;
-        let lines = manifest.lines().collect::<Vec<_>>();
-        let parse = || -> Option<Self> {
-            let [version, length, sha256] = lines.as_slice() else {
-                return None;
-            };
-            if *version != "mqlite-backup=1" {
-                return None;
-            }
-            let length = length.strip_prefix("length=")?.parse().ok()?;
-            let sha256 = sha256.strip_prefix("sha256=")?;
-            if sha256.len() != 64
-                || !sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                return None;
-            }
-            Some(Self {
-                length,
-                sha256: sha256.to_owned(),
-            })
-        };
-        parse().ok_or_else(|| Error::new(ErrorKind::InvalidDatabase, "invalid backup manifest"))
-    }
 }
 
 fn copy_and_digest(source: &mut File, mut dest: impl Write) -> Result<Fingerprint> {
@@ -274,95 +233,8 @@ fn publish_directory(source: &Path, target: &Path) -> Result<()> {
     fs::rename(source, target).map_err(Error::io)
 }
 
-pub(crate) fn backup_file(source: &Path, target: &Path) -> (Publication, Result<()>) {
-    let mut published = Publication::NotPublished;
-    let result = (|| {
-        check_new_path(target)?;
-        let temp = tempfile::Builder::new()
-            .prefix(".mqlite-backup-")
-            .tempdir_in(parent(target))
-            .map_err(Error::io)?;
-        let data_path = temp.path().join(DATA_FILE);
-        let mut data = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&data_path)
-            .map_err(Error::io)?;
-        let expected = copy_and_digest(&mut File::open(source).map_err(Error::io)?, &mut data)?;
-        data.sync_all().map_err(Error::io)?;
-        drop(data);
-        let actual = copy_and_digest(
-            &mut File::open(&data_path).map_err(Error::io)?,
-            std::io::sink(),
-        )?;
-        if actual != expected {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "backup copy did not match its source",
-            ));
-        }
-        let mut manifest = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp.path().join(MANIFEST))
-            .map_err(Error::io)?;
-        manifest
-            .write_all(expected.manifest().as_bytes())
-            .map_err(Error::io)?;
-        manifest.sync_all().map_err(Error::io)?;
-        sync_dir(temp.path())?;
-        #[cfg(test)]
-        backup_test_phase(BackupTestPhase::BeforeRename)?;
-        publish_directory(temp.path(), target)?;
-        published = Publication::Unknown;
-        #[cfg(test)]
-        backup_test_phase(BackupTestPhase::AfterRenameBeforeParentSync)?;
-        sync_dir(parent(target))?;
-        published = Publication::Published;
-        Ok(())
-    })();
-    (published, result)
-}
-
-/// Verify the manifest and copy to an unpublished working file.
-pub(crate) fn restore_file(dir: &Path, target: &Path) -> Result<tempfile::NamedTempFile> {
-    check_new_path(target)?;
-    let expected = Fingerprint::read(dir)?;
-    let mut source = File::open(dir.join(DATA_FILE)).map_err(Error::io)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".mqlite-restore-")
-        .tempfile_in(parent(target))
-        .map_err(Error::io)?;
-    let actual = copy_and_digest(&mut source, temporary.as_file_mut())?;
-    if actual != expected {
-        return Err(Error::new(
-            ErrorKind::Corrupt,
-            "backup checksum or byte length does not match",
-        ));
-    }
-    temporary.as_file().sync_all().map_err(Error::io)?;
-    Ok(temporary)
-}
-
-pub(crate) fn publish_restored(file: tempfile::NamedTempFile, target: &Path) -> Result<PathBuf> {
-    File::open(file.path())
-        .and_then(|file| file.sync_all())
-        .map_err(Error::io)?;
-    file.persist_noclobber(target)
-        .map_err(|error| Error::io(error.error))?;
-    sync_dir(parent(target)).map_err(|err| {
-        Error::new(
-            ErrorKind::CommitUnknown,
-            format!("restore published but directory sync failed: {err}"),
-        )
-    })?;
-    Ok(target.to_path_buf())
-}
-
-#[cfg(feature = "mmdb-prototype")]
 pub(crate) use directory::{backup_directory, publish_restored_directory, restore_directory};
 
-#[cfg(feature = "mmdb-prototype")]
 mod directory {
     //! A closed MMDB directory contains ordinary engine files. Each has its
     //! own fingerprint, and the entire verified set is published together.

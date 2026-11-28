@@ -272,7 +272,7 @@ def score(directory):
         }
     return {
         "platform": environment["platform"],
-        "backend": "mmdb_candidate" if manifest.get("mmdb_candidate") else "redb",
+        "backend": "mmdb",
         "native_experiment_revision": environment.get("native_experiment_revision"),
         "production_release": False if environment.get("native_experiment_revision") else None,
         "manifest_sha256": manifest_hash,

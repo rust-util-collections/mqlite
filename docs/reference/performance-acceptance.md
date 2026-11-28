@@ -10,7 +10,7 @@ Score mqlite against upstream SQLite and local Turso independently. Each compari
 |---|---|
 | Upstream SQLite | Pin the official release and compile flags. Use an in-process release build, local file, WAL, and `synchronous=FULL` on every write connection. Record pragma readbacks, transaction entry, checkpointing, and busy policy. [WAL](https://sqlite.org/wal.html), [synchronous pragma](https://sqlite.org/pragma.html#pragma_synchronous) |
 | Turso Database | Pin the local embedded Rust engine, SDK, and release build. Record the logging and concurrency modes, sync settings, and evidence for their effective behavior. Use the local SQL interface. Exclude cloud round trips, remote replicas, and legacy libSQL. [Turso upstream](https://github.com/tursodatabase/turso) |
-| mqlite | Use the application's public Rust SQL interface and redb Immediate. Raw redb point lookups and write batches measure storage overhead separately. |
+| mqlite | Use the public SQL API with MMDB WalSync. Record admission, conflicts, acknowledged commits and checkpoint cost. |
 
 Each engine may use its appropriate prepared interface, transaction entry, and officially supported optimized settings. Tune on independent calibration data and freeze the choices. Match host and filesystem, CPU and memory budgets, logical schema and indexes, parameter sequence, rows per commit, transaction boundaries, durability at acknowledgment, and required business outcomes. Allow necessary syntax adaptations such as placeholder spelling. Record isolation levels and verify concurrent outcomes. Select configurations that meet the same business guarantee. A cell without established equivalence remains unresolved and cannot be dropped or counted as a win.
 
@@ -52,7 +52,7 @@ Compute one score per platform for baseline `B = SQLite` and another for `B = Tu
 
 A gain of 1.15 against SQLite and 0.99 against Turso fails. Even with both confidence bounds above 1, an individual 8% p99 increase against either baseline fails the default cell limit. The 10% count and 5% magnitude quantify the permitted minor trade-offs. Review and lock these values against application needs before formal measurement. Once the results are known, the release must meet the frozen rules.
 
-If acceptance fails, analyze SQL execution, index maintenance, writer queuing, and synchronous commit separately. For a structural storage limitation, evaluate redb tuning or an MMDB prototype under the same baselines and rules. [Storage decision](../decisions/0001-storage-engine.md)
+For a failed gate, distinguish SQL execution, validation, write queueing, WAL sync and compaction costs. Compare any change under the same baselines and rules. [Storage decision](../decisions/0001-storage-engine.md)
 
 ## Review of the protocol
 

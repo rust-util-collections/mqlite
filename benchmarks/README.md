@@ -14,7 +14,7 @@ runner=benchmarks/target/release/mqlite-benchmarks
 "$runner" run "$scratch/smoke.json" "$scratch/diagnostic-results"
 ```
 
-The default adapter uses redb. To exercise MMDB, build with `--features mmdb-candidate` and set `mmdb_candidate` to `true` in the diagnostic manifest. Each trial opens its own copy of a closed seed in a bounded child process. The output retains the manifest, environment, observations and errors. For an infrastructure check that also exercises interruption handling, set a smoke manifest's `purpose` to `journal_smoke` and audit it with `verify_rounds.py`.
+Each trial opens its own copy of a closed MMDB, SQLite or Turso seed in a bounded child process. Manifests identify the mqlite storage engine with `"storage_engine": "mmdb"`. For a journal infrastructure check use the `journal_smoke` purpose.
 
 ## Formal release trial
 
@@ -61,7 +61,7 @@ python3 benchmarks/score.py "$scratch/release-results" "$scratch/calibration-res
 
 | Concern | How the harness handles it |
 |---|---|
-| Durability and contention | SQLite and Turso use WAL, FULL synchronous mode and `BEGIN IMMEDIATE`. The default native wait is 20 ms within a two-second business deadline. Both baselines can use the registered FIFO writer policy. Waiting and retries count toward the request. redb uses Immediate commit and its own FIFO queue. MMDB validates overlapping writers and uses WalSync. The harness records baseline readbacks for WAL, synchronization, native busy wait and cache size. |
+| Durability and contention | MMDB uses serializable validation and WalSync. SQLite and Turso use WAL, FULL synchronization and BEGIN IMMEDIATE with the registered writer-admission policy. Waiting and retries count toward end-to-end latency. |
 | Dataset and caches | Confirm schema, indexes, deterministic payload and rows per commit. Resident and large working sets share one starting database. Warm profiles pre-read closed seeds into the OS cache and account for that time separately. Set `prewarm_files=false` for a cold diagnostic. |
 | Environment | Record CPU and NUMA-memory affinity, host memory and cache limits. The Turso build supplies mimalloc for Rust allocations across adapters. SQLite also uses its native C allocation path. On Linux the parent launches children from its executable inode and records its SHA-256. |
 | Correctness and latency | Check each result and affected count. After the timed interval, replay expected rows, index membership and ledger IDs and verify the digest. Count each business request once, including backlog and retries. A terminal failure, omission, late completion or unknown commit invalidates the trial. |
@@ -80,7 +80,7 @@ New datasets use the `mqlite-oltp-dataset-v1` hash prefix. Archived samples use 
 
 ## Query operators
 
-For a focused before/after check of point projection, filtered index scans, grouping and bounded sorting, use the [query operator diagnostic](../docs/research/query-operator-performance.md). It runs through the public SQL API on one selected backend and checks every result.
+For a focused before/after check of point projection, filtered index scans, grouping and bounded sorting, use the [query operator diagnostic](../docs/research/query-operator-performance.md). It runs through the public SQL API on MMDB and checks every result.
 
 ## Native storage diagnosis
 

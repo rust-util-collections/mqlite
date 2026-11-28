@@ -1,14 +1,15 @@
 //! SQL transaction acceptance cases, enabled when the M1 SQL path exists.
 
-mod support;
-
 use mqlite::{Database, Mode, ValueRef};
 
 #[test]
 fn rolled_back_insert_is_invisible_to_another_connection() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
-    let db = Database::create_new(&dir.path().join("tasks.mqlite"), support::options())?;
+    let db = Database::create_new(
+        &dir.path().join("tasks.mqlite"),
+        mqlite::DatabaseOptions::default(),
+    )?;
     let mut writer = db.connect()?;
     let mut reader = db.connect()?;
     writer.execute("CREATE TABLE task (id INTEGER PRIMARY KEY)", &[])?;
@@ -32,7 +33,7 @@ fn one(conn: &mut mqlite::Connection, sql: &str) -> mqlite::Result<mqlite::Owned
 fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqlite::Result<()> {
     use mqlite::{Completion, ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut a = db.connect()?;
     let mut b = db.connect()?;
     a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, amount INTEGER, label TEXT UNIQUE, CHECK (amount >= 0))", &[])?;
@@ -97,7 +98,7 @@ fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqlite::
 fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqlite::Result<()> {
     use mqlite::{Completion, ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER CHECK(n>=0))",
@@ -155,7 +156,7 @@ fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqlite::Result
 fn failed_multirow_autocommit_and_returning_are_atomic() -> mqlite::Result<()> {
     use mqlite::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER CHECK(n>=0))",
@@ -193,7 +194,7 @@ fn failed_multirow_autocommit_and_returning_are_atomic() -> mqlite::Result<()> {
 }
 
 #[test]
-fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqlite::Result<()> {
+fn overlapping_writer_survives_guard_drop_and_closure_abort() -> mqlite::Result<()> {
     use mqlite::{ErrorKind, WriteWait};
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), Default::default())?;
@@ -204,18 +205,12 @@ fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqlite::Result<(
     {
         let mut tx = a.transaction(Mode::ReadWrite)?;
         tx.execute("INSERT INTO t VALUES (1)", &[])?;
-        assert_eq!(
-            b.execute("INSERT INTO t VALUES (2)", &[])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Busy
-        );
+        b.execute("INSERT INTO t VALUES (2)", &[])?;
     }
     assert!(
         b.query_optional("SELECT id FROM t WHERE id=1", &[])?
             .is_none()
     );
-    b.execute("INSERT INTO t VALUES (2)", &[])?;
     let mut calls = 0;
     let error = a
         .with_transaction(Mode::ReadWrite, |tx| {
@@ -236,127 +231,11 @@ fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqlite::Result<(
 }
 
 #[test]
-fn public_writer_queue_preserves_fifo_across_cancellation_and_expiry() -> mqlite::Result<()> {
-    use mqlite::{CancellationToken, Completion, ErrorKind, WriteWait};
-    use std::{
-        thread,
-        time::{Duration, Instant},
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    // FIFO writer admission is the redb contract; MMDB's optimistic mode has
-    // a separate serializable conflict/group-commit acceptance suite.
-    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
-    let mut owner = db.connect()?;
-    owner.execute(
-        "CREATE TABLE granted(id INTEGER PRIMARY KEY, position BIGINT NOT NULL)",
-        &[],
-    )?;
-    let mut held = owner.transaction(Mode::ReadWrite)?;
-    held.execute("INSERT INTO granted VALUES(0,0)", &[])?;
-
-    let cancel = CancellationToken::default();
-    let mut workers = Vec::new();
-    let wait_for = |count: usize| {
-        let until = Instant::now() + Duration::from_secs(10);
-        while db.stats().pending_writers != count {
-            assert!(Instant::now() < until, "writer queue did not reach {count}");
-            thread::yield_now();
-        }
-    };
-    for id in 1..=8 {
-        let db = db.clone();
-        let token = cancel.clone();
-        workers.push((
-            id,
-            thread::spawn(move || -> mqlite::Result<()> {
-                let mut connection = db.connect()?;
-                if id == 2 {
-                    connection.set_write_cancellation(Some(token));
-                }
-                // Bound all test waits, so a queue failure is a bounded test
-                // failure rather than an indefinitely blocked test process.
-                connection.set_write_wait(WriteWait::Timeout(Duration::from_secs(if id == 5 {
-                    2
-                } else {
-                    15
-                })));
-                connection.with_transaction(Mode::ReadWrite, |tx| {
-                    let count = tx
-                        .query_optional("SELECT COUNT(*) FROM granted", &[])?
-                        .unwrap();
-                    let Some(ValueRef::BigInt(position)) = count.get(0) else {
-                        panic!("expected count")
-                    };
-                    tx.execute(
-                        "INSERT INTO granted VALUES($1,$2)",
-                        &[ValueRef::Integer(id), ValueRef::BigInt(position)],
-                    )?;
-                    Ok(())
-                })
-            }),
-        ));
-        wait_for(id as usize);
-    }
-
-    let mut reader = db.connect()?;
-    reader.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY", &[])?;
-    assert_eq!(reader.last_completion(), Some(Completion::Begin));
-    assert_eq!(
-        reader
-            .query_optional("SELECT COUNT(*) FROM granted", &[])?
-            .unwrap()
-            .get(0),
-        Some(ValueRef::BigInt(0))
-    );
-    reader.execute("COMMIT", &[])?;
-    assert_eq!(reader.last_completion(), Some(Completion::Commit));
-    reader.set_write_wait(WriteWait::NoWait);
-    let mut calls = 0;
-    let error = reader
-        .with_transaction(Mode::ReadWrite, |_| {
-            calls += 1;
-            Ok(())
-        })
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Busy);
-    assert_eq!(calls, 0);
-    assert_eq!(reader.last_completion(), None);
-    cancel.cancel();
-    wait_for(6);
-    held.commit()?;
-
-    for (id, worker) in workers {
-        let result = worker.join().unwrap();
-        match id {
-            2 => assert_eq!(result.unwrap_err().kind(), ErrorKind::Cancelled),
-            5 => assert_eq!(result.unwrap_err().kind(), ErrorKind::Busy),
-            _ => result?,
-        }
-    }
-    let mut rows = reader.query("SELECT id,position FROM granted ORDER BY position", &[])?;
-    for (position, id) in [0, 1, 3, 4, 6, 7, 8].into_iter().enumerate() {
-        let row = rows.next()?.unwrap();
-        assert_eq!(row.get(0), Some(ValueRef::Integer(id)));
-        assert_eq!(row.get(1), Some(ValueRef::BigInt(position as i64)));
-    }
-    assert!(rows.next()?.is_none());
-    rows.close()?;
-    let stats = db.stats();
-    assert_eq!(stats.pending_writers, 0);
-    assert_eq!(stats.active_writers, 0);
-    assert_eq!(stats.cancelled_writers, 1);
-    assert_eq!(stats.rejected_writers, 2);
-    assert_eq!(db.check_integrity()?.rows, 7);
-    Ok(())
-}
-
-#[test]
 fn concurrent_read_modify_write_keeps_every_increment() -> mqlite::Result<()> {
     use mqlite::Value;
     use std::sync::{Arc, Barrier};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER)",
@@ -414,7 +293,7 @@ fn concurrent_read_modify_write_keeps_every_increment() -> mqlite::Result<()> {
 fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mqlite::Result<()> {
     use mqlite::Value;
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER UNIQUE)",
@@ -449,7 +328,7 @@ fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mql
 fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqlite::Result<()> {
     use mqlite::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let mut options = support::options();
+    let mut options = mqlite::DatabaseOptions::default();
     options.undo_memory_limit = 1024;
     let db = Database::create_new(&dir.path().join("db"), options)?;
     let mut c = db.connect()?;
@@ -479,7 +358,7 @@ fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqlite::Result<()>
 fn point_update_returning_budget_failure_rolls_back_the_write() -> mqlite::Result<()> {
     use mqlite::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
-    let mut options = support::options();
+    let mut options = mqlite::DatabaseOptions::default();
     options.statement_memory_limit = 1024;
     let db = Database::create_new(&dir.path().join("db"), options)?;
     let mut c = db.connect()?;
@@ -527,7 +406,7 @@ fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqlite
     use mqlite::Value;
     use std::sync::mpsc;
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut setup = db.connect()?;
     setup.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
     setup.execute("INSERT INTO t VALUES(1,0)", &[])?;
@@ -583,5 +462,27 @@ fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqlite
     assert!(cursor.next()?.is_some());
     drop(cursor);
     assert_eq!(db.stats().active_readers, 0);
+    Ok(())
+}
+
+#[test]
+fn cancelled_optimistic_admission_does_not_run_the_closure() -> mqlite::Result<()> {
+    use mqlite::{CancellationToken, ErrorKind};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("BEGIN READ ONLY", &[])?;
+    c.execute("ROLLBACK", &[])?;
+    let token = CancellationToken::default();
+    token.cancel();
+    c.set_write_cancellation(Some(token));
+    let err = c
+        .with_transaction(Mode::ReadWrite, |_| -> mqlite::Result<()> {
+            panic!("cancelled writer was admitted")
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+    assert_eq!(c.last_completion(), None);
+    assert_eq!(db.stats().active_writers, 0);
     Ok(())
 }

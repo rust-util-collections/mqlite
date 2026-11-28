@@ -1,18 +1,10 @@
-//! Serializable SQL acceptance tests for the optional MMDB comparison backend.
+//! Serializable SQL acceptance tests for MMDB.
 
-#![cfg(feature = "mmdb-prototype")]
-
-use mqlite::{Backend, Database, DatabaseOptions, ErrorKind, Mode, Result, Value};
-
-fn options() -> DatabaseOptions {
-    let mut options = DatabaseOptions::default();
-    options.backend = Backend::MmdbPrototype;
-    options
-}
+use mqlite::{Database, DatabaseOptions, ErrorKind, Mode, Result, Value};
 
 fn database() -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), options()).unwrap();
+    let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default()).unwrap();
     (dir, db)
 }
 
@@ -56,7 +48,7 @@ fn overlay_ranges_indexes_savepoints_and_reopen() -> Result<()> {
     assert_eq!(db.check_integrity()?.rows, 3);
     drop(conn);
     db.close()?;
-    let reopened = Database::open(&dir.path().join("db"), options())?;
+    let reopened = Database::open(&dir.path().join("db"), DatabaseOptions::default())?;
     assert_eq!(reopened.check_integrity()?.rows, 3);
     reopened.close()
 }
@@ -479,7 +471,7 @@ fn closed_directory_backup_restores_verified_data_and_reopens_source()
         c.execute("UPDATE p SET name='second' WHERE id=1", &[])?;
     }
     let restored_path = dir.path().join("restored");
-    let restored = Database::restore(&backup, &restored_path, options())?;
+    let restored = Database::restore(&backup, &restored_path, DatabaseOptions::default())?;
     let report = restored.check_integrity()?;
     assert_eq!(
         (
@@ -519,7 +511,7 @@ fn closed_directory_backup_restores_verified_data_and_reopens_source()
     std::fs::write(backup.join("database/CURRENT"), b"corrupt")?;
     let failed_path = dir.path().join("invalid");
     assert_eq!(
-        Database::restore(&backup, &failed_path, options())
+        Database::restore(&backup, &failed_path, DatabaseOptions::default())
             .unwrap_err()
             .kind(),
         ErrorKind::Corrupt

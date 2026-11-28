@@ -45,6 +45,7 @@ class GateTest(unittest.TestCase):
             platform_fields = [environment[name] for name in ("platform", "kernel", "cpu", "filesystem", "build_configuration", "sqlite", "turso")]
             fingerprint = hashlib.sha256(json.dumps(platform_fields, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
             manifest = {
+                "storage_engine": "mmdb",
                 "purpose": "diagnostic" if diagnostic else "release",
                 "seed": 20261127,
                 "rounds": 2,
@@ -103,7 +104,7 @@ class GateTest(unittest.TestCase):
                         "engine": engine,
                         "measurement": mode,
                         "baseline_configuration": {
-                            "mqlite": "redb Immediate; FIFO bounded admission",
+                            "mqlite": "MMDB WalSync; serializable validation and grouped commits",
                             "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
                             "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
                         }[engine],

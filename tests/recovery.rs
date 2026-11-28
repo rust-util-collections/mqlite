@@ -1,7 +1,5 @@
 //! Process termination after a durable receipt, with an unfinished multi-table write.
 
-mod support;
-
 use mqlite::{Database, Value};
 use std::{
     fs::{self, OpenOptions},
@@ -21,7 +19,7 @@ fn recovery_worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let path = PathBuf::from(path);
-    let db = Database::create_new(&path.join("database"), support::options())?;
+    let db = Database::create_new(&path.join("database"), Default::default())?;
     let mut conn = db.connect()?;
     conn.execute(
         "CREATE TABLE task(id INTEGER PRIMARY KEY, state TEXT UNIQUE)",
@@ -102,7 +100,10 @@ fn crash_recovery_reconciles_confirmed_and_unacknowledged_results()
         assert!(!child.wait()?.success());
         // Repeated reopen verifies that recovery did not consume the evidence.
         for _ in 0..2 {
-            let db = Database::open(&dir.path().join("database"), support::options())?;
+            let db = Database::open(
+                &dir.path().join("database"),
+                mqlite::DatabaseOptions::default(),
+            )?;
             let expected = if mode == "before-commit" {
                 "committed"
             } else {

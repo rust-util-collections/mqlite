@@ -29,7 +29,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-mqlite = {{ path = {project}, features = ["mmdb-prototype"] }}
+mqlite = {{ path = {project} }}
 mmdb = {{ version = "=6.0.5", features = ["test-utils"] }}
 tempfile = "3"
 

@@ -3,15 +3,15 @@
 use mqlite::{Database, DatabaseOptions, ErrorKind, Mode};
 
 #[test]
-fn repeated_creation_never_overwrites_the_existing_file() {
+fn repeated_creation_never_overwrites_the_existing_directory() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let db = Database::create_new(&path, DatabaseOptions::default()).unwrap();
     db.close().unwrap();
-    let bytes = std::fs::read(&path).unwrap();
+    let bytes = std::fs::read(path.join("CURRENT")).unwrap();
     let error = Database::create_new(&path, Default::default()).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::AlreadyExists);
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read(path.join("CURRENT")).unwrap(), bytes);
 }
 
 #[test]
@@ -94,7 +94,7 @@ fn aliases_cannot_open_the_same_database_twice() -> mqlite::Result<()> {
     let path = dir.path().join("db");
     let alias = dir.path().join("alias");
     let db = Database::create_new(&path, Default::default())?;
-    std::fs::hard_link(&path, &alias).unwrap();
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
     assert_eq!(
         Database::open(&alias, Default::default())
             .unwrap_err()

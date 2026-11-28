@@ -50,7 +50,6 @@ fn main() {
         "DEBUG",
         "TARGET",
         "CARGO_ENCODED_RUSTFLAGS",
-        "CARGO_FEATURE_MMDB_CANDIDATE",
         "CARGO_FEATURE_STORAGE_STUDY",
     ] {
         let value = std::env::var(name)

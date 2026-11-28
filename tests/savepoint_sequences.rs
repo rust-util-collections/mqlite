@@ -1,7 +1,5 @@
 //! Differential savepoint histories on both native and optimistic SQL paths.
 
-mod support;
-
 use mqlite::{Database, Mode, Result, Value, ValueRef};
 use std::collections::BTreeMap;
 
@@ -18,7 +16,7 @@ impl Generator {
 fn repeated_names_release_and_rollback_match_full_state_snapshots() -> Result<()> {
     for seed in 0..8 {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::create_new(&dir.path().join("db"), support::options())?;
+        let db = Database::create_new(&dir.path().join("db"), Default::default())?;
         let mut conn = db.connect()?;
         conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,value INTEGER)", &[])?;
         conn.execute("CREATE INDEX by_value ON t(value)", &[])?;

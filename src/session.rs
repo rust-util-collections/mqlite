@@ -659,89 +659,79 @@ mod tests {
 
     #[test]
     fn partially_replayed_savepoint_never_commits_after_a_storage_failure() -> Result<()> {
-        use crate::{Backend, DatabaseOptions, ValueRef};
-        let backends = [
-            Backend::Redb,
-            #[cfg(feature = "mmdb-prototype")]
-            Backend::MmdbPrototype,
-        ];
-        for backend in backends {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("db");
-            let options = DatabaseOptions {
-                backend,
-                ..Default::default()
-            };
-            let db = Database::create_new(&path, options.clone())?;
-            let mut connection = db.connect()?;
-            connection.execute(
-                "CREATE TABLE t(id INTEGER PRIMARY KEY, token TEXT UNIQUE)",
-                &[],
-            )?;
-            connection.execute("INSERT INTO t VALUES(1,'original')", &[])?;
-            connection.execute("BEGIN", &[])?;
-            connection.execute("SAVEPOINT s", &[])?;
-            connection.execute("UPDATE t SET token='temporary' WHERE id=1", &[])?;
-            connection.execute("INSERT INTO t VALUES(2,'other')", &[])?;
-            connection.execute("CREATE TABLE ephemeral(id INTEGER PRIMARY KEY)", &[])?;
+        use crate::{DatabaseOptions, ValueRef};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let options = DatabaseOptions::default();
+        let db = Database::create_new(&path, options.clone())?;
+        let mut connection = db.connect()?;
+        connection.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, token TEXT UNIQUE)",
+            &[],
+        )?;
+        connection.execute("INSERT INTO t VALUES(1,'original')", &[])?;
+        connection.execute("BEGIN", &[])?;
+        connection.execute("SAVEPOINT s", &[])?;
+        connection.execute("UPDATE t SET token='temporary' WHERE id=1", &[])?;
+        connection.execute("INSERT INTO t VALUES(2,'other')", &[])?;
+        connection.execute("CREATE TABLE ephemeral(id INTEGER PRIMARY KEY)", &[])?;
+        connection
+            .active
+            .as_mut()
+            .unwrap()
+            .inject_undo_replay_failure_after(2);
+        let error = connection.execute("ROLLBACK TO s", &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Storage);
+        assert_eq!(
             connection
-                .active
-                .as_mut()
-                .unwrap()
-                .inject_undo_replay_failure_after(2);
-            let error = connection.execute("ROLLBACK TO s", &[]).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::Storage);
-            assert_eq!(
-                connection
-                    .execute("INSERT INTO t VALUES(3,'blocked')", &[])
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::FailedTransaction
-            );
-            connection.execute("COMMIT", &[])?;
-            assert_eq!(connection.last_completion(), Some(Completion::Rollback));
-            assert_eq!(
-                connection
-                    .execute("INSERT INTO t VALUES(3,'blocked')", &[])
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::Storage
-            );
-            drop(connection);
-            db.close()?;
+                .execute("INSERT INTO t VALUES(3,'blocked')", &[])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::FailedTransaction
+        );
+        connection.execute("COMMIT", &[])?;
+        assert_eq!(connection.last_completion(), Some(Completion::Rollback));
+        assert_eq!(
+            connection
+                .execute("INSERT INTO t VALUES(3,'blocked')", &[])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Storage
+        );
+        drop(connection);
+        db.close()?;
 
-            let db = Database::open(&path, options)?;
-            let mut connection = db.connect()?;
-            let row = connection
-                .query_optional("SELECT token FROM t WHERE id=1", &[])?
-                .unwrap();
-            assert_eq!(row.get(0), Some(ValueRef::Text("original")));
-            assert!(
-                connection
-                    .query_optional("SELECT id FROM t WHERE token='original'", &[])?
-                    .is_some()
-            );
-            assert!(
-                connection
-                    .query_optional("SELECT id FROM t WHERE token='temporary'", &[])?
-                    .is_none()
-            );
-            assert!(
-                connection
-                    .query_optional("SELECT id FROM t WHERE id=2", &[])?
-                    .is_none()
-            );
-            assert_eq!(
-                connection
-                    .query_optional("SELECT id FROM ephemeral", &[])
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::TableNotFound
-            );
-            assert_eq!(db.check_integrity()?.rows, 1);
-            drop(connection);
-            db.close()?;
-        }
+        let db = Database::open(&path, options)?;
+        let mut connection = db.connect()?;
+        let row = connection
+            .query_optional("SELECT token FROM t WHERE id=1", &[])?
+            .unwrap();
+        assert_eq!(row.get(0), Some(ValueRef::Text("original")));
+        assert!(
+            connection
+                .query_optional("SELECT id FROM t WHERE token='original'", &[])?
+                .is_some()
+        );
+        assert!(
+            connection
+                .query_optional("SELECT id FROM t WHERE token='temporary'", &[])?
+                .is_none()
+        );
+        assert!(
+            connection
+                .query_optional("SELECT id FROM t WHERE id=2", &[])?
+                .is_none()
+        );
+        assert_eq!(
+            connection
+                .query_optional("SELECT id FROM ephemeral", &[])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::TableNotFound
+        );
+        assert_eq!(db.check_integrity()?.rows, 1);
+        drop(connection);
+        db.close()?;
         Ok(())
     }
 

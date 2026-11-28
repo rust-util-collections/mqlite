@@ -264,7 +264,6 @@ fn seed_database(
         manifest.cache_bytes,
         1,
         Duration::from_millis(manifest.native_wait_ms),
-        manifest.mmdb_candidate,
         manifest.baseline_fair_writes,
     )?;
     workload::seed(&db, manifest.rows, manifest.seed)?;
@@ -288,7 +287,6 @@ fn trial_child(
         manifest.cache_bytes,
         scenario.connections,
         Duration::from_millis(manifest.native_wait_ms),
-        manifest.mmdb_candidate,
         manifest.baseline_fair_writes,
     );
     outcome.initialization_ns = began.elapsed().as_nanos() as u64;
@@ -694,10 +692,7 @@ impl<W: Write> Recorder<'_, W> {
             eprintln!("{} failed: {error}", engine.name());
         }
         let baseline_configuration = match engine {
-            Engine::Mqlite if manifest.mmdb_candidate => {
-                "experimental MMDB WalSync; serializable validation and grouped commits"
-            }
-            Engine::Mqlite => "redb Immediate; FIFO bounded admission",
+            Engine::Mqlite => "MMDB WalSync; serializable validation and grouped commits",
             Engine::Sqlite if manifest.baseline_fair_writes => {
                 "WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission"
             }
@@ -773,7 +768,7 @@ fn default_manifest(smoke: bool) -> Manifest {
         pace_spin_us: 70,
         trial_timeout_seconds: if smoke { 60 } else { 1800 },
         scenarios,
-        mmdb_candidate: false,
+        storage_engine: "mmdb".into(),
         calibration: None,
         purpose: if smoke {
             "diagnostic".into()

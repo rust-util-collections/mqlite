@@ -118,8 +118,7 @@ pub struct Manifest {
     pub trial_timeout_seconds: u64,
     pub scenarios: Vec<Scenario>,
     pub purpose: String,
-    #[serde(default)]
-    pub mmdb_candidate: bool,
+    pub storage_engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration: Option<CalibrationEvidence>,
 }
@@ -170,6 +169,9 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.storage_engine != "mmdb" {
+            return Err("manifest requires storage_engine=mmdb".into());
+        }
         if !(2..=i32::MAX as usize).contains(&self.rows)
             || !(2..=self.rows).contains(&self.hot_rows)
             || self.cache_bytes == 0

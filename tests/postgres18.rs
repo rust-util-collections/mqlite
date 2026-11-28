@@ -2,8 +2,6 @@
 //! Set MQLITE_PG18_BIN to the directory containing initdb, pg_ctl and psql,
 //! then run cargo test --test postgres18 -- --ignored.
 
-mod support;
-
 #[cfg(unix)]
 mod postgres18 {
     use mqlite::{Connection, Database, ValueRef};
@@ -104,7 +102,7 @@ mod postgres18 {
     }
 
     fn create(path: &Path) -> Result<(Database, Connection)> {
-        let db = Database::create_new(path, super::support::options())?;
+        let db = Database::create_new(path, Default::default())?;
         let connection = db.connect()?;
         Ok((db, connection))
     }

@@ -1,7 +1,7 @@
 //! Focused single-connection diagnostic for prepared read operators.
 use std::time::Instant;
 
-use mqlite::{Backend, Database, DatabaseOptions, Mode, Value, ValueRef};
+use mqlite::{Database, DatabaseOptions, Mode, Value, ValueRef};
 
 const ROWS: i32 = 2048;
 
@@ -17,14 +17,10 @@ fn payload(id: i32) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let backend = std::env::args().nth(1).unwrap_or_else(|| "redb".into());
-    let mut options = DatabaseOptions::default();
-    options.backend = match backend.as_str() {
-        "redb" => Backend::Redb,
-        #[cfg(feature = "mmdb-candidate")]
-        "mmdb" => Backend::MmdbPrototype,
-        _ => return Err("expected redb, or mmdb with --features mmdb-candidate".into()),
-    };
+    if std::env::args_os().nth(1).is_some() {
+        return Err("query_operators takes no arguments".into());
+    }
+    let options = DatabaseOptions::default();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("data");
     let db = Database::create_new(&path, options.clone())?;
@@ -176,7 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let percentile = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
         let stats = first_stats.unwrap();
         println!(
-            "{backend},{},{},{},{},{},{},{},{}",
+            "mmdb,{},{},{},{},{},{},{},{}",
             case.name,
             times.len(),
             percentile(50),

@@ -15,15 +15,10 @@ sha2 = "0.10"
 tempfile = "3"
 
 [features]
-storage-study = ["dep:mmdb", "dep:redb"]
-mmdb-candidate = ["mqlite/mmdb-prototype"]
+storage-study = ["dep:mmdb"]
 
 [dependencies.mmdb]
 version = "=6.0.5"
-optional = true
-
-[dependencies.redb]
-version = "=5.0.0"
 optional = true
 
 [[bin]]

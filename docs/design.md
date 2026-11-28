@@ -11,11 +11,10 @@ The target workload combines primary-key lookups, short index scans and small tr
 | Decision | Application consequence |
 |---|---|
 | Synchronous Rust API | Each connection executes one statement at a time. Other threads can use their own connections to the same database. |
-| Shared SQL frontend and logical format | Binding, planning, relational constraints, savepoints and errors have the same application contract across backends. |
-| redb 5.0.0 by default | A database is one file. Snapshot readers and one writer can be active together. A successful write waits for native `Immediate` commit. |
-| Optional `mmdb-prototype` | A database is a directory. Optimistic writers can overlap, with read dependencies validated before durable publication. A rejected conflict can surface as `SerializationFailure`. |
+| SQL frontend and logical format | The SQL layer owns binding, planning, constraints and savepoints. MMDB supplies snapshots, ordered keys and atomic writes. |
+| MMDB 6.0.5 | Each database occupies a directory. Optimistic writers overlap and validate reads and writes before a durable WalSync batch. Conflicts return `SerializationFailure`. |
 
-Building with `mmdb-prototype` makes `Backend::MmdbPrototype` available. Select it through `DatabaseOptions::backend` when creating or opening the directory. The [storage decision](decisions/0001-storage-engine.md) sets the conditions for reconsidering the default, including writer contention, recovery cost and resource budgets.
+The [storage decision](decisions/0001-storage-engine.md) describes the SQL/storage boundary.
 
 ## 2. Modules and call path
 
@@ -26,8 +25,7 @@ flowchart TD
     Parse --> Plan["Bind and plan against the transaction catalog"]
     Plan --> Exec["Execute reads, constraints and mutations"]
     Exec --> View["Transaction view over catalog, rows and indexes"]
-    View --> Redb["redb file · native snapshots and one writer"]
-    View --> Mmdb["Optional MMDB directory · optimistic writers"]
+    View --> Mmdb["MMDB directory · optimistic writers"]
 ```
 
 SQL text can be parsed before admission. Binding and every data-dependent operation use the executing transaction's view, including uncommitted changes from its earlier statements. [Module ownership](reference/architecture.md) · [Query paths](reference/query-engine.md)
@@ -48,11 +46,11 @@ A write in a read-only transaction returns `25006`. DML with `RETURNING` buffers
 
 ## 4. Transactions, admission and errors
 
-On redb, `BEGIN READ ONLY` acquires a snapshot. `BEGIN` and `BEGIN READ WRITE` join the same writer queue as autocommit DDL and DML. A writer holds the slot until commit or abort, including time the application spends between statements. Readers bypass the queue. Eligible writers receive admission in FIFO order.
+Readers acquire an immutable committed root. Each writer sees a snapshot plus its private edits. At commit, the coordinator validates point reads, range reads and writes against intervening commits and earlier accepted group members. Conflicting transactions receive SQLSTATE 40001.
 
 | Event | Outcome |
 |---|---|
-| `NoWait` finds the slot busy, or a deadline expires before grant | `Busy` (`55P03`). Cancellation before grant yields `Cancelled` (`57014`). The request has made no changes. |
+| Writer admission | A pre-cancelled request yields `Cancelled` (57014). A positive timeout that expires during admission yields `Busy` (55P03). Other active writers can be admitted concurrently. |
 | Ordinary statement error | Autocommit aborts the write. An explicit transaction enters Failed. Ordinary statements then return `25P02`. |
 | `ROLLBACK TO s` | Restore rows, indexes and catalog entries to the most recent savepoint named `s`. Discard younger frames, retain `s` and resume the transaction. |
 | `RELEASE s` | Merge the released frames into the enclosing one, retaining its earliest before-image per key. Repeated writes to a key in one frame need only one before-image. |
@@ -63,15 +61,15 @@ Use `Error::kind()` and the optional `sqlstate()` to distinguish failed admissio
 
 ## 5. Physical layout and catalog
 
-redb stores five fixed tables of byte strings. DDL changes the catalog and its associated data in the same transaction. The MMDB adapter maps the same logical key spaces into its native store.
+MMDB stores five logical key spaces in one ordered keyspace. A one-byte prefix identifies each space. DDL updates catalog and data atomically.
 
-| Table | Key | Value |
+| Key space and prefix byte | Key suffix | Value |
 |---|---|---|
-| `mq_meta` | Metadata key | Store identity, logical format version, required features, next object ID and catalog version |
-| `mq_catalog` | Object kind plus normalized name or ID | Table and index mappings, column definitions, primary key and constraints |
-| `mq_rows` | Table ID and primary-key tuple | Row layout version, NULL bitmap and column values |
-| `mq_indexes` | Index ID, index tuple and primary-key tuple | Empty value. The suffix orders duplicate entries and identifies the row. |
-| `mq_unique` | Unique index ID and tuple of non-NULL values | Primary key of the owning row. Entries with NULL remain in the ordinary query index. |
+| Meta (`00`) | Metadata key | Store identity, logical format version, required features, next object ID and catalog version |
+| Catalog (`01`) | Object kind plus normalized name or ID | Table and index mappings, column definitions, primary key and constraints |
+| Rows (`02`) | Table ID and primary-key tuple | Row layout version, NULL bitmap and column values |
+| Indexes (`03`) | Index ID, index tuple and primary-key tuple | Empty value. The suffix orders duplicate entries and identifies the row. |
+| Unique (`04`) | Unique index ID and tuple of non-NULL values | Primary key of the owning row. Entries with NULL remain in the ordinary query index. |
 
 **Key encoding.** Object IDs are big-endian `u64`. Each non-NULL component starts with `00` and NULL with `01`. Flip the sign bit of signed integers before big-endian encoding. BOOL uses one payload byte. TEXT uses UTF-8 byte order and BYTEA uses raw byte order. Escape embedded zero bytes as `00 FF` and terminate variable-length components with `00 00`.
 
@@ -95,15 +93,15 @@ The crate implements the following subset through its Rust API. PostgreSQL wire-
 
 WHERE keeps TRUE. CHECK rejects FALSE and accepts UNKNOWN. Primary keys require non-NULL components. Ordinary UNIQUE permits multiple NULL tuples. A NULL component of a composite foreign key skips the parent lookup under MATCH SIMPLE. ORDER BY defaults to NULLS LAST ascending and NULLS FIRST descending. Without ORDER BY the result order is unspecified. [SQL differential tests](../tests/postgres18.rs)
 
-**Reading.** Full primary-key equality can read one row directly. A non-NULL unique lookup can find its owner through `mq_unique`. A covering scan can satisfy projection, filtering and ordering from an index alone. Count rows toward LIMIT after the applicable filters, joins, grouping and sorting. [Read path and operation counts](reference/query-engine.md#read-path)
+**Reading.** Full primary-key equality can read one row directly. A non-NULL unique lookup can find its owner in the unique-guard key space. A covering scan can satisfy projection, filtering and ordering from an index alone. Count rows toward LIMIT after the applicable filters, joins, grouping and sorting. [Read path and operation counts](reference/query-engine.md#read-path)
 
 **Writing.** Updates and deletes identify targets from the statement-start view and visit each target at most once. A same-value UPDATE counts its match. A primary-key move updates the row and every associated index entry. Foreign-key checks and index maintenance share the writer's transaction. [Write path](reference/query-engine.md#write-path)
 
 ## 7. Resources, recovery and backup
 
-`DatabaseOptions` sets separate limits for native cache, statement working data and savepoint undo. The optional MMDB writer also bounds private mutation and dependency data. `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges. Measure process memory and peak file size separately. [Options and defaults](../src/storage/mod.rs)
+`DatabaseOptions` sets separate limits for native cache, statement working data and savepoint undo. The MMDB writer also bounds private mutation and dependency data. `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges. Measure process memory and peak file size separately. [Options and defaults](../src/storage/mod.rs)
 
-Use a cold backup to restore the same native format at a fresh path. Use logical export/import to move a committed snapshot across backends. During migration, stop application writes before exporting and keep them stopped until the verified target takes over. [Backup publication, restore and logical stream format](reference/lifecycle.md)
+Use a cold backup to restore the native directory format at a fresh path. Use logical export/import to rebuild a fresh database from one committed snapshot. During migration, stop application writes before exporting and keep them stopped until the verified target takes over. [Backup publication, restore and logical stream format](reference/lifecycle.md)
 
 ## 8. Implementation and acceptance
 

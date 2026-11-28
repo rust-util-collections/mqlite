@@ -159,21 +159,10 @@ fn migration(
 }
 
 #[test]
-fn redb_logical_roundtrip_and_corruption_rejection() -> Result<(), Box<dyn std::error::Error>> {
+fn logical_roundtrip_and_corruption_rejection() -> Result<(), Box<dyn std::error::Error>> {
     migration(DatabaseOptions::default(), DatabaseOptions::default())
 }
 
-#[cfg(feature = "mmdb-prototype")]
-#[test]
-fn logical_migration_between_native_formats_in_both_directions()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut mmdb = DatabaseOptions::default();
-    mmdb.backend = mqlite::Backend::MmdbPrototype;
-    migration(DatabaseOptions::default(), mmdb.clone())?;
-    migration(mmdb, DatabaseOptions::default())
-}
-
-#[cfg(feature = "mmdb-prototype")]
 #[test]
 fn logical_import_spans_bounded_private_batches_and_preserves_indexes()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -204,7 +193,6 @@ fn logical_import_spans_bounded_private_batches_and_preserves_indexes()
     let report = source.export_logical(&artifact)?;
     assert_eq!(report.rows, 1024);
     let mut options = DatabaseOptions::default();
-    options.backend = mqlite::Backend::MmdbPrototype;
     options.mmdb_transaction_memory_limit = 64 * 1024;
     let dest = Database::import_logical(&artifact, &dir.path().join("target"), options.clone())?;
     assert_eq!(dest.export_logical(&dir.path().join("roundtrip"))?, report);

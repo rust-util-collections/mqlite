@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-/// The file and writer admission point shared by this database's connections.
+/// The store and transaction admission state shared by this database's connections.
 #[derive(Clone, Debug)]
 pub struct Database(Arc<DatabaseInner>);
 
@@ -33,14 +33,11 @@ impl Database {
         Ok(Self::from_store(store, options))
     }
 
-    /// Open an existing mqlite file.
+    /// Open an existing mqlite directory.
     pub fn open(path: &Path, options: DatabaseOptions) -> Result<Self> {
         let store = Store::open(path, &options)?;
-        #[cfg(feature = "mmdb-prototype")]
-        let verify_logical =
-            options.backend == crate::Backend::MmdbPrototype && options.check_integrity_on_open;
+        let verify_logical = options.check_integrity_on_open;
         let database = Self::from_store(store, options);
-        #[cfg(feature = "mmdb-prototype")]
         if verify_logical {
             database.check_integrity()?;
         }
@@ -93,12 +90,12 @@ impl Database {
         }
     }
 
-    /// Return the current database file size in bytes.
+    /// Return the current database directory size in bytes.
     pub fn file_size(&self) -> Result<u64> {
         self.0.store.file_size()
     }
 
-    /// Publish a cold, verified file copy. Active connections cause InUse.
+    /// Publish a cold, verified directory copy. Active connections cause InUse.
     pub fn backup(&self, destination: &Path) -> std::result::Result<(), BackupError> {
         self.backup_with_wait(destination, WriteWait::NoWait)
     }
@@ -114,18 +111,9 @@ impl Database {
                 && !matches!(error.kind(), ErrorKind::Closed | ErrorKind::Storage);
             BackupError::before_close(error, available)
         })?;
-        let result =
-            self.0
-                .store
-                .cold_copy(&self.0.options, |source| match self.0.options.backend {
-                    crate::Backend::Redb => {
-                        crate::storage::backup::backup_file(source, destination)
-                    }
-                    #[cfg(feature = "mmdb-prototype")]
-                    crate::Backend::MmdbPrototype => {
-                        crate::storage::backup::backup_directory(source, destination)
-                    }
-                });
+        let result = self.0.store.cold_copy(&self.0.options, |source| {
+            crate::storage::backup::backup_directory(source, destination)
+        });
         permit.resume(self.0.store.is_open());
         result.finish()
     }
@@ -144,25 +132,10 @@ impl Database {
         }
         let mut verification_options = options.clone();
         verification_options.check_integrity_on_open = true;
-        match options.backend {
-            crate::Backend::Redb => {
-                let file = crate::storage::backup::restore_file(backup, target)?;
-                let work = Self::open(file.path(), verification_options)?;
-                work.check_integrity()?;
-                work.close()?;
-                let published = crate::storage::backup::publish_restored(file, target)?;
-                Self::open(&published, options)
-            }
-            #[cfg(feature = "mmdb-prototype")]
-            crate::Backend::MmdbPrototype => {
-                let directory = crate::storage::backup::restore_directory(backup, target)?;
-                let work = Self::open(directory.path(), verification_options)?;
-                work.check_integrity()?;
-                work.close()?;
-                crate::storage::backup::publish_restored_directory(directory, target)?;
-                Self::open(target, options)
-            }
-        }
+        let directory = crate::storage::backup::restore_directory(backup, target)?;
+        Self::open(directory.path(), verification_options)?.close()?;
+        crate::storage::backup::publish_restored_directory(directory, target)?;
+        Self::open(target, options)
     }
 
     /// Drain native checkpoint work after active connections have been released.
@@ -173,7 +146,7 @@ impl Database {
         result
     }
 
-    /// Compact the native file after the last connection has been released.
+    /// Compact the native directory after the last connection has been released.
     pub fn compact(&self) -> Result<bool> {
         let permit = self.0.admission.maintenance(WriteWait::NoWait)?;
         let result = self.0.store.compact();

@@ -1,36 +1,21 @@
-//! File lifecycle, physical table definitions and the private redb adapter.
+//! MMDB directory lifecycle, logical key spaces and storage options.
 
 pub(crate) mod backup;
 pub(crate) mod codec;
 mod layout;
-mod redb_store;
 
 pub(crate) use layout::{
     CATALOG_VERSION, FORMAT_VERSION as LOGICAL_FORMAT_VERSION, NEXT_OBJECT_ID, PhysicalTable,
 };
-mod dispatch;
-#[cfg(feature = "mmdb-prototype")]
 mod mmdb_cache;
-#[cfg(feature = "mmdb-prototype")]
 mod mmdb_store;
 
-pub(crate) use dispatch::{RangeCursor, StorageBytes, StorageTxn, Store};
-
-/// Storage engine selection. The MMDB option is a diagnostic prototype.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Backend {
-    #[default]
-    Redb,
-    #[cfg(feature = "mmdb-prototype")]
-    MmdbPrototype,
-}
+pub(crate) use mmdb_store::{PinnedBytes as StorageBytes, RangeCursor, StorageTxn, Store};
 
 /// Memory and connection defaults for a database.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DatabaseOptions {
-    pub backend: Backend,
     /// Cache capacity requested from the storage backend; not a process RSS limit.
     pub cache_size: usize,
     /// Run the backend's integrity verification while opening an existing database.
@@ -40,7 +25,6 @@ pub struct DatabaseOptions {
     /// Maximum before-image data per transaction.
     pub undo_memory_limit: usize,
     /// Maximum private overlay and dependency data (each) for an MMDB writer.
-    #[cfg(feature = "mmdb-prototype")]
     pub mmdb_transaction_memory_limit: usize,
     /// Writer admission policy for new connections.
     pub write_wait: crate::WriteWait,
@@ -49,19 +33,18 @@ pub struct DatabaseOptions {
 impl Default for DatabaseOptions {
     fn default() -> Self {
         Self {
-            backend: Backend::Redb,
             cache_size: 16 * 1024 * 1024,
             check_integrity_on_open: false,
             statement_memory_limit: 32 * 1024 * 1024,
             undo_memory_limit: 32 * 1024 * 1024,
-            #[cfg(feature = "mmdb-prototype")]
+
             mmdb_transaction_memory_limit: 32 * 1024 * 1024,
             write_wait: crate::WriteWait::Wait,
         }
     }
 }
 
-/// Backend-reported resource gauges and cumulative counters. These do not
+/// MMDB resource gauges and cumulative counters. These do not
 /// include every allocation or replace process-level memory measurement.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]

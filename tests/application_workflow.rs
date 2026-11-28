@@ -1,7 +1,5 @@
 //! A complete embedded application transaction, including business rejection.
 
-mod support;
-
 use mqlite::{Connection, Database, Error, ErrorKind, Mode, PreparedStatement, Result, ValueRef};
 
 struct Transfer {
@@ -87,7 +85,7 @@ fn state(connection: &mut Connection, balances: [i64; 2], events: i64) -> Result
 fn application_transfer_commits_or_aborts_balance_and_receipt_together() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("account-db");
-    let options = support::options();
+    let options = mqlite::DatabaseOptions::default();
     let db = Database::create_new(&path, options.clone())?;
     let mut connection = db.connect()?;
     connection.execute(

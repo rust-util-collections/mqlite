@@ -1,17 +1,17 @@
 # File lifecycle and recovery
 
-Use a **cold backup** to restore a database with the same storage backend. Use **logical export and import** to move data between redb and MMDB. Both restore and import verify a private working copy before publishing a fresh target. [Database API](../../src/database.rs) · [Logical transfer API](../../src/logical.rs)
+Use a **cold backup** to restore a closed native directory. Use **logical export and import** to rebuild a database from a committed snapshot. Both operations verify a working copy before publishing a fresh target.
 
 ## Creating, opening, and closing
 
 | Operation | Behavior |
 |---|---|
-| `Database::create_new` | Requires a fresh path under an existing parent. On redb, reserve the file exclusively, initialize the five tables and metadata in one Immediate transaction, then sync the parent directory. |
-| `Database::open` | Requires an existing database of the selected backend. Run native recovery as needed and validate mqlite identity, format and required features before returning a handle. |
+| `Database::create_new` | Exclusively create a directory under an existing parent, reserve its identity, initialize metadata with WalSync, then sync the directory and parent. |
+| `Database::open` | Requires an existing database directory. Run native recovery as needed and validate mqlite identity, format and required features before returning a handle. |
 | `Database::close` | Release connections, cursors and transactions first. If any remain, close returns `InUse`. Successful close retires the shared handle. |
-| `checkpoint` and `compact` | Require a drained database. Checkpoint drains native work. On redb, `compact` reports whether compaction ran. On MMDB it reports whether the directory shrank. |
+| `checkpoint` and `compact` | Require a drained database. Checkpoint flushes native work. Compaction reports whether the directory shrank. |
 
-On redb, opening a table through a writer can create it. Format recognition therefore uses a read transaction. Native recovery and integrity checking can write repairs, so inspect a copy of a suspect file. Keep the managed source path stable during maintenance. The in-process identity reservation survives native close, but external processes must also keep the source quiescent. [redb store](../../src/storage/redb_store.rs) · [MMDB store](../../src/storage/mmdb_store.rs)
+The process reserves directory identity across native close, backup and reopen. Keep the source path stable and other writers out during maintenance. [MMDB store](../../src/storage/mmdb_store.rs)
 
 ## Application receipts and crash recovery
 
@@ -19,7 +19,7 @@ Record a unique request ID with the business change in the same transaction. Aft
 
 | Last observation | What to expect after reopening |
 |---|---|
-| Admission failed, the write aborted, or redb returned `TransactionPoisoned` at commit | The request made no durable change. Investigate persistent storage faults separately. |
+| Admission failed, the transaction rolled back or conflict validation rejected it | The request made no durable change. |
 | Native commit failed with an unknown outcome, or the process stopped before the result was observed | The complete change may be present or absent. Look up the receipt before retrying. |
 | Native commit succeeded but the application missed the reply | The change is durable. A lost reply alone leaves a healthy database writable. |
 | An independent caller received success before process termination | The entire change must be present, including its index and catalog updates. |
@@ -41,7 +41,7 @@ flowchart TD
     Reopen --> Outcome["Report target publication and source availability"]
 ```
 
-The redb backup contains `database.mqlite` and `manifest.txt`. The MMDB directory backup records the native files and their checksums. On failure, `BackupError` reports the target publication status and whether the source is available.
+The backup contains a `database/` directory with the native files and a `manifest.txt` with their lengths and SHA-256 digests. On failure, `BackupError` reports target publication and source availability.
 
 | `publication` | Meaning |
 |---|---|
@@ -51,11 +51,11 @@ The redb backup contains `database.mqlite` and `manifest.txt`. The MMDB director
 
 Check `source_available` separately. It indicates whether the original database can resume service. [Backup implementation](../../src/storage/backup.rs) · [Publication and reopen tests](../../tests/backup.rs)
 
-To restore, call `Database::restore(backup, fresh_target, options)` with the matching backend. It checks the manifest, opens a working copy with integrity checks enabled, and validates catalog, rows, indexes, unique guards and foreign keys. It closes the verified copy, publishes it without overwriting the target, syncs the parent and reopens the new database. [Archived redb restore test](../../tests/format_compatibility.rs)
+To restore, call `Database::restore(backup, fresh_target, options)`. It checks the manifest, opens a working copy with integrity checks enabled, and validates catalog, rows, indexes, unique guards and foreign keys. It closes the verified copy, publishes it without overwriting the target, syncs the parent and reopens the new database. [Archived MMDB restore test](../../tests/format_compatibility.rs)
 
 ## Logical export and offline import
 
-`Database::export_logical(path)` writes one committed snapshot. For a migration, stop application writes **before export** and keep them stopped until the verified destination takes over. `Database::import_logical(export, fresh_target, options)` selects the destination backend. After it accepts writes, the old source is stale.
+`Database::export_logical(path)` writes one committed snapshot. For a migration, stop application writes **before export** and keep them stopped until the verified destination takes over. `Database::import_logical(export, fresh_target, options)` creates the destination directory. After it accepts writes, the old source is stale.
 
 ```mermaid
 flowchart LR
@@ -74,4 +74,4 @@ flowchart LR
 | Rows | Tag 1, length-prefixed logical primary key and length-prefixed typed row, in strictly increasing key order |
 | End and digest | Tag 0, big-endian `u64` row count and the 32-byte SHA-256 of all preceding fields. Reject trailing data. |
 
-Import preserves catalog IDs and the allocator high-water mark. It rebuilds indexes and unique guards in bounded batches and checks foreign keys once all tables are loaded. A malformed stream or failed verification leaves the final target unpublished. If reopen fails after publication, the target remains available for inspection. The digest detects accidental damage. [Cross-backend round trips and corruption cases](../../tests/logical_migration.rs)
+Import preserves catalog IDs and the allocator high-water mark. It rebuilds indexes and unique guards in bounded batches and checks foreign keys once all tables are loaded. A malformed stream or failed verification leaves the final target unpublished. If reopen fails after publication, the target remains available for inspection. The digest detects accidental damage. [Logical round trips and corruption cases](../../tests/logical_migration.rs)

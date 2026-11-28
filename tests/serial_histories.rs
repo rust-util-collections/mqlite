@@ -1,7 +1,5 @@
 //! Verify small actual concurrent SQL histories against every legal serial order.
 
-mod support;
-
 use mqlite::{Database, ErrorKind, Mode, Result, ValueRef};
 use std::{
     sync::{Arc, Barrier},
@@ -198,7 +196,7 @@ fn serializable(histories: &[History], state: Model, expected: &Model, used: u32
 fn concurrent_sql_histories_have_a_legal_committed_serialization() -> Result<()> {
     for seed in 0..32u64 {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::create_new(&dir.path().join("db"), support::options())?;
+        let db = Database::create_new(&dir.path().join("db"), Default::default())?;
         let mut setup = db.connect()?;
         setup.execute(
             "CREATE TABLE state(id INTEGER PRIMARY KEY,n INTEGER NOT NULL)",

@@ -1,4 +1,4 @@
-//! Small, bounded read-through caches shared by the candidate's snapshots.
+//! Small, bounded read-through caches shared by MMDB snapshots.
 
 use std::{
     borrow::Borrow,

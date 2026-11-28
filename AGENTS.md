@@ -1,6 +1,6 @@
 # Working on mqlite
 
-Start with the [system design](docs/design.md) for supported behavior, the [engineering reference](docs/reference/README.md) to locate the implementation, and the [test guide](tests/README.md) to verify a change. The [storage decision](docs/decisions/0001-storage-engine.md) explains the redb default and the optional MMDB prototype.
+Start with the [system design](docs/design.md), [engineering reference](docs/reference/README.md) and [test guide](tests/README.md). MMDB is the sole engine. The [storage decision](docs/decisions/0001-storage-engine.md) defines the boundary between SQL transactions and native storage.
 
 ## Project skills
 

@@ -1,4 +1,4 @@
-//! The logical key and row format is independent of redb's file format.
+//! Ordered SQL keys and versioned row encoding for the MMDB key spaces.
 
 use crate::types::SqlType;
 use crate::{Error, ErrorKind, Result, Value, ValueRef};

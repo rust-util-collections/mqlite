@@ -1,43 +1,6 @@
 //! Open a real closed database image from the mqlite v1 format baseline.
 
 use mqlite::{Database, ErrorKind, Mode, Value, ValueRef};
-use sha2::{Digest, Sha256};
-
-fn image() -> Vec<u8> {
-    let mut lines = include_str!("fixtures/redb-v1.image.txt").lines();
-    assert_eq!(lines.next(), Some("mqlite-redb-format-v1"));
-    assert_eq!(
-        lines.next(),
-        Some("source 02437a45b1a2e9bf72bc223cb460c2eb3c7b1719+mqlite-marker")
-    );
-    assert_eq!(lines.next(), Some("redb 5.0.0"));
-    let size: usize = lines
-        .next()
-        .unwrap()
-        .strip_prefix("size ")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let checksum = lines.next().unwrap().strip_prefix("sha256 ").unwrap();
-    let mut bytes = vec![0; size];
-    let mut previous_end = 0;
-    for line in lines {
-        let mut fields = line.split_ascii_whitespace();
-        assert_eq!(fields.next(), Some("segment"));
-        let offset: usize = fields.next().unwrap().parse().unwrap();
-        let hex = fields.next().unwrap();
-        assert!(fields.next().is_none() && hex.len().is_multiple_of(2));
-        let end = offset + hex.len() / 2;
-        assert!(offset >= previous_end && end <= size);
-        for (i, byte) in bytes[offset..end].iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
-        }
-        previous_end = end;
-    }
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), checksum);
-    bytes
-}
-
 fn expected_rows(connection: &mut mqlite::Connection) -> mqlite::Result<()> {
     let expected = [
         vec![
@@ -99,7 +62,15 @@ fn archived_format_opens_restores_and_accepts_new_commits() -> Result<(), Box<dy
 {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("fixture.db");
-    std::fs::write(&path, image())?;
+    std::fs::create_dir(&path)?;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mmdb-v1");
+    use sha2::{Digest, Sha256};
+    for line in include_str!("fixtures/mmdb-v1.sha256").lines() {
+        let (expected, name) = line.split_once("  ").unwrap();
+        let data = std::fs::read(fixture.join(name))?;
+        assert_eq!(format!("{:x}", Sha256::digest(&data)), expected, "{name}");
+        std::fs::write(path.join(name), data)?;
+    }
     let mut options = mqlite::DatabaseOptions::default();
     options.check_integrity_on_open = true;
     let db = Database::open(&path, options.clone())?;

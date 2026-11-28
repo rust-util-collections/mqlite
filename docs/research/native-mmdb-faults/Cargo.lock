@@ -327,7 +327,6 @@ dependencies = [
  "arc-swap",
  "mmdb",
  "postcard",
- "redb",
  "rustix",
  "serde",
  "sha2",
@@ -487,15 +486,6 @@ checksum = "76009fbe0614077fc1a2ce255e3a1881a2e3a3527097d5dc6d8212c585e7e38b"
 dependencies = [
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "redb"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11175cc688ba1b9d3cec4fe582fd82cb97e2a82e28ccc8101b7b8030a8003280"
-dependencies = [
- "libc",
 ]
 
 [[package]]

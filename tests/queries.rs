@@ -1,13 +1,14 @@
 //! End-to-end statement, parameter and row contracts.
 
-mod support;
-
 use mqlite::{Database, Value, ValueRef};
 
 #[test]
 fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let db = Database::create_new(&dir.path().join("tasks.mqlite"), support::options())?;
+    let db = Database::create_new(
+        &dir.path().join("tasks.mqlite"),
+        mqlite::DatabaseOptions::default(),
+    )?;
     let mut conn = db.connect()?;
     conn.execute(
         "CREATE TABLE task (id INTEGER PRIMARY KEY, title TEXT)",
@@ -34,7 +35,7 @@ fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::e
 fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqlite::Result<()> {
     use mqlite::{ErrorKind, Mode};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut connection = db.connect()?;
     connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
     connection.execute("INSERT INTO t VALUES(1,2),(2,0)", &[])?;
@@ -119,7 +120,7 @@ fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqlite
 #[test]
 fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut reader = db.connect()?;
     let mut writer = db.connect()?;
     writer.execute(
@@ -180,7 +181,7 @@ fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqlite::Result<
 #[test]
 fn point_keys_keep_variable_lengths_numeric_widths_and_null_semantics() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE composite(k TEXT,b BYTEA,n INTEGER,PRIMARY KEY(k,b))",
@@ -244,7 +245,10 @@ fn all(
 #[test]
 fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("tasks"), support::options())?;
+    let db = Database::create_new(
+        &dir.path().join("tasks"),
+        mqlite::DatabaseOptions::default(),
+    )?;
     let mut conn = db.connect()?;
     conn.execute("CREATE TABLE task (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, picked BOOLEAN NOT NULL)", &[])?;
     conn.execute("CREATE INDEX task_project ON task(project_id)", &[])?;
@@ -298,7 +302,7 @@ fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqlite::Resul
 fn explain_reports_effective_bounds_coverage_filters_and_safe_limit_position() -> mqlite::Result<()>
 {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut conn = db.connect()?;
     conn.execute("CREATE TABLE t(a INTEGER,b INTEGER,u INTEGER UNIQUE,bucket INTEGER,flag BOOLEAN,PRIMARY KEY(a,b))", &[])?;
     conn.execute("CREATE INDEX bucket_idx ON t(bucket)", &[])?;
@@ -371,7 +375,7 @@ fn explain_reports_effective_bounds_coverage_filters_and_safe_limit_position() -
 #[test]
 fn typed_operators_bounds_and_null_ordering() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE \"Mixed\" (id INTEGER PRIMARY KEY, v BIGINT, t TEXT, b BYTEA)",
@@ -439,7 +443,7 @@ fn typed_operators_bounds_and_null_ordering() -> mqlite::Result<()> {
 #[test]
 fn joins_and_grouping_match_their_relational_results() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE parent (id INTEGER PRIMARY KEY, label TEXT)",
@@ -528,7 +532,7 @@ fn joins_and_grouping_match_their_relational_results() -> mqlite::Result<()> {
 fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite::Result<()> {
     use mqlite::ErrorKind;
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut connection = db.connect()?;
     connection.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
     connection.execute("INSERT INTO t VALUES(1,7),(2,7),(3,9)", &[])?;
@@ -620,7 +624,7 @@ fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite
 #[test]
 fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut a = db.connect()?;
     let mut b = db.connect()?;
     a.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, value TEXT)", &[])?;
@@ -662,7 +666,7 @@ fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mq
 fn prepared_lookup_cannot_reuse_private_catalog_bindings_across_savepoint_rollback()
 -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("db"), support::options())?;
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut connection = db.connect()?;
     connection.execute("CREATE TABLE item(id INTEGER PRIMARY KEY, value TEXT)", &[])?;
     connection.execute("INSERT INTO item VALUES(1,'committed')", &[])?;
@@ -715,7 +719,10 @@ fn prepared_lookup_cannot_reuse_private_catalog_bindings_across_savepoint_rollba
 fn index_residual_fetches_only_qualifying_rows_in_a_read_snapshot() -> mqlite::Result<()> {
     use mqlite::{ErrorKind, Mode};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("filter"), support::options())?;
+    let db = Database::create_new(
+        &dir.path().join("filter"),
+        mqlite::DatabaseOptions::default(),
+    )?;
     let mut c = db.connect()?;
     c.execute(
         "CREATE TABLE t(id INTEGER PRIMARY KEY,b INTEGER, score INTEGER,note TEXT)",
@@ -771,7 +778,7 @@ fn index_residual_fetches_only_qualifying_rows_in_a_read_snapshot() -> mqlite::R
 #[test]
 fn finite_sort_matches_full_order_and_checks_discarded_projections() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("sort"), support::options())?;
+    let db = Database::create_new(&dir.path().join("sort"), Default::default())?;
     let mut c = db.connect()?;
     c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,n INTEGER)", &[])?;
     c.execute(

@@ -1,7 +1,5 @@
 //! Cold backups, source availability, and validated restores.
 
-mod support;
-
 use mqlite::{BackupPublication, Database, ErrorKind, Result, Value, WriteWait};
 use std::time::Duration;
 
@@ -32,7 +30,15 @@ fn verified_backup_restores_without_overwriting_later_source_changes()
     }
     db.backup(&backup_path)?;
     let manifest = std::fs::read(backup_path.join("manifest.txt"))?;
-    let original = std::fs::read(backup_path.join("database.mqlite"))?;
+    let backup_contents = || -> std::io::Result<std::collections::BTreeMap<_, _>> {
+        std::fs::read_dir(backup_path.join("database"))?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), std::fs::read(entry.path())?))
+            })
+            .collect()
+    };
+    let original = backup_contents()?;
     {
         let mut c = db.connect()?;
         c.execute("UPDATE parent SET name='after' WHERE id=1", &[])?;
@@ -51,10 +57,7 @@ fn verified_backup_restores_without_overwriting_later_source_changes()
     assert_eq!(duplicate.publication, BackupPublication::NotPublished);
     assert!(duplicate.source_available);
     assert_eq!(std::fs::read(backup_path.join("manifest.txt"))?, manifest);
-    assert_eq!(
-        std::fs::read(backup_path.join("database.mqlite"))?,
-        original
-    );
+    assert_eq!(backup_contents()?, original);
 
     let restored = Database::restore(&backup_path, &target_path, Default::default())?;
     assert_eq!(restored.check_integrity()?, report);
@@ -75,10 +78,7 @@ fn verified_backup_restores_without_overwriting_later_source_changes()
             .kind(),
         ErrorKind::AlreadyExists
     );
-    assert_eq!(
-        std::fs::read(backup_path.join("database.mqlite"))?,
-        original
-    );
+    assert_eq!(backup_contents()?, original);
     {
         let mut c = db.connect()?;
         assert_eq!(
@@ -102,7 +102,7 @@ fn corrupt_backup_is_never_published_as_a_restored_database()
     db.backup(&backup_path)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .open(backup_path.join("database.mqlite"))?;
+        .open(backup_path.join("database/CURRENT"))?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(b"corrupt")?;
     file.sync_all()?;
@@ -122,7 +122,10 @@ fn corrupt_backup_is_never_published_as_a_restored_database()
 fn maintenance_timeout_leaves_source_online_and_admitted_work_can_finish() -> Result<()> {
     use std::{sync::mpsc, thread};
     let dir = tempfile::tempdir().unwrap();
-    let db = Database::create_new(&dir.path().join("source"), support::options())?;
+    let db = Database::create_new(
+        &dir.path().join("source"),
+        mqlite::DatabaseOptions::default(),
+    )?;
     let mut c = db.connect()?;
     let backup_path = dir.path().join("backup");
     let error = db
@@ -165,7 +168,7 @@ fn copy_failure_after_native_close_restores_source_availability()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let source_path = dir.path().join("source");
-    let options = support::options();
+    let options = mqlite::DatabaseOptions::default();
     let db = Database::create_new(&source_path, options.clone())?;
     let mut connection = db.connect()?;
     connection.execute("CREATE TABLE task(id INTEGER PRIMARY KEY, title TEXT)", &[])?;

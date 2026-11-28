@@ -2,11 +2,11 @@
 
 mqlite is an embedded SQL database for Rust applications. Open one local database, share its handle across threads, and give each caller its own connection. It supports a PostgreSQL-style SQL subset with serializable transactions, secondary indexes, foreign keys and savepoints.
 
-The default redb backend stores the database in one file. Snapshot readers can continue reading while a writer commits. The optional `mmdb-prototype` backend uses optimistic validation and durable grouped writes. Functional verification is complete for the documented subset on Linux x86_64. Formal performance comparisons with SQLite and Turso are pending. [Storage decision](docs/decisions/0001-storage-engine.md) · [Verification status](docs/research/release-verification.md)
+Each database is a directory managed by MMDB 6.0.5. Readers use committed snapshots. Writers can overlap and validate before durable group commit. A conflict returns `SerializationFailure`. [Storage decision](docs/decisions/0001-storage-engine.md) · [Native write diagnostics proposal](docs/proposals/mmdb-durable-write-report.md)
 
 ## Use from Rust
 
-From a Rust application, add the local checkout with `cargo add --path /path/to/mqlite`. This example takes a fresh database path. Use `Database::open` on subsequent runs.
+From a Rust application, add the local checkout with `cargo add --path /path/to/mqlite`. This example takes a fresh database path. Use `Database::open` on subsequent runs. Pass ordinary `DatabaseOptions` directly; consumers can remove the former engine-selection field and Cargo feature from their configuration.
 
 ```rust
 use mqlite::{Database, Mode, ValueRef};
@@ -49,4 +49,4 @@ Use `execute` for statements without result columns and `query` for `SELECT` or 
 | Run the SQL benchmark or check its release criteria | [Benchmark commands](benchmarks/README.md) · [Performance acceptance](docs/reference/performance-acceptance.md) |
 | Find a design decision, test result or experiment | [Research and verification records](docs/research/README.md) |
 
-Run `cargo test --locked` from this checkout for the default backend's unit, integration and Rust documentation tests.
+Run `cargo test --locked` from this checkout for unit, integration and Rust documentation tests.
