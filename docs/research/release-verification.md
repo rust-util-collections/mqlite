@@ -1,6 +1,6 @@
 # Implementation verification status
 
-This records functional implementation acceptance, not release approval. The supported SQL subset, transaction and lifecycle behavior have been implemented and verified. See the [functional completion checklist](functional-completion.md). The strict M3 performance gate and deployment-specific durability evidence remain separate, with comparative tuning and formal measurements following functional review.
+The supported SQL, transaction and lifecycle contracts passed functional verification. The [acceptance matrix](functional-completion.md#acceptance-matrix) maps them to tests. The formal M3 performance comparison and deployment-specific power-loss checks remain open.
 
 ## Test run
 
@@ -16,7 +16,15 @@ On the Linux x86_64 development host with redb 5.0.0, optional MMDB 6.0.5, and t
 | `cargo clippy --locked --offline --all-targets --all-features -- -D warnings` | Passed |
 | Benchmark workload, round journal and scoring tests | Nine Rust and twenty Python tests passed |
 
-These counts include unit, integration and rustdoc tests. Backend-specific native tests retain the appropriate backend. The [test guide](../../tests/README.md) documents how to repeat each configuration. The [format fixture](../../tests/fixtures/README.md) uses the earlier implementation with the mqlite identity marker and records its build inputs and physical image digest. The separate local native experiment at `70e11de` passed 477 native library tests and the matching downstream candidate completed 93 shared/feature tests, PostgreSQL 18.1 differential, and a separate public-API serial-history test. An independent archived source copy at `1a0d18e` with the new test-only backup hooks and regressions also passed seven storage unit tests and eight backup/migration integration tests using the same local native dependency, without altering the frozen calibration tree. The final no-replace race and parent-sync boundary regressions also passed the targeted seven-test storage suite on both main configurations.
+The counts include unit, integration and rustdoc tests. Backend-specific cases select their required native backend. The PostgreSQL test launches a separate PostgreSQL 18.1 process with C collation. [Reproduction commands](../../tests/README.md) · [Physical image provenance](../../tests/fixtures/README.md)
+
+### Isolated native experiments
+
+| Checkpoint | Result |
+|---|---|
+| Native MMDB experiment `70e11de` | 477 native library tests passed. The matching downstream candidate passed 93 shared/feature tests, a PostgreSQL 18.1 comparison and a separate public API serial-history test. |
+| Archived downstream source `1a0d18e` | Seven storage unit tests and eight backup/migration integration tests passed with the same local native dependency and the added backup hooks. |
+| No-replace publication race and parent sync | The targeted seven-test storage suite passed on both main configurations. |
 
 ## Recovery and consistency evidence
 

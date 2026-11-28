@@ -1,6 +1,6 @@
 # From SQL to key access
 
-Author: `ktmlm <hui.fan@mail.ru>`. This page gives the proposed plan and execution stages and worked examples with observable results. The [system design](../design.md) specifies the SQL subset, public API, and encoding.
+Every statement binds against the transaction that will execute it. The physical plan selects the keys to visit, the columns to fetch and the operators that must finish before a result can be returned. [Supported SQL](../design.md#6-sql-semantics-and-execution)
 
 ## Compilation products and validity
 
@@ -12,7 +12,7 @@ Author: `ktmlm <hui.fan@mail.ru>`. This page gives the proposed plan and executi
 | Execute | Plan, parameter values, and transaction view to row stream or bounded mutation set | Filter and project SELECT rows. Determine UPDATE/DELETE targets from statement-start state. Count row-table gets, index candidates visited, and physical writes separately. |
 | Return | Rows, affected count, or RETURNING buffer to Rust result | Propagate cursor read errors. Deliver explicit RETURNING after full statement success. Autocommit also requires durable commit acknowledgment. |
 
-An owned PreparedStatement carries its connection identity, SQL, and reusable compilation products. On reuse, check bound object IDs, catalog version, and parameter type signature inside the execution transaction. Rebind from retained SQL if stale. Plans hold parameter slots or key-bound expressions. Instantiate bounds from current values every time. Rebinding project_id from 7 to 8 must address the new range. Before admission, an uncached autocommit write may parse and check parameter shape. Confirm names and final types after obtaining its transaction. Private DDL and rollback to a savepoint invalidate affected private plans. A transaction-local generation counter or clearing local bindings prevents reuse of stale column positions after DDL rollback. Old read transactions bind against their own snapshots. Initial plan reuse is connection-local.
+A prepared statement retains its connection identity and parsed SQL. Its cached plan is keyed by parameter types and the cacheable catalog generation. If there is no matching entry, bind and plan against the current transaction. Instantiate bounds from the actual values on every execution, including cache hits. A private DDL change or rollback must never expose a stale binding. [Session cache](../../src/session.rs) · [Binding and planning](../../src/plan/mod.rs)
 
 ## Read path
 
@@ -38,7 +38,7 @@ flowchart TD
     N --> R["Yield qualifying row and stop at limit"]
 ```
 
-A scan returns a candidate, exhaustion, or a read error. Ordinary index keys and their primary-key suffix may supply all columns needed by projection, the residual filter, and order comparison. Apply filters that depend only on the index before fetching additional columns. A full non-NULL unique-key equality lookup can get the primary key from `mq_unique`. A child operator can stop early for LIMIT only when subsequent operators cannot discard rows, reorder them, or change cardinality in a way that affects the result. Both inputs of ordinary and index nested-loop joins use the same transaction. The plan must prove any assumed JOIN or GROUP BY output order. Retain unselected filter and sort columns internally until the responsible operator consumes them.
+A scan returns a candidate, exhaustion, or a read error. Ordinary index keys and their primary-key suffix may supply all columns needed by projection, the residual filter, and order comparison. If a residual predicate needs a column absent from the index, the scan must fetch the base row. A full non-NULL unique-key equality lookup can get the primary key from `mq_unique`. A child operator can stop early for LIMIT only when subsequent operators cannot discard rows, reorder them, or change cardinality in a way that affects the result. Both inputs of ordinary and index nested-loop joins use the same transaction. The plan must prove any assumed JOIN or GROUP BY output order. Retain unselected filter and sort columns internally until the responsible operator consumes them.
 
 `EXPLAIN` returns a text row without executing the described SQL statement. It identifies the actual physical lookup key columns, effective equality and range terms, available columns, base-row versus index-only access, scan direction, residual/join/group filters, sorting, OFFSET, and the position of LIMIT. Parameter bounds remain `$n` references; outer-column bounds use their bound column position. Large literal text or binary values are summarized by length. A unique lookup reports only the unique guard key as its address, even when an additional primary-key condition must be checked as a residual. A LIMIT after a sort or group is explicitly distinct from stopping after qualifying output. The [public EXPLAIN regression](../../tests/queries.rs) checks these descriptions and verifies that explaining an UPDATE does not mutate data.
 
@@ -46,16 +46,25 @@ Basic GROUP BY accepts bound expressions, output positions and unambiguous outpu
 
 ### Verify a LIMIT with four index entries
 
-Take `task(id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, picked BOOLEAN NOT NULL)` and ordinary index `task_project(project_id)`, object ID 9. The rows in `(id, project_id, picked)` order are `(10,7,false)`, `(20,7,false)`, `(25,8,true)`, `(30,7,true)`, and `(40,7,true)`.
+The table `task(id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, picked BOOLEAN NOT NULL)` has an index on `project_id`. Its entries for project 7 are ordered by the primary-key suffix. The `picked` column lives in the base row.
 
-Let `E(x)` encode a non-NULL INTEGER index component. For example, `E(7) = 00 80 00 00 07` and `E(10) = 00 80 00 00 0A`. Object IDs are big-endian u64, so the prefix is `P = 00 00 00 00 00 00 00 09 | 00 80 00 00 07` with the vertical bar marking a field boundary. The minimum INTEGER encodes as `00 00 00 00 00`, -1 as `00 7F FF FF FF`, and 0 as `00 80 00 00 00`. A nullable index component encodes NULL as the single byte `01`, after all non-NULL integers. Scanning `[P, successor(P))` produces suffixes `E(10), E(20), E(30), E(40)`. With project_id fixed, primary-key suffix order satisfies ascending id.
+| ID in index order | 10 | 20 | 30 | 40 |
+|---|---|---|---|---|
+| `picked` in the base row | false | false | true | true |
 
 ```sql
 SELECT id FROM task WHERE project_id = $1 ORDER BY id LIMIT 2;
 SELECT id FROM task WHERE project_id = $1 AND picked = TRUE ORDER BY id LIMIT 2;
 ```
 
-Bind 7 to both. The first query returns 10 and 20 after two index visits and zero row gets. The second returns 30 and 40 after four visits and four row gets. The entry for 25 is outside this prefix. Rebind 8 to the first prepared query to get only 25 and bind 9 for an empty result. Count logical records obtained by the operator. Tree-page visits and comparisons used to position the iterator are separate. A forced table scan must produce the same answer. Injecting an error into a required row fetch must return a read error.
+| With `$1 = 7` | Returned IDs | Index visits | Row lookups |
+|---|---|---:|---:|
+| First query | 10, 20 | 2 | 0 |
+| Second query | 30, 40 | 4 | 4 |
+
+The first query reads IDs directly from the index. The second fetches each candidate's base row and counts only qualifying rows toward the limit. A fifth task, ID 25, belongs to project 8. Rebinding the first query to 8 returns only 25. Binding it to 9 returns no rows. [SQL regression](../../tests/queries.rs)
+
+For index object ID 9 the prefix is `00 00 00 00 00 00 00 09 | 00 80 00 00 07`. The bar separates the big-endian object ID from the encoded INTEGER 7. Scanning from this prefix to its exclusive successor includes all four suffixes and excludes project 8. The counters above measure logical entries and row lookups. [Key encoding](../design.md#5-physical-layout-and-catalog)
 
 ## Write path
 
@@ -72,7 +81,7 @@ flowchart TD
     F --> M
     M -->|"Exhausted or initially empty"| Q{"Transaction mode?"}
     Q -->|"Explicit"| X["Return statement result and keep transaction active"]
-    Q -->|"Autocommit"| K["Return after successful Immediate commit"]
+    Q -->|"Autocommit"| K["Return after successful durable commit"]
     A -.->|"Budget or scan error"| Z["Handle statement failure"]
     C -.->|"Constraint failure"| Z
     E -.->|"Storage error"| Z
@@ -86,12 +95,6 @@ flowchart TD
 
 An exact primary-point, key-preserving UPDATE can bypass the multi-target materialization path. Binding proves that assignments cannot touch primary, secondary or foreign-key columns. The target key and any residual predicate still determine the same candidate, all assignments evaluate against the old row before replacements are installed, and row-local constraints run even for no-op updates. Reserve replacement, encoded-row and RETURNING memory at the phases when it is live. The ordinary transaction put still handles savepoint before-images and backend write dependencies. Rebind the proof after transactional catalog changes. Common fixed-width physical keys and small encoded rows use inline buffers without changing their persisted byte format; wide values spill to owned heap allocations.
 
-## Milestone evidence
+## Verify a plan
 
-| Stage | Deliverables | First assertions |
-|---|---|---|
-| M1 | Parameter signature, bound object IDs, primary-key plan, and row-key vectors | A primary-key point lookup seeks one row. Scope errors precede mutation. The minimum INTEGER and NULL sort correctly. |
-| M2 | EXPLAIN, operation counts, range, lookup, and covering scans, bounded DML and RETURNING | The example achieves 2/0 and 4/4 visits/gets. Updating an unrelated column causes zero index writes. Moving an indexed value during a scan updates each target once. |
-| M3 | Differential results against full scan on the same snapshot and PostgreSQL 18, plus cross-table fault reports | Fix C collation and parameter types. Compare sequences for total order, multisets within tied groups, and multisets for unordered queries. Rows, indexes, and unique guards agree after recovery. |
-
-Public SQL planning and its counters remain M2 acceptance items. A native probe ran the same two physical paths and checked their 2/0 and 4/4 counts against the key layout. [Reproducible probe](../research/reference_probe.rs)
+Compare returned rows with an unindexed table in the same snapshot. Check the counters as well as the result. A covered query should perform zero base-row lookups, an update to an unrelated column should perform zero index writes, and a moving index key should be updated exactly once. The SQL suites compare [indexed and full scans](../../tests/access_paths.rs), [covering and filtered reads](../../tests/queries.rs), and [row and index writes](../../tests/constraints.rs). The earlier [native probe](../research/reference_probe.rs) isolates physical key access.

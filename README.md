@@ -1,63 +1,52 @@
 # mqlite
 
-mqlite is an embedded SQL database for Rust applications that share one local database across threads and connections. It uses a PostgreSQL-style SQL subset and redb native transactions.
+mqlite is an embedded SQL database for Rust applications. Open one local database, share its handle across threads, and give each caller its own connection. It supports a PostgreSQL-style SQL subset with serializable transactions, secondary indexes, foreign keys and savepoints.
 
-Use English for source files, documentation and Git commit messages.
+The default redb backend stores the database in one file. Snapshot readers can continue reading while a writer commits. The optional `mmdb-prototype` backend uses optimistic validation and durable grouped writes. Functional verification is complete for the documented subset on Linux x86_64. Formal performance comparisons with SQLite and Turso are pending. [Storage decision](docs/decisions/0001-storage-engine.md) · [Verification status](docs/research/release-verification.md)
 
-## Example
+## Use from Rust
+
+From a Rust application, add the local checkout with `cargo add --path /path/to/mqlite`. This example takes a fresh database path. Use `Database::open` on subsequent runs.
 
 ```rust
 use mqlite::{Database, Mode, ValueRef};
+use std::path::Path;
 
-fn example(path: &std::path::Path) -> mqlite::Result<()> {
+fn create_jobs(path: &Path) -> mqlite::Result<()> {
     let db = Database::create_new(path, Default::default())?;
     let mut conn = db.connect()?;
-    conn.execute("CREATE TABLE job (id INTEGER PRIMARY KEY, title TEXT NOT NULL)", &[])?;
+    conn.execute(
+        "CREATE TABLE job (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+        &[],
+    )?;
 
     let insert = conn.prepare("INSERT INTO job VALUES ($1, $2)")?;
     conn.with_transaction(Mode::ReadWrite, |tx| {
-        tx.execute(&insert, &[ValueRef::Integer(1), ValueRef::Text("example")])?;
+        tx.execute(&insert, &[ValueRef::Integer(1), ValueRef::Text("first job")])?;
         Ok(())
     })?;
 
-    let row = conn.query_optional("SELECT title FROM job WHERE id=$1", &[ValueRef::Integer(1)])?;
-    assert_eq!(row.unwrap().get(0), Some(ValueRef::Text("example")));
+    let row = conn.query_optional(
+        "SELECT title FROM job WHERE id=$1",
+        &[ValueRef::Integer(1)],
+    )?;
+    assert_eq!(row.unwrap().get(0), Some(ValueRef::Text("first job")));
     drop(conn);
     db.close()
 }
 ```
 
-## Verification
+Use `execute` for statements without result columns and `query` for `SELECT` or DML with `RETURNING`. A prepared statement belongs to the connection that created it. A transaction closure runs once after admission. Returning `Err` rolls back its writes. If commit returns `CommitUnknown`, look up the business request ID after reopening before retrying. [Account transfer example](tests/application_workflow.rs)
 
-```sh
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-```
+## Documentation
 
-The [test guide](tests/README.md) explains the public API, recovery and PostgreSQL differential tests. Release performance is evaluated independently against SQLite and Turso using the [benchmark protocol](docs/reference/performance-acceptance.md), and remains under evaluation.
+| I want to… | Start here |
+|---|---|
+| Look up supported SQL, types and constraints | [SQL contract](docs/design.md#6-sql-semantics-and-execution) |
+| Understand execution, transactions or storage | [Engineering reference](docs/reference/README.md) |
+| Back up, restore or migrate a database | [File lifecycle and recovery](docs/reference/lifecycle.md) |
+| Build and test a change | [Test guide](tests/README.md) · [Contributor guide](AGENTS.md) |
+| Run the SQL benchmark or check its release criteria | [Benchmark commands](benchmarks/README.md) · [Performance acceptance](docs/reference/performance-acceptance.md) |
+| Find a design decision, test result or experiment | [Research and verification records](docs/research/README.md) |
 
-## Application contract
-
-- Share a `Database` handle across the process. Each thread or caller obtains its own `Connection`; a live row cursor exclusively borrows its session.
-- Use owned prepared statements on the connection that prepared them. SQL parameters are positional `$1`, `$2`, and so on. Results expose borrowed typed values and can be copied to `OwnedRow` when required.
-- The first SQL subset supports BOOLEAN, INTEGER, BIGINT, TEXT, BYTEA, NULL, primary and secondary indexes, row-local checks and immediate foreign keys, transactional DDL, CRUD, joins, grouping, ordering, LIMIT, RETURNING, and targeted DO NOTHING.
-- Autocommit and explicit transactions use the same native durability boundary. The Rust transaction guard rolls back on drop. SQL controls and named savepoints are also supported. The application must reconcile `CommitUnknown` before deciding whether to retry a business write. The optional optimistic backend may return `SerializationFailure` for a known rejected transaction.
-- Return `Err(mqlite::Error::application("business rejection"))` from a transaction closure to abort application-level work without inventing a database failure. The [account transfer workflow](tests/application_workflow.rs) demonstrates a conditional debit, credit, durable request receipt, and rollback after business rejection.
-- Database initialization is explicit and never overwrites an existing path. A cold backup requires the connections and snapshots to drain. Verified restore and logical import always create fresh destinations.
-
-This is a PostgreSQL-style embedded subset, not a PostgreSQL server or a SQLite-compatible file format. See the [SQL and transaction design](docs/design.md#6-sql-semantics-and-execution) and [lifecycle contract](docs/reference/lifecycle.md).
-
-The default backend is redb. An optional `mmdb-prototype` feature enables a separate serializable, durable MMDB comparison backend. It is not yet a release storage decision. See the [storage decision](docs/decisions/0001-storage-engine.md) and the [diagnostic results](docs/research/performance-diagnostics.md).
-
-Physical cold backup and verified restore are supported. A [versioned logical export and offline import](docs/reference/lifecycle.md#logical-export-and-offline-import) preserve typed rows, catalog identity and constraints across compatible backend implementations.
-
-- [System design 0.2](docs/design.md)
-- [Project review, fix and commit skills](AGENTS.md#project-skills)
-- [Implementation architecture, control flow and milestones](docs/reference/README.md)
-- [Independent implementation reviews](docs/research/implementation-review.md)
-- [Completed functional implementation and acceptance checklist](docs/research/functional-completion.md)
-- [Current verification and remaining release evidence](docs/research/release-verification.md)
-- [Reproducible performance diagnostics](docs/research/performance-diagnostics.md)
-- [Independent design reviews, decisions and experiments](docs/research/design-review.md)
-- [Storage decision and the long-term MMDB option](docs/decisions/0001-storage-engine.md)
-- [Storage evaluation and evidence](docs/research/storage-evaluation.md)
+Run `cargo test --locked` from this checkout for the default backend's unit, integration and Rust documentation tests.

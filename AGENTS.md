@@ -1,6 +1,6 @@
 # Working on mqlite
 
-mqlite is the embedded Rust SQL library in this repository. The default backend uses redb native transactions. The optional `mmdb-prototype` feature runs the same SQL frontend with optimistic validation and durable grouped writes. Start from the [design](docs/design.md), [storage decision](docs/decisions/0001-storage-engine.md) and [test guide](tests/README.md).
+Start with the [system design](docs/design.md) for supported behavior, the [engineering reference](docs/reference/README.md) to locate the implementation, and the [test guide](tests/README.md) to verify a change. The [storage decision](docs/decisions/0001-storage-engine.md) explains the redb default and the optional MMDB prototype.
 
 ## Project skills
 

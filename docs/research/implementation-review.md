@@ -2,6 +2,12 @@
 
 The implementation checkpoints use independent local CLI sessions. Each session received a frozen source packet and a short English review prompt. Reviewers were asked to identify concrete defects and did not run tests or edit repository files. The project verified or reproduced claims independently.
 
+| Topic | Review checkpoints |
+|---|---|
+| Transactions and SQL | [Admission](#m0-file-lifecycle-and-transaction-admission) · [Relational consistency](#sql-and-relational-consistency) · [Final functional review](#final-functional-contract-review) |
+| Storage and recovery | [MMDB comparison backend](#mmdb-serializable-comparison-backend) · [Logical transfer](#versioned-logical-transfer) · [Backup and publication races](#backup-interruption-format-rejection-and-publication-race) |
+| Performance evidence | [Calibration protocol](#independent-calibration-and-measurement-protocol) · [Interrupted rounds](#interruption-safe-formal-release-rounds) · [Candidate matrix](#complete-candidate-matrix-and-remaining-bottlenecks) |
+
 ## M0: File lifecycle and transaction admission
 
 Clients: Grok Build 1.0.92 (`grok-4.7-build-fast`), Claude Code 2.1.332 (`moonshotai/kimi-k3.1-pro[1m]`), and OpenCode 2.4.2 (`omm/deepseek/deepseek-v4.1-flash`).

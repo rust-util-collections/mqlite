@@ -1,8 +1,8 @@
 # M3 overall performance acceptance
 
-Author: `ktmlm <hui.fan@mail.ru>`. Scope: local embedded OLTP. **Formal release measurements are pending and follow functional implementation review. The acceptance criteria remain unchanged.**
+**Status.** Formal measurements are pending. This protocol governs end-to-end embedded SQL performance on each proposed release platform. The [benchmark guide](../../benchmarks/README.md#formal-release-trial) gives the commands to run it.
 
-On each platform proposed for release, mqlite's end-to-end SQL performance must beat upstream SQLite and local Turso Database independently. A tie, a win against only one baseline, an advantage within measurement noise, or a missing valid baseline fails to establish a pass. A simpler implementation or lower development cost cannot waive the requirement. A small number of individual metrics may regress within the limits below. Correctness, isolation, and durability remain separate requirements.
+Score mqlite against upstream SQLite and local Turso independently. Each comparison must clear the overall confidence bound and the per-cell regression limits. A tie, a missing valid baseline or a win against only one engine leaves the release gate open. Correctness, isolation, durability and any preregistered application budgets are additional requirements. [Scoring rules](#score-and-release-decision)
 
 ## Independent baselines
 

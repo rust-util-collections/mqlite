@@ -27,16 +27,7 @@ Redb 5.0.0 remains the default native backend. The optional `mmdb-prototype` fea
 
 ## Verification results
 
-All counts below are actual test runs on the source checkpoint above, not benchmark trials. The ordinary test suites exclude the one explicit external PostgreSQL process test, which was run separately with the official PostgreSQL 18.1 reference executable and C collation.
-
-| Verification | Result |
-|---|---:|
-| Default redb build: `cargo test --locked --offline` | 89 passed, 1 explicitly ignored, 0 failed |
-| All-feature build: `cargo test --locked --offline --all-features` | 111 passed, 1 explicitly ignored, 0 failed |
-| Shared tests with `MQLITE_TEST_BACKEND=mmdb` and all features | 111 passed, 1 explicitly ignored, 0 failed |
-| PostgreSQL 18.1 external differential, redb and MMDB selected | Both passed |
-| Rust formatting (library and benchmark package), all-target/all-feature clippy, and rustdoc | Passed |
-| Benchmark infrastructure tests, without a performance comparison | 9 Rust tests and 20 Python tests passed |
+The [test run table](release-verification.md#test-run) records results on Linux x86_64 for redb, all features, MMDB-selected shared tests, and the separately invoked PostgreSQL 18.1 reference. Formatting, Clippy and rustdoc passed at this checkpoint. The [test guide](../../tests/README.md) gives the reproduction commands.
 
 The final functional review filled actual contract gaps: an application rejection constructor, effective EXPLAIN bounds and result access descriptions, completion state on rejected admission, separate DDL writer metrics, actual closure commit-fault and partial undo tests, and the typed grouping/ordering/cast boundary cases. The latter were checked against PostgreSQL 18.1. [Independent review dispositions](implementation-review.md).
 

@@ -4,6 +4,12 @@ These are short calibration and bottleneck investigations, not M3 release result
 
 The checked-in copies use `mqlite` as the engine label. Their sample-file checksums cover the relabelled bytes. Dataset, executable, seed-file and oracle digests identify the original runs. Git revision `74bd910` preserves the original archive bytes. Its research notes also list the paths and branches used on the measurement host.
 
+| To inspect… | Start with |
+|---|---|
+| SQL results across engines | [Million-row diagnostics](#million-row-paired-diagnostics) · [Complete candidate matrix](#complete-60-scenario-candidate-diagnostic) |
+| Changes to native storage | [SST point reads](#native-mmdb-sst-point-read-layout) · [Mapped reads and index retention](#mapped-sql-comparison-and-alternative-index-retention) |
+| What the benchmark infrastructure verified | [Calibration smoke run](#actual-two-stage-calibration-smoke) · [Interrupted journal run](#actual-release-journal-interruption-smoke) · [Incomplete independent calibration](#first-independent-calibration-incomplete-saturation-stage) |
+
 ## Local SQL diagnosis
 
 The harness executed all six families at one and four connections with a 4,096-row database, resident 1,024-row active set, about 256 bytes of payload, 16 MiB cache budget and short measurement intervals. All 72 initial trials reconciled their business state. The linked SQLite was 3.54.1 and the local Turso SDK was 0.8.4 with WAL and FULL synchronization readbacks. The filesystem was local btrfs with Zstandard compression. The host was an AMD EPYC 9474F (Linux x86_64).

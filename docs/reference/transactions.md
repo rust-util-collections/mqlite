@@ -1,10 +1,10 @@
 # Transactions and writer admission
 
-Author: `ktmlm <hui.fan@mail.ru>`. Design baseline 0.2, Linux x86_64, redb 5.0.0.
+A transaction reads business state, checks constraints and changes rows and indexes in one view. On **redb**, a read-write transaction acquires the single writer slot before it reads. Other readers can open snapshots of the last committed state while it holds that slot. The admission sequence below describes this backend.
 
-Reading business state, testing it, updating indexes, and committing must share one transaction view. Use claiming a job and recording the claim as a running example. While A has updated the job without committing, B can still read the last committed job. B can decide whether to claim it in a write transaction only after obtaining writer admission. [Transaction contract](../design.md#4-transactions-admission-and-errors)
+The optional **MMDB** backend allows writers to overlap. Each sees a snapshot plus its own changes. Before publication, validation checks point and range dependencies, including earlier accepted writes in a commit group. A rejected conflict returns `SerializationFailure` (`40001`). Successful writers receive acknowledgment after durable publication. [MMDB storage decision](../decisions/0001-storage-engine.md#bounded-mmdb-comparison-implementation)
 
-## Ownership and synchronization
+## redb ownership and synchronization
 
 | Owner | State and resources | Release |
 |---|---|---|
@@ -15,7 +15,7 @@ Reading business state, testing it, updating indexes, and committing must share 
 
 **Lock order.** One short-lived mutex protects lifecycle, registration, queuing, and grants. An exclusive Rust borrow protects the connection. Readers briefly register activity and then open native snapshots outside the lock. Callbacks, native transaction creation, SQL execution, synchronous commit, rollback, and close execute outside this mutex. An activity guard spans the gap between unlocking and native acquisition so close cannot invalidate the handle in that interval. All native write transactions enter through the admission path. [redb writer entry points](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/db.rs#L1887-L1920)
 
-## Waiting, grants, and faults
+## redb waiting, grants, and faults
 
 ```mermaid
 sequenceDiagram
@@ -45,9 +45,7 @@ sequenceDiagram
     end
 ```
 
-Grant, expiry, and cancellation are decided in the same critical section. Assign a unique ticket, deadline, and optional cancellation token to each waiter. On each wakeup, recheck lifecycle, ticket, cancellation, and monotonic time under the lock. Discard invalid requests before granting. NoWait returns Busy when a permit is held or a valid waiter precedes it. Remove expired or cancelled tickets before notifying successors. Reserve the slot for the granted ticket, then call redb outside the lock. On a native open failure, undo the registration, publish the appropriate database state, and wake successors.
-
-With a shared condition variable, broadcast on head removal and permit release and let waiters recheck their predicates. An alternative is a targeted notification to the valid head. Waking an arbitrary single thread can leave the head asleep. A waiter registers for cancellation and rechecks the token to prevent lost notifications. Wait, NoWait, and Timeout apply to admission.
+Grant, expiry and cancellation are decided under the queue lock. `NoWait` returns `Busy` if a writer holds the slot or an eligible waiter is ahead. A waiting writer rechecks lifecycle, ticket order, cancellation and deadline when woken. Removing an expired or cancelled request lets the next eligible ticket proceed. Native transaction creation happens after grant, outside the lock. An open failure releases the permit and wakes waiters.
 
 Maintenance stops new admissions and wakes waiters before draining granted transactions and snapshots. Ordinary close may report InUse. A persistent storage fault marks the database as requiring reopen before clearing the owner ticket and broadcasting, all in one critical section. Measure wait, hold, and commit with a monotonic clock. Hold includes commit. The FIFO is an mqlite facility. [redb native writer wait](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/transaction_tracker.rs#L273-L345)
 
@@ -69,7 +67,7 @@ stateDiagram-v2
     Failed --> Active: ROLLBACK TO succeeded
     Active --> Idle: Commit or confirmed rollback
     Active --> Idle: Autocommit error and successful abort
-    Failed --> Idle: Full rollback completed
+    Failed --> Idle: ROLLBACK or COMMIT that reports rollback
     Active --> Fault: Persistent storage fault
     Failed --> Fault: Persistent error during rollback
     Fault --> [*]: Retire handle and reopen
@@ -103,14 +101,14 @@ Each frame stores its name, the ordered keys first modified in the frame, and th
 | A later statement violates uniqueness | Session enters Failed. Any partial physical writes are covered by the native transaction and outer before-images. |
 | ROLLBACK TO s, set balance to 13, ROLLBACK TO s again | Each rollback restores balance 10 and removes E. The same s remains usable. The transaction may continue or commit. |
 
-## Delivery and acceptance
-
-M0 delivers the queue, native transaction guard, database lifecycle, and commit error mapping. Use barriers and a controlled clock for head cancellation, deadline/grant races, NoWait fairness, native open failure, and wakeup on storage shutdown. M1 exercises the same state machine through Rust and SQL and checks explicit and autocommit delivery. M2 exercises duplicate names, failure recovery, DDL undo, and budget exhaustion against physical tables. After rollback to a savepoint, read balances, events, and indexes inside that transaction and repeat the rollback. Observation by another reader tests isolation only. M3 reconciles confirmed, rolled-back, and unknown requests using external receipts and fault injection. Existing probes cover native snapshots, writer admission, and process termination. The SQL queue and statement rollback require engine-level tests. [Native transaction probe](../research/redb_probe.rs), [system acceptance](../design.md#8-implementation-and-acceptance)
-
-The public acceptance suite queues eight SQL writers in a known order while holding a native writer. It cancels one queued request, expires another, rejects an immediate closure without invoking it, and verifies the exact grant order from committed rows. A recoverable native `try_begin_write` failure releases the permit. An actual injected native commit sync error invokes the public transaction closure once, returns `CommitUnknown`, and reconciles all related rows after reopening. A test-only error after two successful undo edits demonstrates that a partially restored savepoint cannot commit. Additional tests verify prepared bindings across private DDL rollback and reuse of unpublished object IDs, early cursor release, and deferred cursor errors. See the [test guide](../../tests/README.md).
-
 ## Reusing committed read roots
 
 Each logical read transaction keeps its own snapshot lease and connection activity registration. The redb adapter can reuse one immutable native read root and its opened read-only physical tables while the committed state has not changed. A writer marks publication in progress before calling native commit. Readers overlapping the commit may acquire the previous committed root. Native commit completion clears that cached root before publishing a new generation and acknowledging the writer. A reader beginning after the acknowledgment cannot acquire the preceding generation. Existing leases still see their original snapshot. The cache is cleared before native close, compaction, and cold maintenance.
 
 The schema cache uses a separate generation that spans native DDL commit. A read that overlaps DDL binds against its actual transaction-scoped catalog and does not publish a shared prepared-plan cache entry. A writer that changes or restores private catalog state likewise binds privately. Every connection has an independently registered read activity slot; short reads need no writer queue lock to start or finish, and the lifecycle cannot close the native database while that connection remains registered. Reader age and connection identity are available through database statistics.
+
+## Verification
+
+- The [public transaction tests](../../tests/transactions.rs) queue eight writers in a known order, cancel one, expire another and check the grant order through committed rows.
+- The [savepoint model tests](../../tests/savepoint_sequences.rs) compare nested release and repeated rollback with a full reference snapshot. [Session fault tests](../../src/session.rs) verify that a partially restored savepoint cannot commit.
+- The [native storage tests](../../src/storage/tests.rs) inject a commit sync failure, observe one invocation of the closure and reconcile the rows after reopen. The [MMDB suite](../../tests/mmdb_prototype.rs) covers conflicting writers and grouped commits.

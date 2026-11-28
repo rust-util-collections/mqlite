@@ -2,11 +2,10 @@
 
 ## Establish the scope
 
-Run these from the Git root before staging or editing. Record the starting revision and distinguish the staged, unstaged and untracked parts of the user's work.
+From the Git root, record HEAD and inspect staged, unstaged and untracked changes before editing or staging.
 
 ```sh
-git rev-parse --show-toplevel
-git rev-parse HEAD
+git rev-parse --show-toplevel HEAD
 git status --short --branch
 git diff --cached --name-status
 git diff --name-status
@@ -28,12 +27,13 @@ For an integer token use count semantics. To select an all-digit commit ID, appe
 
 ## Preserve the selected changes
 
-- Report-only review may inspect other revisions and dirty trees. Attribute evidence to the tree actually read. A `--fix` review leaves repairs in the worktree for inspection.
-- For a commit, use the task's intended files and hunks. Inspect the index before committing. A plain `git commit` includes previously staged changes. Conversely, `git commit -- paths` takes the current contents of those paths and can include additional unstaged edits. Use either only when its exact contents match the intended unit.
-- When the source tree or index contains unrelated changes, use a temporary worktree or an alternate index based on the current HEAD to assemble and validate the exact unit. For an index-only test, export the index via `git checkout-index --all --prefix="$snapshot/"` into a fresh absolute scratch directory. Use a temporary Git worktree when the tool under test needs Git metadata. Leave unrelated index entries and worktree hunks intact. If a hunk cannot be separated safely, report that item and continue independent units.
-- Group the implementation, its regression, contract documentation and associated audit disposition in the same local commit. Recheck the staged diff, author and resulting commit. Inspect final status against the original baseline. Publishing, release tags, version changes and history rewrites require a separate user instruction.
+A report-only review can inspect other revisions and dirty trees. Attribute each finding to the tree actually read. A `--fix` review leaves its repairs in the worktree.
 
-For example, to assemble an already-staged subset while a file has extra unstaged edits and the real index contains other units, run the following from the repository root. Here `selected_path` stands for an intended path. Include both paths of any rename. Keep the temporary index scoped to individual commands.
+For a commit, select the task's intended files **and hunks**. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths. Check the candidate against the intended unit before committing it. Group a repair with its regression, contract documentation and audit disposition. Publishing, tagging, changing versions and rewriting history require separate instructions.
+
+### Isolate an already-staged change
+
+When unrelated changes share the index or selected paths, use a worktree or alternate index. The example builds a candidate from the already-staged hunks at `selected_path`. Include both paths for a rename. A temporary worktree also provides Git metadata for checks that require it.
 
 ```sh
 base=$(git rev-parse HEAD)
@@ -47,7 +47,7 @@ mkdir "$scratch/candidate"
 GIT_INDEX_FILE="$scratch/index" git checkout-index --all --prefix="$scratch/candidate/"
 ```
 
-Inspect the candidate diff and run the relevant checks on the exported files. For a commit-producing invocation, recheck HEAD and the selected real-index blobs against the baseline. Use the same alternate index for the local commit, then verify `git rev-parse 'HEAD^{tree}'` equals `$candidate`. Check the real index and worktree against their recorded baseline. This recipe assumes the selected blobs were already staged. Reconcile only the owned index hunks when committing newly created repairs.
+Inspect the candidate diff and validate the exported files. Before committing, recheck HEAD and the selected blobs in the real index. Commit with the same alternate index and verify that `git rev-parse 'HEAD^{tree}'` equals `$candidate`. Check the real index and worktree against the starting baseline. For an unstaged unit, select and reconcile only its owned hunks. If a hunk cannot be separated safely, report it and continue with independent units.
 
 ## Choose checks by change
 

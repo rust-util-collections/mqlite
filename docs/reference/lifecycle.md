@@ -1,91 +1,77 @@
 # File lifecycle and recovery
 
-Author: `ktmlm <hui.fan@mail.ru>`. This contract covers redb 5.0.0 on a local Linux filesystem, from claiming a file name to making a validated database available to the application. [System design 0.2](../design.md)
+Use a **cold backup** to restore a database with the same storage backend. Use **logical export and import** to move data between redb and MMDB. Both restore and import verify a private working copy before publishing a fresh target. [Database API](../../src/database.rs) · [Logical transfer API](../../src/logical.rs)
 
 ## Creating, opening, and closing
 
-| Request | Steps | Result and failure handling |
-|---|---|---|
-| `create_new(path)` | Under an existing parent directory, exclusively create the file and pass that same file descriptor to redb's FileBackend. In one Immediate transaction create `mq_meta`, `mq_catalog`, `mq_rows`, `mq_indexes`, and `mq_unique`. Write the store identifier, logical format, required features, catalog version, and initial object allocator state. Commit and sync the parent directory. | Return a handle after the data and new name have crossed the durability boundary. An existing path yields an error. A later open must diagnose an empty or incomplete file left by interrupted initialization. Preserve the file if commit or the directory sync has an uncertain outcome. |
-| `open(path)` | Open an existing redb file and allow required native recovery. Before publishing the handle, use one native read transaction to check identity, the five tables, key/value types, required features, and logical version. | Distinguish missing path, incompatible native format, missing mqlite identity, and incompatible logical format. Only explicit creation initializes metadata. |
-| `close()` | Under the lifecycle registry, check connections, in-flight requests, transactions, and cursors. Return InUse if still active. Otherwise stop admission and consume the unique native handle. | Report Closed only after successful native close. On persistent storage failure, disable writes and wake waiters. Explicit close can report errors that Drop cannot deliver to the application. |
+| Operation | Behavior |
+|---|---|
+| `Database::create_new` | Requires a fresh path under an existing parent. On redb, reserve the file exclusively, initialize the five tables and metadata in one Immediate transaction, then sync the parent directory. |
+| `Database::open` | Requires an existing database of the selected backend. Run native recovery as needed and validate mqlite identity, format and required features before returning a handle. |
+| `Database::close` | Release connections, cursors and transactions first. If any remain, close returns `InUse`. Successful close retires the shared handle. |
+| `checkpoint` and `compact` | Require a drained database. Checkpoint drains native work. On redb, `compact` reports whether compaction ran. On MMDB it reports whether the directory shrank. |
 
-redb's `Builder::create(path)` can open an existing file. A writer's `open_table()` can create a missing table. Use the separate creation and existing-file paths so format detection cannot silently initialize missing objects. For a suspect or externally supplied file, check a temporary copy because native recovery and integrity checking may write repairs. [redb create/open implementation](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/db.rs#L2376-L2500), [write transaction table API](https://docs.rs/redb/5.0.0/redb/struct.WriteTransaction.html#method.open_table)
+On redb, opening a table through a writer can create it. Format recognition therefore uses a read transaction. Native recovery and integrity checking can write repairs, so inspect a copy of a suspect file. Keep the managed source path stable during maintenance. The in-process identity reservation survives native close, but external processes must also keep the source quiescent. [redb store](../../src/storage/redb_store.rs) · [MMDB store](../../src/storage/mmdb_store.rs)
 
 ## Application receipts and crash recovery
 
-Exercise a task claim with a unique business ID. Change the task and append the claim event in one write transaction. An independent test driver records received successes and marks requests without a definite result. After native recovery, reconcile each ID with the task, event, secondary indexes, and catalog.
+Record a unique request ID with the business change in the same transaction. After an interruption, reopen the database and reconcile the ID, payload and affected rows. An external test driver can also record which replies it received.
 
-| Interruption point | Caller knowledge | Allowed after reopen |
-|---|---|---|
-| Queued for a writer or confirmed abort | Known uncommitted | The request has no changes. |
-| Native commit returned `TransactionPoisoned` | Native transaction rolled back. Preexisting corruption still needs investigation. | The request did not take effect. |
-| Other native commit error or interruption with no observed native result | Unknown. Reconcile by business ID. | All rows, index entries, and catalog changes of the transaction exist, or all are absent. |
-| Native Immediate success observed independently, then application reply lost | Engine committed. Application outcome unknown. | All changes exist. The missing reply alone leaves the database writable. |
-| Test process terminated after the external driver received success | Durable commit confirmed | Effects appear once and constraints and indexes agree. |
+| Last observation | What to expect after reopening |
+|---|---|
+| Admission failed, the write aborted, or redb returned `TransactionPoisoned` at commit | The request made no durable change. Investigate persistent storage faults separately. |
+| Native commit failed with an unknown outcome, or the process stopped before the result was observed | The complete change may be present or absent. Look up the receipt before retrying. |
+| Native commit succeeded but the application missed the reply | The change is durable. A lost reply alone leaves a healthy database writable. |
+| An independent caller received success before process termination | The entire change must be present, including its index and catalog updates. |
 
-At M0 use separate probe keys and unique request numbers. From M1 use immutable SQL events written with the business change. In an independent process, record input, attempt number, observed terminal state or missing reply, expected affected keys or business digest, and fault location. Database contents alone cannot establish whether the caller received a reply. Repeat reopen and reconciliation for every fault. SIGKILL leaves the operating system's cache intact. Report process termination, simulated loss of unsynced data, and physical power loss separately. [redb commit error contract](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/transactions.rs#L1647-L1659)
+Process termination leaves the operating system's cache intact. Device power-loss behavior depends on the filesystem and storage hardware honoring sync requests. [Recovery tests](../../tests/recovery.rs) · [Verified faults and remaining gaps](../research/release-verification.md#recovery-and-consistency-evidence)
 
 ## Cold backup and restore
 
+`backup(destination)` uses `NoWait` and returns `InUse` while connections are active. To wait for them to drain, use `backup_with_wait(destination, wait)`. A drain timeout returns before native close and restores admission.
+
 ```mermaid
 flowchart TD
-    Gate["Acquire maintenance ownership and stop admission and reopen"] --> Drain["Drain active transactions and cursors"]
-    Drain --> Close["Close native database"]
-    Close -->|"Success"| Copy["Copy into temporary directory on target filesystem"]
-    Copy --> Sync["Verify digest, sync file, manifest, directory"]
-    Sync --> Publish["Atomically publish new backup name and sync parent"]
-    Close -->|"Close failed"| Hold["Keep offline and establish native state"]
-    Copy -->|"Copy or validation failed"| Retry["Keep last backup, clean this temporary target"]
-    Publish --> Source["Reopen and validate source if service should resume"]
-    Retry --> Source
-    Source -->|"Reopen succeeded"| Ready["Release maintenance and resume admission"]
-    Source -->|"Reopen failed"| Hold
-    Publish -->|"Directory sync failed after publication"| Unknown["Report uncertain publication and inspect target manifest"]
-    Unknown --> Source
-    Publish -->|"Restore requested"| Work["Restore to independent working copy"]
-    Work --> Physical["Open with full integrity checking"]
-    Physical --> Logical["Check catalog, rows, indexes, constraints"]
-    Logical --> Serve["Enable validated restore path"]
-    Physical -->|"Physical check failed"| Reject["Retain backup and keep copy offline"]
-    Logical -->|"Logical check failed"| Reject
+    Drain["Drain connections under maintenance ownership"] --> Close["Close native store and check source identity"]
+    Close -->|Ready| Copy["Copy to a temporary backup and sync its files and manifest"]
+    Copy --> Publish["Publish the fresh backup name and sync its parent"]
+    Close -->|Failure| Reopen["Attempt to reopen the source"]
+    Copy -->|Failure| Reopen
+    Publish --> Reopen
+    Reopen --> Outcome["Report target publication and source availability"]
 ```
 
-1. Maintenance and every open/reopen path share database identity registration. Record whether the source should resume service. In the managed Linux data directory, keep path entries stable during the operation. Coalesce aliases by device and inode. Under the state lock, reserve Opening or acquire maintenance ownership, then open the existing nonempty file descriptor without create or truncate and pass it to redb outside the lock. The descriptor itself supplies the registered identity. Recheck the path identity after native open. In case of replacement, release the handle and abort. Maintenance ownership survives native close. The deployment must prevent uncoordinated external replacement and independent writers through the end of the copy because close releases redb's file lock. Wake and reject queued writers, let admitted work finish, and release the mutex while waiting for drain.
-2. Keep maintenance ownership after close so the source is stationary. Publish a new backup directory containing the database and a manifest with byte length, digest algorithm, and digest. Before publication, a failure affects only this attempt's temporary artifacts. If rename succeeded but syncing the parent failed, report uncertain publication and inspect the target and manifest before retrying. Previously valid backups remain available.
-3. Report source availability separately from backup publication. If draining times out before native close, cancel maintenance under the state lock and restore the previous admission policy. After calling consuming native close, reopen and validate the **source file** under maintenance ownership if service should resume, regardless of copy success. Resume admission only after format recognition and recovery. If reopening fails, keep the source offline and report the error.
-4. Verify the manifest and create a working copy at a fresh restore path. Use a writable handle with `set_check_integrity_on_open(true)` on that copy. From one read view, derive expected index entries and unique guards from every row, then follow each actual index entry back to its row. Verify catalog references, foreign keys, counts, and business samples. Preserve the backup original. Close the verified working copy and sync the new file and its directory before handing over the restore path.
-5. Physical backups require compatible redb and mqlite formats. To migrate engines, export typed rows, logical catalog, and allocator watermarks. Rebuild and validate indexes on the new target. Drain the source before transferring write ownership. [MMDB migration decision](../decisions/0001-storage-engine.md), [redb recovery design](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/docs/design.md)
+The redb backup contains `database.mqlite` and `manifest.txt`. The MMDB directory backup records the native files and their checksums. On failure, `BackupError` reports the target publication status and whether the source is available.
+
+| `publication` | Meaning |
+|---|---|
+| `NotPublished` | This attempt did not publish the target. |
+| `Published` | Publication succeeded. A later source reopen can still fail. |
+| `Unknown` | Publication could not be confirmed, for example after rename if parent-directory sync failed. Inspect the target and manifest before retrying. |
+
+Check `source_available` separately. It indicates whether the original database can resume service. [Backup implementation](../../src/storage/backup.rs) · [Publication and reopen tests](../../tests/backup.rs)
+
+To restore, call `Database::restore(backup, fresh_target, options)` with the matching backend. It checks the manifest, opens a working copy with integrity checks enabled, and validates catalog, rows, indexes, unique guards and foreign keys. It closes the verified copy, publishes it without overwriting the target, syncs the parent and reopens the new database. [Archived redb restore test](../../tests/format_compatibility.rs)
 
 ## Logical export and offline import
 
-The public `Database::export_logical(path)` exports one committed snapshot independently of the native page or SST format. `Database::import_logical(export, fresh_target, options)` rebuilds a new database using the selected backend. The API provides a verified transfer mechanism, not an automatic switch of write authority. A migration must stop application writes before taking the export and keep them stopped until the destination is verified and selected; a live export alone is a point-in-time snapshot. An earlier source becomes stale as soon as the new destination acknowledges a write.
-
-The v1 logical stream is explicitly framed, uses the stable catalog and row codec, and stores no native page references:
-
-| Field | Encoding |
-|---|---|
-| Export identity and logical format | 17 ASCII bytes `mqlite-logical-v1`, then big-endian u32 logical format version |
-| Source allocator, catalog generation, number of table descriptors | Three big-endian u64 values |
-| Catalog descriptors | Each is length-prefixed (big-endian u32) canonical v1 catalog encoding, in increasing table object ID order |
-| Rows | Tag 1, length-prefixed logical primary-key bytes, length-prefixed typed row bytes, strictly increasing logical key order |
-| End and digest | Tag 0, big-endian u64 row count, then the 32 raw SHA-256 bytes of all preceding fields; no trailing data |
-
-Export checks catalog, primary keys, secondary indexes, uniqueness and foreign keys on the same snapshot. It syncs a new temporary file, publishes without replacing an existing file and syncs the parent. Import validates its schema, ordering, lengths, object high-water mark, canonical rows and digest; it rebuilds secondary indexes and unique guards from typed rows in bounded private batches. Foreign keys receive a final all-table verification after loading. The staging database is checkpointed and closed, then published without replacing the target and the parent directory is synchronized. No incomplete or failed verification acquires the requested final name. A successful publication followed by a reopen error retains the target for reconciliation. The digest detects accidental damage; it is not a signature of the export's origin.
+`Database::export_logical(path)` writes one committed snapshot. For a migration, stop application writes **before export** and keep them stopped until the verified destination takes over. `Database::import_logical(export, fresh_target, options)` selects the destination backend. After it accepts writes, the old source is stale.
 
 ```mermaid
 flowchart LR
-    A[Committed source snapshot] --> B[Verify catalog and relational integrity]
-    B --> C[Write versioned rows and digest]
-    C --> D[Sync and publish export]
-    D --> E[Create private destination]
-    E --> F[Import catalog and rebuild indexes]
-    F --> G[Verify digest and relational integrity]
-    G --> H[Checkpoint and close]
-    H --> I[No-replace publication and parent sync]
-    I --> J[Reopen destination]
+    S["Verify source snapshot"] --> E["Write and sync export"]
+    E --> I["Load private target and rebuild indexes"]
+    I --> V["Verify digest, catalog and constraints"]
+    V --> P["Checkpoint, close and publish"]
+    P --> R["Reopen target"]
 ```
 
-The [logical migration tests](../../tests/logical_migration.rs) exercise both native formats, exact re-export equality, continued writes, corruption and truncation rejection, and exporting an old snapshot during a private writer. Neither the physical backup nor this logical format attempts PostgreSQL or SQLite dump compatibility.
+| v1 stream field | Encoding |
+|---|---|
+| Identity and format version | 17 ASCII bytes `mqlite-logical-v1` followed by a big-endian `u32` |
+| Source allocator, catalog generation, table descriptor count | Three big-endian `u64` values |
+| Catalog descriptors | Canonical v1 catalog descriptors in increasing table ID order, each prefixed with a big-endian `u32` byte length |
+| Rows | Tag 1, length-prefixed logical primary key and length-prefixed typed row, in strictly increasing key order |
+| End and digest | Tag 0, big-endian `u64` row count and the 32-byte SHA-256 of all preceding fields. Reject trailing data. |
 
-M0 verifies creation failures and retries at each boundary. M2 delivers an independently restorable cold backup. M3 includes a fault matrix for commit failure, corruption, disk full, unknown logical version, interrupted backup, and failed cutover. The tests now reject future physical metadata and checksum-consistent future logical streams, exercise a destination failure after native close, and terminate child processes immediately before and after backup publication for both native formats. A complete prior backup and the confirmed source rows must survive. Process termination does not exercise physical loss of unsynchronized directory writes. Distinguish application receipt, native result, observed recovered state, and device guarantees still awaiting validation. [Current verification evidence](../research/release-verification.md)
+Import preserves catalog IDs and the allocator high-water mark. It rebuilds indexes and unique guards in bounded batches and checks foreign keys once all tables are loaded. A malformed stream or failed verification leaves the final target unpublished. If reopen fails after publication, the target remains available for inspection. The digest detects accidental damage. [Cross-backend round trips and corruption cases](../../tests/logical_migration.rs)
