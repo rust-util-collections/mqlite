@@ -1,8 +1,14 @@
 //! Transaction-local first before-images, one per key in each savepoint frame.
 
-use std::{collections::HashMap, mem::size_of};
+use std::{
+    collections::hash_map::RandomState,
+    hash::{BuildHasher, Hash, Hasher},
+    mem::size_of,
+};
 
 use crate::{Error, ErrorKind, Result, storage::PhysicalTable};
+
+const EMPTY_SLOT: usize = usize::MAX;
 
 #[derive(Debug)]
 pub(super) struct BeforeImage {
@@ -16,23 +22,75 @@ pub(super) struct BeforeImage {
 struct Frame {
     name: String,
     entries: Vec<BeforeImage>,
-    seen: HashMap<PhysicalTable, HashMap<Vec<u8>, ()>>,
+    /// Open-addressing index storing offsets into `entries` (`EMPTY_SLOT` = empty),
+    /// eliminating duplicate key allocations and nested hash maps.
+    slots: Vec<usize>,
+    hasher: RandomState,
     charge: usize,
 }
 
 impl Frame {
+    fn hash_key(&self, table: PhysicalTable, key: &[u8]) -> u64 {
+        let mut h = self.hasher.build_hasher();
+        (table as u8).hash(&mut h);
+        key.hash(&mut h);
+        h.finish()
+    }
+
     fn contains(&self, table: PhysicalTable, key: &[u8]) -> bool {
-        self.seen
-            .get(&table)
-            .is_some_and(|keys| keys.contains_key(key))
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (self.hash_key(table, key) as usize) & mask;
+        loop {
+            let idx = self.slots[pos];
+            if idx == EMPTY_SLOT {
+                return false;
+            }
+            let entry = &self.entries[idx];
+            if entry.table == table && entry.key.as_slice() == key {
+                return true;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn ensure_slot_capacity(&mut self, next_len: usize) -> Result<()> {
+        if self.slots.len() >= next_len.saturating_mul(2) && !self.slots.is_empty() {
+            return Ok(());
+        }
+        let new_cap = (self.slots.len().saturating_mul(2))
+            .max(16)
+            .max(next_len.saturating_mul(2).next_power_of_two());
+        let mut new_slots = Vec::new();
+        new_slots.try_reserve_exact(new_cap).map_err(memory_error)?;
+        new_slots.resize(new_cap, EMPTY_SLOT);
+        let mask = new_cap - 1;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut pos = (self.hash_key(entry.table, &entry.key) as usize) & mask;
+            while new_slots[pos] != EMPTY_SLOT {
+                pos = (pos + 1) & mask;
+            }
+            new_slots[pos] = idx;
+        }
+        self.slots = new_slots;
+        Ok(())
     }
 
     fn insert(&mut self, image: BeforeImage) -> Result<()> {
-        let keys = self.seen.entry(image.table).or_default();
-        keys.try_reserve(1).map_err(memory_error)?;
+        let next_len = self.entries.len() + 1;
+        self.ensure_slot_capacity(next_len)?;
         self.entries.try_reserve(1).map_err(memory_error)?;
-        keys.insert(image.key.clone(), ());
+        let hash = self.hash_key(image.table, &image.key);
+        let idx = self.entries.len();
         self.entries.push(image);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        while self.slots[pos] != EMPTY_SLOT {
+            pos = (pos + 1) & mask;
+        }
+        self.slots[pos] = idx;
         Ok(())
     }
 
@@ -59,7 +117,8 @@ impl Savepoints {
         self.frames.push(Frame {
             name: name.to_owned(),
             entries: Vec::new(),
-            seen: HashMap::new(),
+            slots: Vec::new(),
+            hasher: RandomState::new(),
             charge,
         });
         self.bytes += charge;
@@ -82,12 +141,11 @@ impl Savepoints {
         if !self.needs_image(table, key) {
             return Ok(());
         }
-        // Include both the ordered entry and the lookup key plus bucket/vector overhead.
+        // Account for the stored before-image and its flat open-addressing slot.
         let charge = key
             .len()
-            .saturating_mul(2)
             .saturating_add(value.map_or(0, |v| v.len()))
-            .saturating_add(3 * size_of::<BeforeImage>() + 96);
+            .saturating_add(2 * size_of::<BeforeImage>() + 48);
         self.reserve(charge, budget)?;
         let image = BeforeImage {
             table,
@@ -123,7 +181,7 @@ impl Savepoints {
             return None;
         }
         self.bytes -= target.size() - target.charge;
-        target.seen = HashMap::new();
+        target.slots = Vec::new();
         Some(std::mem::take(&mut target.entries))
     }
 
@@ -132,9 +190,9 @@ impl Savepoints {
         let (retained, released) = self.frames.split_at_mut(pos);
         if let Some(parent) = retained.last_mut() {
             // Oldest child first; the earliest available image wins. Release
-            // each child's lookup keys before rebuilding the parent's lookup.
+            // each child's flat slot table before merging into the parent.
             for frame in released {
-                frame.seen = HashMap::new();
+                frame.slots = Vec::new();
                 for image in std::mem::take(&mut frame.entries) {
                     if !parent.contains(image.table, &image.key) {
                         parent.insert(image)?;
@@ -188,6 +246,27 @@ mod tests {
         assert_eq!(entries[0].value, Some(0_u32.to_be_bytes().to_vec()));
         assert_eq!(entries[1].value, None);
         assert!(log.pop_undo_frame(log.position("s")?).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn flat_index_distinguishes_tables_and_resizes_across_many_keys() -> Result<()> {
+        let mut log = Savepoints::default();
+        let budget = 256 * 1024;
+        log.push("s", budget)?;
+        for i in 0..200u32 {
+            let k = i.to_be_bytes();
+            log.record(PhysicalTable::Rows, &k, Some(&k), budget)?;
+            log.record(PhysicalTable::Indexes, &k, None, budget)?;
+            // Duplicate recordings in the same frame must be ignored.
+            log.record(PhysicalTable::Rows, &k, Some(b"overwrite"), budget)?;
+        }
+        let entries = log.pop_undo_frame(0).unwrap();
+        assert_eq!(entries.len(), 400);
+        assert_eq!(entries[0].table, PhysicalTable::Rows);
+        assert_eq!(entries[0].value, Some(0u32.to_be_bytes().to_vec()));
+        assert_eq!(entries[1].table, PhysicalTable::Indexes);
+        assert_eq!(entries[1].value, None);
         Ok(())
     }
 }

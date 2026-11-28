@@ -1,14 +1,18 @@
-//! Point lookups, ordered scans, and covering-index decoding.
+//! Point lookups, ordered scans, batched base-row fetches, and covering-index decoding.
+
+use std::collections::VecDeque;
 
 use super::StatementStats;
 use crate::catalog::{Index, Table};
 use crate::plan::{Access, AccessPath, KeyRange, Select};
 use crate::storage::{
-    PhysicalTable, RangeCursor,
+    PhysicalTable, RangeCursor, StorageBytes,
     codec::{KeyBytes, decode_row, decode_row_into, push_key, read_key},
 };
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value};
+
+const MAX_BATCH_KEYS: usize = 32;
 
 pub(super) fn row_key(table: &Table, row: &[Value]) -> KeyBytes {
     let mut key = KeyBytes::from_slice(&table.id.to_be_bytes());
@@ -78,8 +82,17 @@ fn decode_index_into<'a>(
     let Some(mut suffix) = bytes.strip_prefix(index.id.to_be_bytes().as_slice()) else {
         return Err(Error::new(ErrorKind::Corrupt, "invalid index identifier"));
     };
-    row.clear();
-    row.resize(table.columns.len(), Value::Null);
+    if row.len() == table.columns.len() {
+        for &column in &index.columns {
+            row[column] = Value::Null;
+        }
+        for &column in &table.primary.columns {
+            row[column] = Value::Null;
+        }
+    } else {
+        row.clear();
+        row.resize(table.columns.len(), Value::Null);
+    }
     decode_components(&mut suffix, table, &index.columns, row)?;
     if primary.is_some() && !suffix.is_empty() {
         return Err(Error::new(
@@ -121,6 +134,20 @@ enum State {
     Empty,
     Point(KeyBytes),
     Range(Box<RangeCursor>),
+    /// Read-only uncovered secondary-index scan batching base-row lookups via
+    /// MMDB's `get_many_pinned` (up to 32 keys per call) in exact index order.
+    BatchedIndex {
+        range: Box<RangeCursor>,
+        pending: VecDeque<Option<StorageBytes>>,
+        /// Dedicated scratch buffer for index-key decoding so non-index payloads
+        /// from previously decoded base rows are never retained and charged.
+        index_scratch: Vec<Value>,
+        /// Deferred candidate error so earlier qualifying rows in the batch are
+        /// delivered in order before surfacing a later row's error.
+        deferred_error: Option<Error>,
+        batch_size: usize,
+        exhausted: bool,
+    },
 }
 
 impl SourceScan {
@@ -152,13 +179,28 @@ impl SourceScan {
                         ));
                     }
                 };
-                State::Range(Box::new(RangeCursor::new(
+                let cursor = Box::new(RangeCursor::new(
                     txn.native()?,
                     physical,
                     lower,
                     upper,
                     access.reverse,
-                )?))
+                )?);
+                if txn.is_read_only()
+                    && !access.covered
+                    && matches!(access.path, AccessPath::IndexRange(_))
+                {
+                    State::BatchedIndex {
+                        range: cursor,
+                        pending: VecDeque::new(),
+                        index_scratch: Vec::new(),
+                        deferred_error: None,
+                        batch_size: 4,
+                        exhausted: false,
+                    }
+                } else {
+                    State::Range(cursor)
+                }
             }
         };
         Ok(Self { state })
@@ -180,6 +222,10 @@ impl SourceScan {
 
     /// Consume a single-source SELECT, preserving the transaction's read dependencies
     /// on the ordinary path for a read-write transaction.
+    ///
+    /// When `remaining` is `Some(n)`, batched base-row fetches are capped at
+    /// `min(32, n)`, mathematically guaranteeing zero overfetch past `OFFSET + LIMIT`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn next_matching(
         &mut self,
         txn: &TxnView,
@@ -187,10 +233,75 @@ impl SourceScan {
         access: &Access,
         params: Params<'_>,
         stats: &mut StatementStats,
+        remaining: Option<usize>,
         row: &mut Vec<Value>,
     ) -> Result<bool> {
         let table = &select.sources[0].table;
         let limit = txn.statement_limit();
+        if let State::BatchedIndex {
+            range,
+            pending,
+            index_scratch,
+            deferred_error,
+            batch_size,
+            exhausted,
+        } = &mut self.state
+        {
+            let AccessPath::IndexRange(index) = &access.path else {
+                unreachable!()
+            };
+            let budget_cap = (limit / 1024).clamp(1, MAX_BATCH_KEYS);
+            loop {
+                if pending.is_empty() {
+                    if let Some(err) = deferred_error.take() {
+                        return Err(err);
+                    }
+                    if *exhausted {
+                        return Ok(false);
+                    }
+                    let cap = match remaining {
+                        Some(0) => return Ok(false),
+                        Some(r) => r.min(budget_cap),
+                        None => {
+                            let cur = (*batch_size).min(budget_cap);
+                            *batch_size = (*batch_size * 2).min(MAX_BATCH_KEYS);
+                            cur
+                        }
+                    };
+                    refill_batched_index(
+                        range,
+                        txn,
+                        table,
+                        index,
+                        limit,
+                        stats,
+                        cap,
+                        access.index_residual.then_some((select, params)),
+                        index_scratch,
+                        pending,
+                        deferred_error,
+                        exhausted,
+                    )?;
+                    if pending.is_empty() {
+                        if let Some(err) = deferred_error.take() {
+                            return Err(err);
+                        }
+                        return Ok(false);
+                    }
+                }
+                let Some(bytes) = pending.pop_front().unwrap() else {
+                    return Err(missing_row());
+                };
+                decode_row_into(bytes.as_slice(), &table.types, row)?;
+                super::budget(super::row_size(row)?, limit)?;
+                if access.exact_predicate
+                    || access.index_residual
+                    || super::query::matches_predicate(select, row, params)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
         if access.index_residual && txn.is_read_only() {
             let State::Range(range) = &mut self.state else {
                 // NULL bounds can make a planned index range empty.
@@ -252,6 +363,57 @@ impl SourceScan {
                     )),
                 }
             }
+            State::BatchedIndex {
+                range,
+                pending,
+                index_scratch,
+                deferred_error,
+                batch_size,
+                exhausted,
+            } => {
+                let AccessPath::IndexRange(index) = &access.path else {
+                    return Err(Error::new(
+                        ErrorKind::InvalidState,
+                        "batched index state without index path",
+                    ));
+                };
+                if pending.is_empty() {
+                    if let Some(err) = deferred_error.take() {
+                        return Err(err);
+                    }
+                    if *exhausted {
+                        return Ok(false);
+                    }
+                    let budget_cap = (budget / 1024).clamp(1, MAX_BATCH_KEYS);
+                    let cap = (*batch_size).min(budget_cap);
+                    *batch_size = (*batch_size * 2).min(MAX_BATCH_KEYS);
+                    refill_batched_index(
+                        range,
+                        txn,
+                        table,
+                        index,
+                        budget,
+                        stats,
+                        cap,
+                        None,
+                        index_scratch,
+                        pending,
+                        deferred_error,
+                        exhausted,
+                    )?;
+                    if pending.is_empty() {
+                        if let Some(err) = deferred_error.take() {
+                            return Err(err);
+                        }
+                        return Ok(false);
+                    }
+                }
+                let Some(bytes) = pending.pop_front().unwrap() else {
+                    return Err(missing_row());
+                };
+                decode_row_into(bytes.as_slice(), &table.types, row)?;
+                Ok(true)
+            }
             State::Range(range) => {
                 let item = match &access.path {
                     AccessPath::RowRange => range.next(txn.native()?, budget, |_, bytes| {
@@ -279,6 +441,77 @@ impl SourceScan {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn refill_batched_index(
+    range: &mut RangeCursor,
+    txn: &TxnView,
+    table: &Table,
+    index: &Index,
+    budget: usize,
+    stats: &mut StatementStats,
+    cap: usize,
+    filter: Option<(&Select, Params<'_>)>,
+    scratch: &mut Vec<Value>,
+    pending: &mut VecDeque<Option<StorageBytes>>,
+    deferred_error: &mut Option<Error>,
+    exhausted: &mut bool,
+) -> Result<()> {
+    let mut keys = smallvec::SmallVec::<[KeyBytes; MAX_BATCH_KEYS]>::new();
+    let table_prefix = table.id.to_be_bytes();
+    let byte_cap = (budget / 4).max(1);
+    let mut batch_bytes = 0usize;
+    while keys.len() < cap {
+        let step = range.next(txn.native()?, budget, |key, _| {
+            stats.index_visits += 1;
+            let pk = decode_index_into(table, index, key, None, scratch)?;
+            if let Some((select, params)) = filter {
+                super::budget(super::row_size(scratch)?, budget)?;
+                if !super::query::matches_predicate(select, scratch, params)? {
+                    return Ok(None);
+                }
+            }
+            let mut row_id = KeyBytes::from_slice(&table_prefix);
+            row_id.extend_from_slice(pk);
+            Ok(Some(row_id))
+        });
+        match step {
+            Ok(Some(Some(row_id))) => {
+                // Account for both `keys` and the physical key buffer built by `read_many_pinned`.
+                let key_cost = row_id
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(size_of::<KeyBytes>() * 2 + 64);
+                if keys.is_empty() {
+                    super::budget(row_id.len(), budget)?;
+                }
+                keys.push(row_id);
+                batch_bytes = batch_bytes.saturating_add(key_cost);
+                if batch_bytes >= byte_cap {
+                    break;
+                }
+            }
+            Ok(Some(None)) => {}
+            Ok(None) => {
+                *exhausted = true;
+                break;
+            }
+            Err(err) => {
+                if keys.is_empty() {
+                    return Err(err);
+                }
+                *deferred_error = Some(err);
+                break;
+            }
+        }
+    }
+    if !keys.is_empty() {
+        stats.row_gets += keys.len() as u64;
+        let fetched = txn.native()?.read_many_pinned(PhysicalTable::Rows, &keys)?;
+        pending.extend(fetched);
+    }
+    Ok(())
+}
+
 fn get_row_into(
     txn: &TxnView,
     table: &Table,
@@ -304,7 +537,7 @@ fn fetch_primary(
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
 ) -> Result<()> {
-    let mut row_id = table.id.to_be_bytes().to_vec();
+    let mut row_id = KeyBytes::from_slice(&table.id.to_be_bytes());
     row_id.extend_from_slice(primary);
     if !get_row_into(txn, table, &row_id, row, stats)? {
         return Err(missing_row());
@@ -328,6 +561,8 @@ fn filtered_index_row(
     };
     let table = &select.sources[0].table;
     stats.index_visits += 1;
+    // Clear non-index fields from any prior base row before charging index scratch.
+    row.fill(Value::Null);
     let primary = decode_index_into(table, index, key, None, row)?;
     super::budget(super::row_size(row)?, txn.statement_limit())?;
     if !super::query::matches_predicate(select, row, params)? {
@@ -337,8 +572,19 @@ fn filtered_index_row(
     Ok(true)
 }
 
+/// Outcome of inspecting one row in [`visit_range`].
+pub(super) enum VisitStep {
+    /// Row did not qualify (filtered out by a residual predicate).
+    Skip,
+    /// Row qualified and counted toward `OFFSET + LIMIT`; continue scanning.
+    Accepted,
+    /// Required output count reached; stop scanning immediately.
+    Stop,
+}
+
 /// A scoped native scan amortizes cursor setup and avoids detached guard
 /// references when the plan can consume a bounded range in one call.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn visit_range(
     txn: &TxnView,
     select: &Select,
@@ -346,7 +592,8 @@ pub(super) fn visit_range(
     params: Params<'_>,
     stats: &mut StatementStats,
     physical_limit: Option<usize>,
-    mut visit: impl FnMut(&[Value]) -> Result<bool>,
+    qualifying_limit: Option<usize>,
+    mut visit: impl FnMut(&[Value]) -> Result<VisitStep>,
 ) -> Result<()> {
     use std::ops::Bound;
     let table = &select.sources[0].table;
@@ -368,15 +615,87 @@ pub(super) fn visit_range(
             txn.visit(PhysicalTable::Rows, bounds, access.reverse, |_, value| {
                 stats.row_visits += 1;
                 decode_row_into(value, &table.types, &mut row)?;
-                visit(&row)
+                Ok(!matches!(visit(&row)?, VisitStep::Stop))
             })
         }
         AccessPath::IndexRange(index) => {
             stats.index_scans += 1;
+            if !access.covered && txn.is_read_only() {
+                let mut cursor = RangeCursor::new(
+                    txn.native()?,
+                    PhysicalTable::Indexes,
+                    lower,
+                    upper,
+                    access.reverse,
+                )?;
+                let mut pending = VecDeque::new();
+                let mut index_scratch = Vec::new();
+                let mut deferred_error = None;
+                let mut exhausted = false;
+                let mut remaining = qualifying_limit;
+                let mut batch_size = 4usize;
+                let limit = txn.statement_limit();
+                let budget_cap = (limit / 1024).clamp(1, MAX_BATCH_KEYS);
+                loop {
+                    if pending.is_empty() {
+                        if let Some(err) = deferred_error.take() {
+                            return Err(err);
+                        }
+                        if exhausted {
+                            return Ok(());
+                        }
+                        let cap = match remaining {
+                            Some(0) => return Ok(()),
+                            Some(r) => r.min(budget_cap),
+                            None => {
+                                let cur = batch_size.min(budget_cap);
+                                batch_size = (batch_size * 2).min(MAX_BATCH_KEYS);
+                                cur
+                            }
+                        };
+                        refill_batched_index(
+                            &mut cursor,
+                            txn,
+                            table,
+                            index,
+                            limit,
+                            stats,
+                            cap,
+                            access.index_residual.then_some((select, params)),
+                            &mut index_scratch,
+                            &mut pending,
+                            &mut deferred_error,
+                            &mut exhausted,
+                        )?;
+                        if pending.is_empty() {
+                            if let Some(err) = deferred_error.take() {
+                                return Err(err);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    let Some(bytes) = pending.pop_front().unwrap() else {
+                        return Err(missing_row());
+                    };
+                    decode_row_into(bytes.as_slice(), &table.types, &mut row)?;
+                    match visit(&row)? {
+                        VisitStep::Skip => {}
+                        VisitStep::Accepted => {
+                            if let Some(r) = &mut remaining {
+                                *r = r.saturating_sub(1);
+                                if *r == 0 {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        VisitStep::Stop => return Ok(()),
+                    }
+                }
+            }
             if access.index_residual && txn.is_read_only() {
                 return txn.visit(PhysicalTable::Indexes, bounds, access.reverse, |key, _| {
                     if filtered_index_row(txn, select, access, params, key, stats, &mut row)? {
-                        visit(&row)
+                        Ok(!matches!(visit(&row)?, VisitStep::Stop))
                     } else {
                         Ok(true)
                     }
@@ -388,7 +707,7 @@ pub(super) fn visit_range(
                 if !access.covered {
                     fetch_primary(txn, table, primary, &mut row, stats)?;
                 }
-                visit(&row)
+                Ok(!matches!(visit(&row)?, VisitStep::Stop))
             };
             if let Some(count) = physical_limit {
                 txn.native()?.visit_bounded(

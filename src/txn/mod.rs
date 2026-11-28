@@ -175,10 +175,9 @@ impl TxnView {
         if let Err(error) = &result {
             self.admission.report_error(error);
         }
-        if let Some(permit) = &mut self.permit {
-            permit.finish_write(&result, commit, start.elapsed());
+        if let Some(mut permit) = self.permit.take() {
+            permit.finish_and_release_write(&result, commit, start.elapsed());
         }
-        self.permit.take();
         result
     }
 

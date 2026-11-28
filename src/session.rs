@@ -590,20 +590,23 @@ impl Rows<'_> {
     /// Lend the current row until the next call or until this cursor is dropped.
     #[allow(clippy::should_implement_trait)] // Iterator cannot lend an item from this borrow.
     pub fn next(&mut self) -> Result<Option<RowRef<'_>>> {
-        let view = match &mut self.owner {
+        let Self {
+            cursor,
+            owner,
+            last_stats,
+        } = self;
+        let view = match owner {
             CursorOwner::Snapshot(view) => Some(&*view),
             CursorOwner::Transaction(view) => Some(&**view),
             CursorOwner::Detached => None,
         };
-        let advanced = self.cursor.advance(view);
-        *self.last_stats = self.cursor.stats();
-        match advanced {
-            Ok(true) => Ok(Some(self.cursor.row())),
-            Ok(false) => {
-                self.release_snapshot()?;
+        match cursor.next(view, last_stats) {
+            Ok(Some(row)) => Ok(Some(row)),
+            Ok(None) => {
+                release_owner(owner)?;
                 Ok(None)
             }
-            Err(error) => Err(self.fail(error)),
+            Err(error) => Err(fail_owner(owner, error)),
         }
     }
 
@@ -613,36 +616,37 @@ impl Rows<'_> {
 
     pub fn close(mut self) -> Result<()> {
         self.cursor.finish();
-        self.release_snapshot()
-    }
-
-    fn release_snapshot(&mut self) -> Result<()> {
-        if matches!(self.owner, CursorOwner::Snapshot(_)) {
-            let CursorOwner::Snapshot(txn) =
-                std::mem::replace(&mut self.owner, CursorOwner::Detached)
-            else {
-                unreachable!()
-            };
-            txn.commit()?;
-        }
-        Ok(())
+        release_owner(&mut self.owner)
     }
 
     fn fail(&mut self, error: Error) -> Error {
         self.cursor.finish();
-        match &mut self.owner {
-            CursorOwner::Transaction(txn) => txn.fail(error),
-            CursorOwner::Snapshot(_) => {
-                let CursorOwner::Snapshot(mut txn) =
-                    std::mem::replace(&mut self.owner, CursorOwner::Detached)
-                else {
-                    unreachable!()
-                };
-                let error = txn.fail(error);
-                error.after_rollback(txn.rollback())
-            }
-            CursorOwner::Detached => error,
+        fail_owner(&mut self.owner, error)
+    }
+}
+
+fn release_owner(owner: &mut CursorOwner<'_>) -> Result<()> {
+    if matches!(owner, CursorOwner::Snapshot(_)) {
+        let CursorOwner::Snapshot(txn) = std::mem::replace(owner, CursorOwner::Detached) else {
+            unreachable!()
+        };
+        txn.commit()?;
+    }
+    Ok(())
+}
+
+fn fail_owner(owner: &mut CursorOwner<'_>, error: Error) -> Error {
+    match owner {
+        CursorOwner::Transaction(txn) => txn.fail(error),
+        CursorOwner::Snapshot(_) => {
+            let CursorOwner::Snapshot(mut txn) = std::mem::replace(owner, CursorOwner::Detached)
+            else {
+                unreachable!()
+            };
+            let error = txn.fail(error);
+            error.after_rollback(txn.rollback())
         }
+        CursorOwner::Detached => error,
     }
 }
 
