@@ -13,7 +13,7 @@ Use these from the repository checkout. Examples are prompts. Arguments follow t
 | [`$x-commit src/session.rs tests/transactions.rs`](.agents/skills/x-commit/SKILL.md) | Review, validate and commit the intended changes under the selected paths. |
 | [`$x-overhaul all`](.agents/skills/x-overhaul/SKILL.md) | Review the whole tracked repository, repair confirmed defects and commit each coherent repair locally. With no scope, review the latest commit. |
 
-The [workflow guide](docs/ai/workflows.md) defines Git scopes, ownership and validation. The [review guide](docs/ai/review.md) maps database contracts to source and tests. The [audit registry](docs/audit.md) tracks actionable findings and accepted limitations.
+The [workflow guide](docs/ai/workflows.md) defines Git scopes, ownership and validation. The [review guide](docs/ai/review.md) maps each current subsystem to its contract, source and tests. The [audit registry](docs/audit.md) tracks actionable findings and accepted limitations. `$x-review` and `$x-overhaul` default to the latest commit.
 
 ## Repository conventions
 

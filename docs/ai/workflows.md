@@ -57,7 +57,7 @@ The root library and `benchmarks/` have their own Cargo manifests and lockfiles.
 |---|---|
 | One SQL, API or transaction behavior | Run its named test target or test filter first, for example `cargo test --locked --test transactions`. |
 | Shared Rust contracts or repository-wide overhaul | `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings` and `cargo test --locked`. |
-| PostgreSQL-facing behavior | Run the shared SQL differential on the affected backend using an installed PostgreSQL 18 bin directory. See the [exact commands](../../tests/README.md). Report an unavailable reference process separately from a passing test. |
+| PostgreSQL-facing behavior | Run the [PostgreSQL 18 differential](../../tests/README.md#compare-with-postgresql-18). Ordinary `cargo test` ignores it. Report an unavailable reference process separately from a passing test. |
 | Backup, recovery, format or migration | Select the [recovery and compatibility cases](review.md#subsystem-map). Use test-owned temporary databases and the archived fixture. Preserve the original fixture and verify an independent reopen. |
 | Benchmark harness implementation | `cargo fmt --manifest-path benchmarks/Cargo.toml --check`, `cargo test --locked --manifest-path benchmarks/Cargo.toml --all-features` and `python3 -m unittest discover -s benchmarks -p 'test_*.py'` exercise the harness. Formal performance measurement follows its own protocol. |
 | Documentation, registry or skills | Check the exact diff for whitespace and English text. Resolve local links, parse changed YAML, and validate any changed skill metadata and examples. |
