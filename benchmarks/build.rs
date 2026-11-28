@@ -50,8 +50,15 @@ fn main() {
         "DEBUG",
         "TARGET",
         "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_PROFILE_RELEASE_LTO",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+        "CC",
+        "CFLAGS",
+        "CXX",
+        "CXXFLAGS",
         "CARGO_FEATURE_STORAGE_STUDY",
     ] {
+        println!("cargo:rerun-if-env-changed={name}");
         let value = std::env::var(name)
             .unwrap_or_default()
             .replace('\u{1f}', " ");
