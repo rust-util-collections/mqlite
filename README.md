@@ -52,6 +52,7 @@ The default backend is redb. An optional `mmdb-prototype` feature enables a sepa
 Physical cold backup and verified restore are supported. A [versioned logical export and offline import](docs/reference/lifecycle.md#logical-export-and-offline-import) preserve typed rows, catalog identity and constraints across compatible backend implementations.
 
 - [System design 0.2](docs/design.md)
+- [Project review, fix and commit skills](AGENTS.md#project-skills)
 - [Implementation architecture, control flow and milestones](docs/reference/README.md)
 - [Independent implementation reviews](docs/research/implementation-review.md)
 - [Completed functional implementation and acceptance checklist](docs/research/functional-completion.md)

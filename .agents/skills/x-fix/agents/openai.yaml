@@ -1,0 +1,4 @@
+interface:
+  display_name: "mqldb Fix"
+  short_description: "Repair confirmed findings from the mqldb audit registry"
+  default_prompt: "Use $x-fix to verify open findings and commit the repairs locally."

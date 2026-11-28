@@ -1,0 +1,4 @@
+interface:
+  display_name: "mqldb Review"
+  short_description: "Review SQL and storage changes and record confirmed findings"
+  default_prompt: "Use $x-review staged to review the index against the mqldb design."
