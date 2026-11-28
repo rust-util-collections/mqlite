@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import unittest
 
-from verify_calibration import audit, engine_configuration
+from verify_calibration import audit, classify, engine_configuration
 from summarize_calibration import summarize
 
 FIXTURE = pathlib.Path(__file__).resolve().parent.parent / "docs" / "research" / "results" / "calibration-smoke"
@@ -18,6 +18,37 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(engine_configuration(manifest,"mqlite"),"experimental MMDB WalSync; serializable validation and grouped commits; bounded native SST mapping allowance 67108864 bytes; retained SST index budget 12582912 bytes (inside common engine-cache budget); block size 2048 bytes")
         self.assertEqual(engine_configuration(manifest,"sqlite"),"WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission; verified mmap_size=67108864 bytes per connection")
         self.assertEqual(engine_configuration(manifest,"turso"),"local WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission; no configurable file-mapping option in pinned SDK")
+    def test_capacity_pressure_must_reconcile_the_known_outcomes(self):
+        stage = json.loads((FIXTURE / "latency-00-0.json").read_text())
+        with (FIXTURE / "latency-samples.jsonl").open() as records:
+            record = json.loads(next(records))
+        sample = record["sample"]
+        def classify_attempt():
+            return classify(record, stage, 0, "latency", record["dataset_sha256"])
+        sample["measured"]["late"] = 1
+        self.assertEqual(classify_attempt(), (0.0, sample["oracle_sha256"], True))
+        sample["verified"] = False
+        with self.assertRaisesRegex(ValueError, "verified final-state"):
+            classify_attempt()
+        sample["verified"] = True
+        sample["measured"]["failed"] = 1
+        sample["measured"]["capacity_failures"] = 1
+        sample["measured"]["successes"] -= 1
+        sample["measured"]["delta"] -= 1
+        sample["actual_sum"] -= 1
+        with self.assertRaisesRegex(ValueError, "ordinal witness"):
+            classify_attempt()
+        sample["noncommits"] = [{"worker": 0, "warmup": [], "measured": [
+            {"reason": "failed", "start": 1, "end": 2}]}]
+        self.assertEqual(classify_attempt(), (0.0, None, True))
+        sample["noncommits"][0]["measured"].append({"reason": "omitted", "start": 1, "end": 3})
+        with self.assertRaisesRegex(ValueError, "ordinal span"):
+            classify_attempt()
+        sample["noncommits"][0]["measured"].pop()
+        sample["actual_sum"] += 1
+        with self.assertRaisesRegex(ValueError, "acknowledged effect totals"):
+            classify_attempt()
+
     def test_real_recorded_calibration(self):
         report = audit(FIXTURE / "calibrated-subset.json", FIXTURE)
         self.assertTrue(report["verified"])

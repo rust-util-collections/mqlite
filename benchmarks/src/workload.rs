@@ -540,6 +540,29 @@ impl Latencies {
     }
 }
 
+// Only rejected or omitted ordinals need an audit trail. Per-worker RNG order
+// includes these requests, so replay must generate their keys before skipping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NoCommit {
+    Failed,
+    Omitted,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct NoCommitSpan {
+    start: u64,
+    end: u64,
+    reason: NoCommit,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerExceptions {
+    worker: usize,
+    warmup: Vec<NoCommitSpan>,
+    measured: Vec<NoCommitSpan>,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Counts {
     pub requests: u64,
@@ -558,6 +581,8 @@ pub struct Counts {
     pub latency_histogram: Vec<[u64; 2]>,
     #[serde(skip)]
     live_latency: Latencies,
+    #[serde(skip)]
+    no_commit: Vec<NoCommitSpan>,
 }
 
 impl Counts {
@@ -579,11 +604,27 @@ impl Counts {
         self.live_latency.merge(other.live_latency);
     }
 
-    fn error(&mut self, error: Failure) {
+    fn record_noncommit(&mut self, ordinal: u64, reason: NoCommit) {
+        if let Some(last) = self.no_commit.last_mut()
+            && last.end == ordinal
+            && last.reason == reason
+        {
+            last.end += 1;
+        } else {
+            self.no_commit.push(NoCommitSpan {
+                start: ordinal,
+                end: ordinal + 1,
+                reason,
+            });
+        }
+    }
+
+    fn error(&mut self, error: Failure, ordinal: u64) {
         if error.uncertain {
             self.unknown += 1;
         } else {
             self.failed += 1;
+            self.record_noncommit(ordinal, NoCommit::Failed);
             if error.retryable {
                 self.capacity_failures += 1;
             }
@@ -675,11 +716,13 @@ fn run_phase(
         };
         let deadline = arrival + timeout;
         let ledger = ((id as i64) << 48) | ((phase.warmup as i64) << 47) | ordinal as i64;
+        let request_ordinal = ordinal;
         ordinal += 1;
         counts.requests += 1;
         let operation = Operation::generate(scenario.family, &mut rng, active_rows, ledger);
         if Instant::now() >= deadline {
             counts.omitted += 1;
+            counts.record_noncommit(request_ordinal, NoCommit::Omitted);
             continue;
         }
         let mut retries = 0;
@@ -716,7 +759,7 @@ fn run_phase(
                     let delay = Duration::from_micros(25 + retry_rng.next() % cap);
                     thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
                     if Instant::now() >= deadline {
-                        counts.error(error);
+                        counts.error(error, request_ordinal);
                         break;
                     }
                     counts.retries += 1;
@@ -724,7 +767,7 @@ fn run_phase(
                 }
                 Err(error) => {
                     let uncertain = error.uncertain;
-                    counts.error(error);
+                    counts.error(error, request_ordinal);
                     if uncertain {
                         if phase.mode == Measurement::Latency {
                             let remaining = arrival_count
@@ -881,6 +924,10 @@ pub struct Sample {
     pub forced_compaction_ns: Option<u64>,
     pub maintenance_after_drain: crate::adapter::MaintenanceStats,
     pub workers: Vec<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub noncommits: Vec<WorkerExceptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_error: Option<String>,
     pub oracle_sha256: Option<String>,
     pub verified: bool,
 }
@@ -923,6 +970,7 @@ pub fn measure(
         counts,
         wall_ns,
         workers,
+        noncommits,
         writer_metrics,
         worker_disconnect_ns,
         live_peak,
@@ -1043,15 +1091,23 @@ pub fn measure(
         let mut warm = Counts::default();
         let mut measured = Counts::default();
         let mut workers = Vec::new();
+        let mut noncommits = Vec::new();
         let mut finished = start;
         let mut disconnected = start;
-        for handle in handles {
-            let result = handle
+        for (worker, handle) in handles.into_iter().enumerate() {
+            let mut result = handle
                 .join()
                 .map_err(|_| Failure::invalid("worker panicked"))??;
             finished = finished.max(result.finished);
             disconnected = disconnected.max(result.disconnected);
             workers.push([result.warmup.requests, result.measured.requests]);
+            if !result.warmup.no_commit.is_empty() || !result.measured.no_commit.is_empty() {
+                noncommits.push(WorkerExceptions {
+                    worker,
+                    warmup: std::mem::take(&mut result.warmup.no_commit),
+                    measured: std::mem::take(&mut result.measured.no_commit),
+                });
+            }
             warm.merge(result.warmup);
             measured.merge(result.measured);
         }
@@ -1065,6 +1121,7 @@ pub fn measure(
             measured,
             finished.saturating_duration_since(start).as_nanos() as u64,
             workers,
+            noncommits,
             writer_metrics,
             disconnected
                 .saturating_duration_since(disconnect_started)
@@ -1089,20 +1146,32 @@ pub fn measure(
         .then(|| forced.elapsed().as_nanos() as u64);
     let maintenance_after_drain = database.maintenance_stats()?;
 
-    let verified_counts = warmup.valid() && counts.valid();
-    let (summary, oracle_sha256) = if verified_counts {
-        verify(database, manifest, scenario, round_seed, &workers)?
-    } else {
-        ((0, 0, 0), None)
-    };
+    // Timeliness and final-state correctness are independent: a late, successful
+    // write still committed, while a known rejection/omission must leave no effect.
     let expected_sum =
         (manifest.rows as i64) * i64::from(INITIAL_VALUE) + warmup.delta + counts.delta;
     let expected_ledger = warmup.ledger + counts.ledger;
-    let verified = verified_counts
-        && oracle_sha256.is_some()
-        && summary.0 == manifest.rows as i64
-        && summary.1 == expected_sum
-        && summary.2 == expected_ledger as i64;
+    let (summary, oracle_sha256, oracle_error) = if warmup.unknown == 0 && counts.unknown == 0 {
+        match verify(
+            database,
+            manifest,
+            scenario,
+            round_seed,
+            &workers,
+            &noncommits,
+        ) {
+            Ok((summary, digest)) => {
+                let error = (summary
+                    != (manifest.rows as i64, expected_sum, expected_ledger as i64))
+                    .then(|| "oracle result disagrees with acknowledged effect totals".to_string());
+                (summary, digest, error)
+            }
+            Err(error) => ((0, 0, 0), None, Some(error.message)),
+        }
+    } else {
+        ((0, 0, 0), None, None)
+    };
+    let verified = oracle_sha256.is_some() && oracle_error.is_none();
     Ok(Sample {
         wall_ns,
         peak_rss_kib,
@@ -1120,6 +1189,8 @@ pub fn measure(
         forced_compaction_ns,
         maintenance_after_drain,
         workers,
+        noncommits,
+        oracle_error,
         oracle_sha256,
         verified,
     })
@@ -1151,6 +1222,26 @@ fn replay(
     })
 }
 
+fn acknowledged<'a, T: 'a>(
+    requests: impl Iterator<Item = T> + 'a,
+    mut spans: &'a [NoCommitSpan],
+) -> impl Iterator<Item = T> + 'a {
+    (0u64..)
+        .zip(requests)
+        .filter_map(move |(ordinal, request)| {
+            while let Some((span, rest)) = spans.split_first() {
+                if ordinal < span.start {
+                    break;
+                }
+                if ordinal < span.end {
+                    return None;
+                }
+                spans = rest;
+            }
+            Some(request)
+        })
+}
+
 /// Reconstruct all acknowledged changes without charging an oracle table to
 /// the timed request path. Verify exact rows, moved index values and ledger IDs.
 fn verify(
@@ -1159,16 +1250,23 @@ fn verify(
     scenario: &Scenario,
     round_seed: u64,
     workers: &[[u64; 2]],
+    noncommits: &[WorkerExceptions],
 ) -> Result<((i64, i64, i64), Option<String>)> {
     use sha2::{Digest, Sha256};
     let mut expected = vec![(0_i64, 0_i64); manifest.rows];
     let operations = || {
         workers.iter().enumerate().flat_map(|(worker, counts)| {
             // Ledger keys order the measured phase before warmup within each worker.
+            let exceptions = noncommits.iter().find(|e| e.worker == worker);
             [(false, counts[1]), (true, counts[0])]
                 .into_iter()
                 .flat_map(move |(warmup, count)| {
-                    replay(manifest, scenario, round_seed, worker, warmup, count)
+                    let spans = exceptions
+                        .map_or(&[][..], |e| if warmup { &e.warmup } else { &e.measured });
+                    acknowledged(
+                        replay(manifest, scenario, round_seed, worker, warmup, count),
+                        spans,
+                    )
                 })
         })
     };
@@ -1287,6 +1385,111 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exception_spans_coalesce_and_preserve_rng_ordinals() {
+        let mut counts = Counts::default();
+        for (ordinal, kind) in [
+            (1, NoCommit::Omitted),
+            (2, NoCommit::Omitted),
+            (3, NoCommit::Failed),
+            (5, NoCommit::Failed),
+        ] {
+            counts.record_noncommit(ordinal, kind);
+        }
+        let runs: Vec<_> = counts
+            .no_commit
+            .iter()
+            .map(|s| (s.start, s.end, s.reason))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (1, 3, NoCommit::Omitted),
+                (3, 4, NoCommit::Failed),
+                (5, 6, NoCommit::Failed)
+            ]
+        );
+        let mut rng = Rng(1234);
+        let all = (0..8).map(|_| rng.next()).collect::<Vec<_>>();
+        let mut rng = Rng(1234);
+        let remaining =
+            acknowledged((0..8).map(|_| rng.next()), &counts.no_commit).collect::<Vec<_>>();
+        assert_eq!(remaining, [all[0], all[4], all[6], all[7]]);
+    }
+
+    #[test]
+    fn post_state_exposes_mutation_of_a_reported_capacity_rejection() -> Result<()> {
+        let mut manifest = crate::default_manifest(true);
+        manifest.rows = 16;
+        manifest.hot_rows = 16;
+        let scenario = Scenario {
+            family: Family::SingleWrite,
+            connections: 2,
+            workset: Workset::Resident,
+            offered_rate: 8.0,
+            minimum_requests: 1,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::create(
+            crate::adapter::Engine::Mqlite,
+            &root.path().join("db"),
+            manifest.cache_bytes,
+            2,
+            Duration::from_millis(20),
+            true,
+        )?;
+        seed(&db, manifest.rows, manifest.seed)?;
+        let workers = [[0, 4], [0, 4]];
+        let except = vec![WorkerExceptions {
+            worker: 1,
+            warmup: vec![],
+            measured: vec![
+                NoCommitSpan {
+                    start: 0,
+                    end: 1,
+                    reason: NoCommit::Omitted,
+                },
+                NoCommitSpan {
+                    start: 2,
+                    end: 3,
+                    reason: NoCommit::Failed,
+                },
+            ],
+        }];
+        db.worker(|worker| {
+            for id in 0..2 {
+                for (ordinal, op) in replay(&manifest, &scenario, 237, id, false, 4).enumerate() {
+                    if id == 0 || ordinal == 1 || ordinal == 3 {
+                        op.run(
+                            worker,
+                            manifest.rows,
+                            manifest.seed,
+                            Instant::now() + Duration::from_secs(2),
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let (summary, hash) = verify(&db, &manifest, &scenario, 237, &workers, &except)?;
+        assert_eq!(summary, (16, 16 * i64::from(INITIAL_VALUE) + 6, 0));
+        assert!(hash.is_some());
+        db.worker(|worker| {
+            let op = replay(&manifest, &scenario, 237, 1, false, 4)
+                .nth(2)
+                .unwrap();
+            op.run(
+                worker,
+                manifest.rows,
+                manifest.seed,
+                Instant::now() + Duration::from_secs(2),
+            )?;
+            Ok(())
+        })?;
+        assert!(verify(&db, &manifest, &scenario, 237, &workers, &except).is_err());
+        db.close()
+    }
 
     #[test]
     fn phase_failure_is_reported_instead_of_waiting_for_other_workers() {

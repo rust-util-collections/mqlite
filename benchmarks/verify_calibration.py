@@ -86,6 +86,53 @@ def engine_configuration(manifest, engine):
     return result
 
 
+def verify_capacity_state(sample, manifest, scenario):
+    """Check the replay witness retained for a known-capacity latency attempt."""
+    digest = sample.get("oracle_sha256")
+    require(sample.get("verified") and sample.get("oracle_error") is None
+            and isinstance(digest, str) and len(digest) == 64
+            and all(c in "0123456789abcdef" for c in digest),
+            "capacity observation lacks a verified final-state oracle")
+    connections = scenario["connections"]
+    workers = sample.get("workers")
+    require(isinstance(workers, list) and len(workers) == connections,
+            "capacity observation lacks per-worker schedules")
+    phases = ("warmup", "measured")
+    for worker, counts in enumerate(workers):
+        require(isinstance(counts, list) and len(counts) == 2, "invalid worker schedule")
+        for i, phase in enumerate(phases):
+            total = sample[phase]["requests"]
+            require(counts[i] == (total + connections - 1 - worker) // connections,
+                    "capacity worker schedule differs from registered arrivals")
+    by_reason = {phase: {"failed": 0, "omitted": 0} for phase in phases}
+    seen = set()
+    for entry in sample.get("noncommits", []):
+        worker = entry["worker"]
+        require(type(worker) is int and 0 <= worker < connections and worker not in seen,
+                "invalid or duplicate noncommit worker")
+        seen.add(worker)
+        for i, phase in enumerate(phases):
+            previous_end = 0
+            for span in entry[phase]:
+                start, end, reason = span["start"], span["end"], span["reason"]
+                require(type(start) is int and type(end) is int and
+                        previous_end <= start < end <= workers[worker][i] and
+                        reason in by_reason[phase], "invalid noncommit ordinal span")
+                by_reason[phase][reason] += end - start
+                previous_end = end
+    for phase in phases:
+        counts = sample[phase]
+        require(all(counts[reason] == count for reason, count in by_reason[phase].items()),
+                "noncommit ordinal witness disagrees with rejected or omitted counts")
+        require(counts["attempts"] == counts["requests"] - counts["omitted"] + counts["retries"],
+                "capacity retry accounting mismatch")
+    warm, measured = sample["warmup"], sample["measured"]
+    require(sample["actual_row_count"] == manifest["rows"]
+            and sample["actual_sum"] == 100_000 * manifest["rows"] + warm["delta"] + measured["delta"]
+            and sample["actual_ledger_count"] == warm["ledger"] + measured["ledger"],
+            "capacity oracle disagrees with acknowledged effect totals")
+
+
 def classify(record, manifest, index, mode, dataset):
     scenario = manifest["scenarios"][index]
     seed = ((manifest["seed"] * 0x9E3779B97F4A7C15) & MASK) ^ index
@@ -108,7 +155,10 @@ def classify(record, manifest, index, mode, dataset):
         rate = measured["successes"] * 1e9 / sample["wall_ns"]
         return rate, sample["oracle_sha256"], False
     require(capacity_only(warm) and capacity_only(measured), "calibration attempted to hide a non-capacity failure")
-    return 0.0, None, True
+    require(mode == "latency", "saturated calibration has a capacity failure")
+    verify_capacity_state(sample, manifest, scenario)
+    complete = all(counts["requests"] == counts["successes"] for counts in (warm, measured))
+    return 0.0, sample["oracle_sha256"] if complete else None, True
 
 
 def audit(release_path, directory):

@@ -297,7 +297,10 @@ fn trial_child(
             let close = database.close();
             outcome.close_ns = close_started.elapsed().as_nanos() as u64;
             match (sample, close) {
-                (Ok(sample), Ok(())) => outcome.sample = Some(sample),
+                (Ok(sample), Ok(())) => {
+                    outcome.error.clone_from(&sample.oracle_error);
+                    outcome.sample = Some(sample);
+                }
                 (Ok(sample), Err(error)) => {
                     outcome.sample = Some(sample);
                     outcome.error = Some(format!("engine close failed: {error}"));
@@ -599,7 +602,7 @@ struct Recorder<'a, W> {
 
 enum TrialStatus {
     Valid { rate: f64, oracle: String },
-    CapacityLimited,
+    CapacityLimited { complete_oracle: Option<String> },
     Invalid,
 }
 
@@ -677,11 +680,17 @@ impl<W: Write> Recorder<'_, W> {
                 }
             } else if error.is_none()
                 && scheduled
+                && sample.verified
+                && sample.oracle_sha256.is_some()
                 && sample.warmup.capacity_only()
                 && sample.measured.capacity_only()
                 && (!sample.warmup.valid() || !sample.measured.valid())
             {
-                TrialStatus::CapacityLimited
+                let complete = sample.warmup.requests == sample.warmup.successes
+                    && sample.measured.requests == sample.measured.successes;
+                TrialStatus::CapacityLimited {
+                    complete_oracle: complete.then(|| sample.oracle_sha256.clone().unwrap()),
+                }
             } else {
                 TrialStatus::Invalid
             }
@@ -1065,23 +1074,27 @@ fn calibrate(template: &Path, directory: &Path, final_manifest: &Path) -> Result
                 let mut invalid = false;
                 let mut oracle = None;
                 for engine in engine_order(i + attempt) {
-                    match recorder.record(0, i, Measurement::Latency, engine)? {
-                        TrialStatus::Valid {
-                            rate,
-                            oracle: digest,
-                        } => {
-                            // Completing the finite schedule with >2% drain
-                            // overhead is preset evidence of unsustained load,
-                            // even if each request met its individual deadline.
-                            // This test uses no latency ranking or engine identity.
-                            pressure |= rate < offered * 0.98;
-                            if oracle.as_ref().is_some_and(|previous| previous != &digest) {
-                                invalid = true;
+                    let complete_oracle =
+                        match recorder.record(0, i, Measurement::Latency, engine)? {
+                            TrialStatus::Valid { rate, oracle } => {
+                                // Excess drain means the common offered rate was unsustainable.
+                                pressure |= rate < offered * 0.98;
+                                Some(oracle)
                             }
-                            oracle = Some(digest);
-                        }
-                        TrialStatus::CapacityLimited => pressure = true,
-                        TrialStatus::Invalid => invalid = true,
+                            TrialStatus::CapacityLimited { complete_oracle } => {
+                                pressure = true;
+                                complete_oracle
+                            }
+                            TrialStatus::Invalid => {
+                                invalid = true;
+                                None
+                            }
+                        };
+                    // A late success still committed; engines completing the entire
+                    // schedule must agree even if a timing outcome called for a rate cut.
+                    if let Some(digest) = complete_oracle {
+                        invalid |= oracle.as_ref().is_some_and(|previous| previous != &digest);
+                        oracle = Some(digest);
                     }
                 }
                 if invalid {

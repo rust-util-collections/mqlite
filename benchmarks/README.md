@@ -29,7 +29,7 @@ flowchart TD
 
 Start with a clean release build on an idle host. Keep CPU affinity, memory placement, filesystem and build settings fixed. The default matrix has 60 scenarios and 12 paired rounds.
 
-**Generate and register the manifest.** Calibration measures closed-loop throughput on separate data. It then tests a common open-loop rate at 70% of the slowest engine's throughput. A known capacity failure or completion below 98% of the offered rate halves the rate for the next attempt, up to six attempts total. Wrong results, unknown commits and unclassified failures stop calibration. Each accepted rate must yield at least 100 scheduled tail observations.
+**Generate and register the manifest.** Calibration measures closed-loop throughput on separate data. It then tests a common open-loop rate at 70% of the slowest engine's throughput. A known capacity failure or completion below 98% of the offered rate halves the rate for the next attempt, up to six attempts total. Wrong results, unknown commits and unclassified failures stop calibration. Late successes still enter the final-state oracle. For a capacity reduction, the runner retains the per-worker ordinal ranges for known failures and omissions, generates the entire registered input stream, and reconciles the effects of every acknowledged request. An unverified slow attempt invalidates calibration. Each accepted rate must yield at least 100 scheduled tail observations.
 
 ```sh
 scratch=/path/to/local/scratch
