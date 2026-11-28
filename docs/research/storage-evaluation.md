@@ -1,6 +1,6 @@
 # Storage engine evaluation
 
-> Historical MMDB design study. The [current storage decision](../decisions/0001-storage-engine.md) and [transaction contract](../reference/transactions.md) describe the shipped implementation.
+> Historical MMDB design study. The [storage decision](../decisions/0001-storage-engine.md) and [system design](../design.md) describe the shipped engine and API. Sections 3 and 4 record the API and layout proposed during the study.
 
 ## 2. Candidate engines and experiments
 

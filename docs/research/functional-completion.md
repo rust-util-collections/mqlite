@@ -37,4 +37,4 @@ The supported language is the specified embedded subset, not full PostgreSQL com
 
 The software recovery checks do not constitute physical device power-loss validation. The target filesystem and device must honor the documented durability contract; actual hardware failure behavior remains a separate deployment validation item.
 
-The registered release uses the same library, tests and dependency lockfile as the functional verification. All 60 scenarios passed independent rate calibration. The 12 paired rounds against SQLite and Turso are running on the Linux x86_64 reference host. The final confidence bounds, individual-cell decisions and resource report require the complete run. [M3 evidence](m3-acceptance.md) · [Acceptance criteria](../reference/performance-acceptance.md)
+The registered comparison uses the same library, tests and dependency lockfile as this functional verification. It does not claim a release. Calibration and the absence of an accepted score are recorded only in the [M3 run](m3-acceptance.md). The acceptance rules are the [performance protocol](../reference/performance-acceptance.md).

@@ -2,7 +2,7 @@
 
 ## Test run
 
-On the Linux x86_64 development host, the MMDB-only build passed 107 unit, integration and documentation tests. The normally ignored external PostgreSQL 18.1 comparison also passed when invoked explicitly. The benchmark harness passed 13 Rust tests and 22 Python tests. [Commands](../../tests/README.md) · [Scope of the functional contract](functional-completion.md)
+On the Linux x86_64 development host, the MMDB-only library, integration and documentation suites passed, as did the explicitly invoked PostgreSQL 18.1 comparison and the benchmark harness suites. Reproduce them from the [test guide](../../tests/README.md). The scope is the [functional contract](functional-completion.md).
 
 ## Recovery and consistency evidence
 
@@ -19,4 +19,4 @@ On the Linux x86_64 development host, the MMDB-only build passed 107 unit, integ
 
 ## Performance status
 
-The [operator measurements](query-operator-performance.md) and [million-row diagnostics](performance-diagnostics.md) describe particular builds and workloads. The first full calibration stopped on a saturated SQLite batch-write trial. The second calibration passed the frozen audit for all 60 common arrival rates, with 180 saturated and 183 open-loop observations retained. The complete paired comparison against SQLite and Turso is running on clean registration `cedac30`. The final score and resource report remain open. [M3 acceptance run](m3-acceptance.md)
+The [operator measurements](query-operator-performance.md) and [million-row diagnostics](performance-diagnostics.md) describe particular builds and workloads. The registered comparison's calibration and its lack of an accepted score are stated in the [M3 run record](m3-acceptance.md).

@@ -1,6 +1,6 @@
 # M3 acceptance on the Linux x86_64 reference host
 
-**Release status.** mqlite completed independent calibration against SQLite and Turso. The registered comparison has no final performance verdict. Approval requires all 12 paired rounds, an audit of their sealed observations, and separate overall and per-scenario results against both baselines. [Registered manifest](../../benchmarks/manifests/m3-mmdb.json) · [Acceptance criteria](../reference/performance-acceptance.md)
+**Release status.** Independent calibration against SQLite and Turso is complete. The registered comparison has no accepted score. An accepted score requires all 12 paired rounds, an audit of their sealed observations, and separate overall and per-scenario results against both baselines. [Registered manifest](../../benchmarks/manifests/m3-mmdb.json) · [Acceptance criteria](../reference/performance-acceptance.md)
 
 The comparison uses published MMDB 6.0.5, bundled SQLite 3.54.1 and local Turso 0.8.4 on the same 24 physical cores. Its 60 scenarios span six workloads, five connection counts and two working sets. Each trial starts with a copy of a closed million-row database, a 16 MiB cache budget and 4,096 hot rows. Throughput counts successful business operations. End-to-end p99 runs a separate fixed-rate schedule and includes the wait from scheduled arrival to acknowledgment.
 

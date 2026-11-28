@@ -2,7 +2,7 @@
 
 On Linux x86_64 the MMDB measurements improved across four targeted query shapes. Filtering on the index reduced 256 base-row lookups to eight.
 
-The baseline is `de53441b7498b640ffe44d50de931465446a927f`. The candidate changes the shared SQL planner, executor and projection decoder. Both use the same native storage versions, row format and commit policy. [Design survey](go-sql-engines.md) · [Diagnostic source](../../benchmarks/examples/query_operators.rs)
+The baseline is `de53441b7498b640ffe44d50de931465446a927f`. The candidate changed the shared SQL planner, executor and projection decoder, and those changes are in the current sources. Both builds used the same native storage versions, row format and commit policy. The survey that proposed the changes is historical. [Design survey](go-sql-engines.md) · [Current query engine](../reference/query-engine.md) · [Diagnostic source](../../benchmarks/examples/query_operators.rs)
 
 ## Paired operator timings
 

@@ -1,6 +1,6 @@
 # M3 overall performance acceptance
 
-**Status.** Formal measurements are pending. This protocol governs end-to-end embedded SQL performance on each proposed release platform. The [benchmark guide](../../benchmarks/README.md#formal-release-trial) gives the commands to run it.
+**Status.** This protocol is the release gate. No formal score has been accepted. The [M3 run record](../research/m3-acceptance.md) states what the registered comparison has completed. The [benchmark guide](../../benchmarks/README.md#formal-release-trial) gives the commands to run it.
 
 Score mqlite against upstream SQLite and local Turso independently. Each comparison must clear the overall confidence bound and the per-cell regression limits. A tie, a missing valid baseline or a win against only one engine leaves the release gate open. Correctness, isolation, durability and any preregistered application budgets are additional requirements. [Scoring rules](#score-and-release-decision)
 

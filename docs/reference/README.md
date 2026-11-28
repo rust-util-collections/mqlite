@@ -1,6 +1,6 @@
 # Engineering reference
 
-Use the [system design](../design.md) for the public SQL contract and the guides below to trace its implementation.
+Use the [system design](../design.md) for the public SQL contract and the guides below to trace its implementation. The [documentation map](../README.md) states the role of the other documents.
 
 | Question | Guide |
 |---|---|
