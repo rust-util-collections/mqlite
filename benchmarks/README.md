@@ -85,7 +85,7 @@ For a focused before/after check of point projection, filtered index scans, grou
 ## Native storage diagnosis
 
 ```sh
-cargo run --release --locked --manifest-path benchmarks/Cargo.toml --features storage-study --bin storage-read-study -- /path/to/local/scratch 1000000 1.2
+cargo run --release --locked --manifest-path benchmarks/Cargo.toml --bin storage-read-study -- /path/to/local/scratch 1000000 1.2
 ```
 
 Use this study to vary native SST block size, restart interval and cache admission on a closed, verified MMDB dataset. It reports point throughput and sampled latency. [Native read experiments](../docs/research/performance-diagnostics.md#native-mmdb-sst-point-read-layout)

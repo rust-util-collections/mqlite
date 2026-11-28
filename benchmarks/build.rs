@@ -56,7 +56,6 @@ fn main() {
         "CFLAGS",
         "CXX",
         "CXXFLAGS",
-        "CARGO_FEATURE_STORAGE_STUDY",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
         let value = std::env::var(name)
