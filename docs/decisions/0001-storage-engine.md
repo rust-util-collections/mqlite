@@ -6,4 +6,4 @@ MMDB provides ordered binary keys, immutable read snapshots, atomic write batche
 
 Physical restore and verified logical import publish fresh directories. Existing MMDB v1 stores retain their metadata, key-space prefixes and row encoding. [Transaction contract](../reference/transactions.md) · [Lifecycle](../reference/lifecycle.md) · [Compatibility fixture](../../tests/fixtures/README.md)
 
-Native experiments and proposed APIs are evaluated separately from the pinned dependency. [Proposed durable write tracing and WAL sealing](../proposals/mmdb-durable-write-report.md) · [Release performance gate](../reference/performance-acceptance.md)
+Native experiments and proposed APIs are evaluated separately from the pinned dependency. [Durable write tracing and WAL sealing](../proposals/mmdb-durable-write-report.md) · [Cold point-read proposal](../proposals/mmdb-cold-point-read.md) · [Release performance gate](../reference/performance-acceptance.md)

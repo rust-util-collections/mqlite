@@ -18,6 +18,8 @@ The [workflow guide](docs/ai/workflows.md) defines Git scopes, ownership and val
 ## Repository conventions
 
 - Use English for source, documentation, audit entries and Git messages. Use `ktmlm <hui.fan@mail.ru>` for project commits.
+- `main` is the sole integration branch. Merge useful changes and retire completed work branches. Keep a running measurement checkout detached at its registered commit.
 - Commit verified units as work progresses when the task includes committing. Preserve unrelated staged and unstaged changes.
 - At significant design, correctness or compatibility decisions, obtain independent reviews from Grok Build, Claude Code and OpenCode. Verify their suggestions against local code, tests and the supported contract. See the [review procedure](docs/ai/review.md#independent-reviews).
 - Keep functional verification focused on the supported SQL subset. Run comparative performance trials as a separate task under the [release performance protocol](docs/reference/performance-acceptance.md). Native MMDB experiments live in separate worktrees.
+- Commit concise benchmark conclusions and the configuration needed to reproduce them. Keep raw measurement journals, database images and run archives in the external measurement directory.
