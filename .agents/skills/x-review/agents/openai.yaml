@@ -1,4 +1,4 @@
 interface:
   display_name: "mqlite Review"
   short_description: "Review SQL and storage changes and record confirmed findings"
-  default_prompt: "Use $x-review staged to review the index against the mqlite design."
+  default_prompt: "Use $x-review to review the latest commit and record confirmed findings."
