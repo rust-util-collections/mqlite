@@ -1,19 +1,9 @@
-# Research and verification records
+# Verification and measured results
 
-The [system design](../design.md) describes supported behavior. The records below identify the revisions, platforms, experiments and tests behind it. M0–M2 functional acceptance is complete. Formal M3 performance measurement and deployment-specific power-loss validation remain open.
-
-| Question | Record |
+| Question | Evidence |
 |---|---|
-| Which application contracts have passed? | [Functional acceptance matrix and test counts](functional-completion.md) |
-| What happened under commit faults, process termination and interrupted backup? | [MMDB verification matrix](release-verification.md#recovery-and-consistency-evidence) · [Native MMDB fault reproduction](native-mmdb-faults/README.md) |
-| Why MMDB, and what could improve the integration? | [Storage decision](../decisions/0001-storage-engine.md) · [Upstream proposal](../proposals/mmdb-durable-write-report.md) · [Native storage research](storage-evaluation.md) |
-| Which Go SQL engine designs are worth testing in mqlite? | [Index lookups, group state, Top-N, row layout and commit timings](go-sql-engines.md) |
-| What did the SQL operator optimizations change in measured workloads? | [Paired before/after results and SQLite/Turso diagnostics](query-operator-performance.md) |
-| What changed after independent review? | [Design review and experiments](design-review.md) · [Engineering reference review](technical-reference-review.md) · [Implementation review log](implementation-review.md) |
-| Which measurements exist, and what do they establish? | [SQL and storage diagnostics](performance-diagnostics.md) · [Retained result files](results/) · [Formal release gate](../reference/performance-acceptance.md) |
+| Which SQL and transaction contracts are covered? | [Functional verification](functional-completion.md) |
+| What recovered after WAL faults, process termination and simulated power loss? | [Recovery and consistency evidence](release-verification.md#recovery-and-consistency-evidence) |
+| Which query optimizations changed measured performance? | [Results for implemented SQL optimizations](query-operator-performance.md) |
 
-## Reproduce a result
-
-- Run the [test guide](../../tests/README.md) and verify the [archived MMDB directory](../../tests/fixtures/README.md).
-- Follow the [design experiments](design-review.md#experiments-performed) for native probes and the savepoint model. The [reference checks](technical-reference-review.md#checks-performed-for-the-reference) cover physical access paths and cursor lifetimes.
-- Follow the [benchmark guide](../../benchmarks/README.md) to generate and audit new trials. The [complete candidate diagnostic](performance-diagnostics.md#complete-60-scenario-candidate-diagnostic) and the subsequent incomplete calibration record the limits of the available performance evidence.
+The [system design](../design.md) defines supported behavior. Follow the [performance comparison](../reference/performance-acceptance.md) for new workload reports.

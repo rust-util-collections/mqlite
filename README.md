@@ -2,7 +2,7 @@
 
 mqlite is an embedded SQL database for Rust applications. Open one local database, share its handle across threads, and give each caller its own connection. It supports a PostgreSQL-style SQL subset with serializable transactions, secondary indexes, foreign keys and savepoints.
 
-Each database is a directory managed by the published MMDB 6.0.5 crate. Readers use committed snapshots. Writers can overlap and validate before durable group commit. A conflict returns `SerializationFailure`. [Storage decision](docs/decisions/0001-storage-engine.md) · [Native write diagnostics proposal](docs/proposals/mmdb-durable-write-report.md)
+Each database is a directory managed by the published MMDB 6.0.5 crate. Readers use committed snapshots. Writers can overlap and validate before durable group commit. A conflict returns `SerializationFailure`. [Storage decision](docs/decisions/0001-storage-engine.md)
 
 ## Use from Rust
 
@@ -39,6 +39,8 @@ fn create_jobs(path: &Path) -> mqlite::Result<()> {
 Use `execute` for statements without result columns and `query` for `SELECT` or DML with `RETURNING`. A prepared statement belongs to the connection that created it. A transaction closure runs once after admission. Returning `Err` rolls back its writes. If commit returns `CommitUnknown`, look up the business request ID after reopening before retrying. [Account transfer example](tests/application_workflow.rs)
 
 ## Documentation
+
+The [documentation map](docs/README.md) states which document owns a question. Use this table to choose a starting point.
 
 | I want to… | Start here |
 |---|---|
