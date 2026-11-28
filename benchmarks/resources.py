@@ -36,6 +36,8 @@ class Resources:
             "checkpoint_ns": sample.get("checkpoint_ns"),
             "forced_compaction_ns": sample.get("forced_compaction_ns"),
             "worker_disconnect_ns": sample.get("worker_disconnect_ns"),
+            "seed_copy_ns": record.get("seed_copy_ns"),
+            "prewarm_ns": record.get("prewarm_ns"),
             "open_ns": record.get("initialization_ns"),
             "close_ns": record.get("close_ns"),
         })

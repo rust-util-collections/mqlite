@@ -75,6 +75,7 @@ def summarize_trial(record):
         "maintenance_after_checkpoint": sample.get("maintenance_after_checkpoint"),
         "forced_compaction_ns": sample.get("forced_compaction_ns"),
         "maintenance_after_drain": sample.get("maintenance_after_drain"),
+        "seed_copy_ns": record.get("seed_copy_ns"),
         "prewarm_ns": record.get("prewarm_ns"),
     }
 

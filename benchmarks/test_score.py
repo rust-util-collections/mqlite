@@ -207,6 +207,15 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "registered round seed"):
             self.run_case(change)
 
+    def test_copy_and_sync_time_is_reported_separately_from_prewarm(self):
+        def set_durations(_, record):
+            record["seed_copy_ns"] = 110 + 2 * record["round"]
+            record["prewarm_ns"] = 4
+        report = self.run_case(set_durations)
+        for cell in report["resource_diagnostics"]:
+            self.assertEqual(cell["resources"]["seed_copy_ns"], {"max": 112, "median": 111, "observations": 2})
+            self.assertEqual(cell["resources"]["prewarm_ns"], {"max": 4, "median": 4, "observations": 2})
+
     def test_writer_histogram_counts_and_quantile_bounds_are_reported(self):
         def change(_, record):
             if record["engine"] == "mqlite":

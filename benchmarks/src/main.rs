@@ -467,21 +467,40 @@ impl Seeds {
         Ok(())
     }
 
-    fn copy(&self, engine: Engine, destination: &Path) -> Result<()> {
+    /// Copy one closed seed into the fresh trial directory, then persist the
+    /// new names bottom-up. The caller owns both the trial and run directories.
+    fn copy(
+        &self,
+        engine: Engine,
+        trial: &tempfile::TempDir,
+        mut sync: impl FnMut(&Path, &File) -> std::io::Result<()>,
+    ) -> Result<()> {
         let source = self.directory.join(engine.name()).join("db");
-        if source.is_dir() {
-            fs::create_dir(destination)?;
+        let destination = trial.path().join("db");
+        let mut copy_file = |from: &Path, to: &Path| -> Result<()> {
+            let metadata = fs::symlink_metadata(from)?;
+            if !metadata.is_file() {
+                return Err("seed image is not a regular file".into());
+            }
+            let mut input = File::open(from)?;
+            let mut output = File::create_new(to)?;
+            // File-to-file io::copy can use kernel copy offload on Linux. Keep
+            // the newly created descriptor through the durability boundary.
+            std::io::copy(&mut input, &mut output)?;
+            output.set_permissions(metadata.permissions())?;
+            sync(to, &output)?;
+            Ok(())
+        };
+        if fs::symlink_metadata(&source)?.is_dir() {
+            fs::create_dir(&destination)?;
             for entry in fs::read_dir(source)? {
                 let entry = entry?;
-                if !entry.file_type()?.is_file() {
-                    return Err("seed database directory contains unexpected entries".into());
-                }
-                fs::copy(entry.path(), destination.join(entry.file_name()))?;
+                copy_file(&entry.path(), &destination.join(entry.file_name()))?;
             }
+            sync(&destination, &File::open(&destination)?)?;
         } else {
-            fs::copy(&source, destination)?;
-            // A closed WAL, if still present, belongs to the same database image.
-            // Shared-memory WAL indexes are transient and are rebuilt on open.
+            copy_file(&source, &destination)?;
+            // Preserve durable sidecars. A transient SHM WAL index is rebuilt on open.
             for suffix in ["-wal", "-journal"] {
                 let mut path = source.as_os_str().to_os_string();
                 path.push(suffix);
@@ -489,9 +508,98 @@ impl Seeds {
                 if path.try_exists()? {
                     let mut target = destination.as_os_str().to_os_string();
                     target.push(suffix);
-                    fs::copy(path, target)?;
+                    copy_file(&path, &PathBuf::from(target))?;
                 }
             }
+        }
+        let directory = trial.path();
+        sync(directory, &File::open(directory)?)?;
+        let run = directory
+            .parent()
+            .ok_or("trial directory has no output parent")?;
+        sync(run, &File::open(run)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+
+    #[test]
+    fn closed_trial_images_sync_only_copied_files_then_owned_directories() -> Result<()> {
+        let inputs = tempfile::tempdir()?;
+        let runs = tempfile::tempdir()?;
+        let seeds = Seeds {
+            directory: inputs.path().to_owned(),
+            _temporary: None,
+        };
+        for engine in Engine::ALL {
+            let source = inputs.path().join(engine.name());
+            fs::create_dir(&source)?;
+            let files: &[&str] = match engine {
+                Engine::Mqlite => {
+                    fs::create_dir(source.join("db"))?;
+                    &["db/CURRENT", "db/000001.sst", "db/000002.wal"]
+                }
+                Engine::Sqlite | Engine::Turso => {
+                    fs::write(source.join("db-shm"), b"transient")?;
+                    &["db", "db-wal", "db-journal"]
+                }
+            };
+            for name in files {
+                fs::write(source.join(name), name.as_bytes())?;
+            }
+            let trial = tempfile::tempdir_in(runs.path())?;
+            let mut synced = Vec::new();
+            seeds.copy(engine, &trial, |path, fd| {
+                fd.sync_all()?;
+                synced.push(path.to_owned());
+                Ok(())
+            })?;
+            assert_eq!(synced.pop().as_deref(), Some(runs.path()));
+            assert_eq!(synced.pop().as_deref(), Some(trial.path()));
+            if engine == Engine::Mqlite {
+                assert_eq!(synced.pop(), Some(trial.path().join("db")));
+            }
+            let mut expected = Vec::new();
+            for name in files {
+                let copy = trial.path().join(name);
+                assert_eq!(fs::read(&copy)?, name.as_bytes());
+                expected.push(copy);
+            }
+            synced.sort();
+            expected.sort();
+            assert_eq!(synced, expected);
+            assert!(!trial.path().join("db-shm").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_or_directory_sync_failure_rejects_the_reset() -> Result<()> {
+        let inputs = tempfile::tempdir()?;
+        let runs = tempfile::tempdir()?;
+        let seeds = Seeds {
+            directory: inputs.path().to_owned(),
+            _temporary: None,
+        };
+        fs::create_dir(inputs.path().join("sqlite"))?;
+        fs::write(inputs.path().join("sqlite/db"), b"seed")?;
+        for fail_at in 1..=3 {
+            let trial = tempfile::tempdir_in(runs.path())?;
+            let mut calls = 0;
+            let err = seeds
+                .copy(Engine::Sqlite, &trial, |_, fd| {
+                    calls += 1;
+                    if calls == fail_at {
+                        return Err(std::io::Error::other("injected reset sync failure"));
+                    }
+                    fd.sync_all()
+                })
+                .unwrap_err();
+            assert_eq!(err.to_string(), "injected reset sync failure");
+            assert_eq!(calls, fail_at);
         }
         Ok(())
     }
@@ -505,7 +613,7 @@ struct TrialSpec {
 }
 
 fn trial(
-    directory: &Path,
+    directory: &tempfile::TempDir,
     manifest: &Manifest,
     manifest_path: &Path,
     seeds: &Seeds,
@@ -518,8 +626,9 @@ fn trial(
         seed,
     } = spec;
     let began = Instant::now();
+    let prepare = seeds.copy(engine, directory, |_, file| file.sync_all());
+    let directory = directory.path();
     let path = directory.join("db");
-    let prepare = seeds.copy(engine, &path);
     let seed_copy_ns = began.elapsed().as_nanos() as u64;
     if let Err(error) = prepare {
         return (
@@ -633,7 +742,7 @@ impl<W: Write> Recorder<'_, W> {
             .prefix("trial-")
             .tempdir_in(directory)?;
         let (seed_copy_ns, prewarm_ns, outcome) = trial(
-            run_dir.path(),
+            &run_dir,
             manifest,
             manifest_path,
             seeds,
