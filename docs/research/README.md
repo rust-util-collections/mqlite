@@ -7,6 +7,7 @@ The [system design](../design.md) describes supported behavior. The records belo
 | Which application contracts have passed? | [Functional acceptance matrix and test counts](functional-completion.md) |
 | What happened under commit faults, process termination and interrupted backup? | [Verification matrix by backend](release-verification.md#recovery-and-consistency-evidence) · [Native MMDB fault reproduction](native-mmdb-faults/README.md) |
 | Why is redb the default? | [Adopted storage decision](../decisions/0001-storage-engine.md) · [Original comparison of redb, MMDB and VSDB](storage-evaluation.md) |
+| Which Go SQL engine designs are worth testing in mqlite? | [Index lookups, group state, Top-N, row layout and commit timings](go-sql-engines.md) |
 | What changed after independent review? | [Design review and experiments](design-review.md) · [Engineering reference review](technical-reference-review.md) · [Implementation review log](implementation-review.md) |
 | Which measurements exist, and what do they establish? | [SQL and storage diagnostics](performance-diagnostics.md) · [Retained result files](results/) · [Formal release gate](../reference/performance-acceptance.md) |
 
