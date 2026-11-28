@@ -14,7 +14,7 @@ use crate::catalog::{CatalogView, ForeignKey, Index, Table};
 use crate::expr::Expr;
 use crate::sql::ParsedStatement;
 use crate::{Error, ErrorKind, Params, Result, sql};
-use expressions::{Binder, Projection, Scope, assignment, grouped};
+use expressions::{Binder, Projection, Scope, assignment, bind_group_output};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Source {
@@ -96,6 +96,8 @@ pub(crate) enum PhysicalPlan {
         statement: Select,
         access: Vec<Access>,
         sort: bool,
+        /// (source column, output slot) sorted by source column for one-pass decoding.
+        point_projection: Option<Box<[(usize, usize)]>>,
     },
     Explain(String),
 }
@@ -171,8 +173,24 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                 || statement.having.is_some();
             let single = statement.sources.len() == 1;
             let mut access = Vec::new();
-            let mut covered_inputs = statement.projection.iter().collect::<Vec<_>>();
-            covered_inputs.extend(statement.order.iter().map(|order| &order.expr));
+            let mut covered_inputs: Vec<&Expr> = if grouped {
+                // Final projections, HAVING and ORDER BY read the computed
+                // group key and totals. Only these expressions read source columns.
+                statement
+                    .group
+                    .iter()
+                    .chain(statement.aggregates.iter().filter_map(|agg| match agg {
+                        Aggregate::Count(expr) => expr.as_ref(),
+                        Aggregate::Sum(expr) => Some(expr),
+                    }))
+                    .collect()
+            } else {
+                statement
+                    .projection
+                    .iter()
+                    .chain(statement.order.iter().map(|o| &o.expr))
+                    .collect()
+            };
             covered_inputs.extend(statement.predicate.iter());
             for source in &statement.sources {
                 let (predicate, order) = if single {
@@ -193,15 +211,37 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                     predicate,
                     order,
                     &covered_inputs,
-                    single && !grouped,
+                    single,
                     !single,
                 ));
             }
             let sort = !statement.order.is_empty() && (grouped || !single || !access[0].ordered);
+            let point_projection = if single
+                && !grouped
+                && access[0].exact_predicate
+                && matches!(access[0].path, AccessPath::PrimaryPoint)
+            {
+                let fields: Option<Vec<_>> = statement
+                    .projection
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, expr)| match expr.kind {
+                        crate::expr::ExprKind::Column(column) => Some((column, slot)),
+                        _ => None,
+                    })
+                    .collect();
+                fields.map(|mut fields| {
+                    fields.sort_unstable();
+                    fields.into_boxed_slice()
+                })
+            } else {
+                None
+            };
             PhysicalPlan::Select {
                 statement,
                 access,
                 sort,
+                point_projection,
             }
         }
         BoundStatement::Explain(statement) => {
@@ -217,6 +257,7 @@ impl PhysicalPlan {
                 statement,
                 access,
                 sort,
+                ..
             } => {
                 let mut parts = Vec::new();
                 for (source, access) in statement.sources.iter().zip(access) {
@@ -234,7 +275,11 @@ impl PhysicalPlan {
                 if statement.predicate.is_some()
                     && !(access.len() == 1 && access[0].exact_predicate)
                 {
-                    parts.push("ResidualFilter".into());
+                    parts.push(if access.len() == 1 && access[0].index_residual {
+                        "ResidualFilter[index_before_fetch_if_read_only]".into()
+                    } else {
+                        "ResidualFilter".into()
+                    });
                 }
                 let grouped = !statement.aggregates.is_empty()
                     || !statement.group.is_empty()
@@ -246,7 +291,11 @@ impl PhysicalPlan {
                     parts.push("HavingFilter".into());
                 }
                 if *sort {
-                    parts.push("Sort".into());
+                    parts.push(if !grouped && statement.limit.is_some() {
+                        "Sort[bounded_if_finite_limit]".into()
+                    } else {
+                        "Sort".into()
+                    });
                 }
                 if statement.offset.is_some() {
                     parts.push("Offset".into());
@@ -411,7 +460,7 @@ fn bind_select(
     // GROUP BY positions and output aliases refer to the projected expressions.
     // Still bind an unqualified input column first when its name collides.
     binder.allow_aggregates(true);
-    let projection = binder.project(&select.projection)?;
+    let mut projection = binder.project(&select.projection)?;
     binder.allow_aggregates(false);
     let group = match &select.group_by {
         ast::GroupByExpr::Expressions(expressions, modifiers) if modifiers.is_empty() => {
@@ -423,7 +472,7 @@ fn bind_select(
         _ => return Err(Error::not_implemented("GROUP BY modifiers")),
     };
     binder.allow_aggregates(true);
-    let having = select
+    let mut having = select
         .having
         .as_ref()
         .map(|e| binder.predicate(e))
@@ -452,17 +501,12 @@ fn bind_select(
     let aggregates = binder.aggregates;
     if !aggregates.is_empty() || !group.is_empty() || having.is_some() {
         for expr in projection
-            .iter()
-            .map(|p| &p.expr)
-            .chain(order.iter().map(|o| &o.expr))
-            .chain(having.iter())
+            .iter_mut()
+            .map(|p| &mut p.expr)
+            .chain(order.iter_mut().map(|o| &mut o.expr))
+            .chain(having.iter_mut())
         {
-            if !grouped(expr, &group) {
-                return Err(Error::new(
-                    ErrorKind::Grouping,
-                    "column must appear in GROUP BY or an aggregate",
-                ));
-            }
+            bind_group_output(expr, &group)?;
         }
     }
     let empty = Scope::default();

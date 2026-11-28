@@ -710,3 +710,103 @@ fn prepared_lookup_cannot_reuse_private_catalog_bindings_across_savepoint_rollba
     assert_eq!(db.check_integrity()?.rows, 1);
     Ok(())
 }
+
+#[test]
+fn index_residual_fetches_only_qualifying_rows_in_a_read_snapshot() -> mqlite::Result<()> {
+    use mqlite::{ErrorKind, Mode};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("filter"), support::options())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY,b INTEGER, score INTEGER,note TEXT)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX by_b ON t(b)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES (1,7,10,'a'),(2,7,20,'b'),(3,7,30,'c'),(4,7,40,'d')",
+        &[],
+    )?;
+    let predicate = " FROM t WHERE b=$1 AND id%2=1 ORDER BY id DESC LIMIT 1 OFFSET 1";
+    let number = c.prepare(&format!("SELECT score{predicate}"))?;
+    let text = c.prepare(&format!("SELECT note{predicate}"))?;
+    let plan = c
+        .query_optional(
+            format!("EXPLAIN SELECT note{predicate}").as_str(),
+            &[ValueRef::Integer(7)],
+        )?
+        .unwrap();
+    assert!(
+        matches!(plan.get(0), Some(ValueRef::Text(s)) if s.contains("ResidualFilter[index_before_fetch_if_read_only]"))
+    );
+    let args = &[ValueRef::Integer(7)];
+    let mut old = c.transaction(Mode::ReadOnly)?;
+    let mut writer = db.connect()?;
+    writer.execute("UPDATE t SET score=11,note='new' WHERE id=1", &[])?;
+    for (stmt, expected) in [
+        (&number, Value::Integer(10)),
+        (&text, Value::Text("a".into())),
+    ] {
+        let row = old.query_optional(stmt, args)?.unwrap();
+        assert_eq!(row.values(), &[expected]);
+        let stats = old.last_statement_stats();
+        assert_eq!((stats.index_visits, stats.row_gets), (4, 2));
+    }
+    assert!(old.query_optional(&text, &[ValueRef::Null])?.is_none());
+    old.commit()?;
+    let err = all(
+        &mut c,
+        "SELECT note FROM t WHERE b=7 AND 1/(id-2)>0 ORDER BY id",
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::DivisionByZero);
+    let mut tx = c.transaction(Mode::ReadWrite)?;
+    let row = tx.query_optional(&text, args)?.unwrap();
+    assert_eq!(row.get(0), Some(ValueRef::Text("new")));
+    let stats = tx.last_statement_stats();
+    assert_eq!((stats.index_visits, stats.row_gets), (4, 4));
+    tx.rollback()
+}
+
+#[test]
+fn finite_sort_matches_full_order_and_checks_discarded_projections() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("sort"), support::options())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY,n INTEGER)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES(1,NULL),(2,4),(3,2),(4,NULL),(5,2),(6,7)",
+        &[],
+    )?;
+    for order in ["n DESC NULLS FIRST,id", "n ASC NULLS LAST,id DESC"] {
+        let full = format!("SELECT id,n FROM t ORDER BY {order}");
+        let expected = all(&mut c, &full, &[])?;
+        for (limit, offset) in [(0, 0), (3, 2), (1, 5), (7, 0), (2, 100)] {
+            let rows = all(
+                &mut c,
+                &format!("{full} LIMIT $1 OFFSET $2"),
+                &[ValueRef::Integer(limit), ValueRef::Integer(offset)],
+            )?;
+            assert_eq!(
+                rows,
+                expected
+                    .iter()
+                    .skip(offset as usize)
+                    .take(limit as usize)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    assert_eq!(
+        all(&mut c, "SELECT 1/(id-6) FROM t ORDER BY n LIMIT 1", &[])
+            .unwrap_err()
+            .kind(),
+        mqlite::ErrorKind::DivisionByZero
+    );
+    let row = c
+        .query_optional("SELECT n,id,n FROM t WHERE id=1", &[])?
+        .unwrap();
+    assert_eq!(row.values(), &[Value::Null, Value::Integer(1), Value::Null]);
+    Ok(())
+}

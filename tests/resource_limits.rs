@@ -25,8 +25,15 @@ fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes(
         }
         Ok(())
     })?;
+    {
+        let mut top = connection.query("SELECT id,note FROM t ORDER BY score DESC LIMIT 3", &[])?;
+        for id in [64, 63, 62] {
+            assert_eq!(top.next()?.unwrap().get(0), Some(ValueRef::Integer(id)));
+        }
+        assert!(top.next()?.is_none());
+    }
     for sql in [
-        "SELECT id,note FROM t ORDER BY score DESC LIMIT 3",
+        "SELECT id,note FROM t ORDER BY score DESC LIMIT 10",
         "SELECT score,COUNT(*) FROM t GROUP BY score",
     ] {
         assert_eq!(
@@ -103,5 +110,57 @@ fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes(
     );
     writer.commit()?;
     assert_eq!(db.check_integrity()?.rows, 64);
+    Ok(())
+}
+
+#[test]
+fn grouped_output_keeps_key_and_totals_under_a_small_budget() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = support::options();
+    opts.statement_memory_limit = 16 * 1024;
+    let db = Database::create_new(&dir.path().join("groups"), opts)?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER, note TEXT)",
+        &[],
+    )?;
+    let insert = c.prepare("INSERT INTO t VALUES($1,$2,$3)")?;
+    let text = "w".repeat(4096);
+    c.with_transaction(Mode::ReadWrite, |tx| {
+        for id in 0..64 {
+            tx.execute(
+                &insert,
+                &[
+                    ValueRef::Integer(id),
+                    ValueRef::Integer(id % 8),
+                    ValueRef::Text(&text),
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+    for indexed in [false, true] {
+        if indexed {
+            c.execute("CREATE INDEX by_k ON t(k)", &[])?;
+        }
+        let mut rows = c.query(
+            "SELECT (k+1)*2, COUNT(*) FROM t GROUP BY k+1 HAVING k+1>2 ORDER BY k+1 DESC",
+            &[],
+        )?;
+        for n in (3..=8).rev() {
+            let row = rows.next()?.unwrap();
+            assert_eq!(row.get(0), Some(ValueRef::Integer(n * 2)));
+            assert_eq!(row.get(1), Some(ValueRef::BigInt(8)));
+        }
+        assert!(rows.next()?.is_none());
+        let stats = rows.stats();
+        assert_eq!(
+            (stats.index_visits, stats.row_visits),
+            if indexed { (64, 0) } else { (0, 64) }
+        );
+    }
+    // An aggregate argument that needs the base row cannot use this covering index.
+    let row = c.query_optional("SELECT COUNT(note) FROM t", &[])?.unwrap();
+    assert_eq!(row.get(0), Some(ValueRef::BigInt(64)));
     Ok(())
 }

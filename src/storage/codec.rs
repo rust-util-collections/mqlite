@@ -222,10 +222,10 @@ pub(crate) fn decode_row_into(
 pub(crate) fn project_fields(
     bytes: &[u8],
     types: &[SqlType],
-    columns: impl ExactSizeIterator<Item = usize> + Clone,
+    mut projection: &[(usize, usize)],
 ) -> Result<crate::types::Fields> {
     use crate::types::{Field, Fields};
-    let mut fields = Fields::new(columns.len());
+    let mut fields = Fields::new(projection.len());
     let mut input = bytes;
     if take(&mut input, 4)? != ROW_VERSION.to_be_bytes() {
         return Err(corrupt());
@@ -256,13 +256,15 @@ pub(crate) fn project_fields(
                 }
             }
         };
-        for (position, projected) in columns.clone().enumerate() {
-            if projected == column {
-                fields.as_mut_slice()[position] = field;
+        while let Some((&(source, slot), rest)) = projection.split_first() {
+            if source != column {
+                break;
             }
+            fields.as_mut_slice()[slot] = field;
+            projection = rest;
         }
     }
-    if !input.is_empty() || columns.into_iter().any(|column| column >= types.len()) {
+    if !input.is_empty() || !projection.is_empty() {
         return Err(corrupt());
     }
     Ok(fields)

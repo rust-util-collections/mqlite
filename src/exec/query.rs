@@ -1,11 +1,15 @@
 //! Streaming input rows, nested loops, grouping, sorting and projection.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap},
+    sync::Arc,
+};
 
 use super::scan::SourceScan;
 use super::{StatementStats, budget, row_size};
 use crate::expr::compare;
-use crate::plan::{Access, Aggregate, PhysicalPlan, Select};
+use crate::plan::{Access, Aggregate, Order, PhysicalPlan, Select};
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
@@ -164,18 +168,8 @@ impl InputRows {
                     stats,
                 )?)
             };
-            while scan.next_into(
-                txn,
-                &source.table,
-                access,
-                txn.statement_limit(),
-                stats,
-                &mut self.row,
-            )? {
-                budget(row_size(&self.row)?, txn.statement_limit())?;
-                if access.exact_predicate || matches_predicate(select, &self.row, params)? {
-                    return Ok(Some(&self.row));
-                }
+            if scan.next_matching(txn, select, access, params, stats, &mut self.row)? {
+                return Ok(Some(&self.row));
             }
             self.done = true;
             self.single = None;
@@ -227,7 +221,11 @@ impl InputRows {
     }
 }
 
-fn matches_predicate(select: &Select, row: &[Value], params: Params<'_>) -> Result<bool> {
+pub(super) fn matches_predicate(
+    select: &Select,
+    row: &[Value],
+    params: Params<'_>,
+) -> Result<bool> {
     select.predicate.as_ref().map_or(Ok(true), |predicate| {
         Ok(predicate.eval(row, params, &[])?.truth()? == Some(true))
     })
@@ -302,13 +300,138 @@ fn output_size(row: &OutputRow) -> Result<usize> {
         .saturating_add(size_of::<OutputRow>()))
 }
 
+fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
+    for ((a, b), term) in a.order.iter().zip(&b.order).zip(terms) {
+        let cmp = compare(a, b);
+        let reverse = if *a == Value::Null || *b == Value::Null {
+            term.nulls_first
+        } else {
+            !term.ascending
+        };
+        if !cmp.is_eq() {
+            return if reverse { cmp.reverse() } else { cmp };
+        }
+    }
+    Ordering::Equal
+}
+
+struct RankedRow<'a> {
+    row: OutputRow,
+    terms: &'a [Order],
+    ordinal: usize,
+}
+
+impl Ord for RankedRow<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_order(&self.row, &other.row, self.terms)
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+}
+
+impl PartialOrd for RankedRow<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedRow<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for RankedRow<'_> {}
+
+/// Retain the best OFFSET + LIMIT rows. Even discarded rows must evaluate all
+/// expressions, so projection and sort errors remain observable.
+fn top_n(
+    select: &Select,
+    access: &[Access],
+    txn: &TxnView,
+    params: Params<'_>,
+    keep: usize,
+    offset: usize,
+    stats: &mut StatementStats,
+) -> Result<Vec<Vec<Value>>> {
+    let mut heap: BinaryHeap<RankedRow<'_>> = BinaryHeap::new();
+    let mut input = InputRows::default();
+    let mut retained = 0usize;
+    let mut ordinal = 0usize;
+    let slot = size_of::<RankedRow>();
+    let cap = txn.statement_limit();
+    while let Some(values) = input.next(select, access, txn, params, stats)? {
+        let working = row_size(values)?;
+        let row = output_row(select, values, params, &[], true)?;
+        let payload = output_size(&row)? - size_of::<OutputRow>();
+        let candidate = RankedRow {
+            row,
+            terms: &select.order,
+            ordinal,
+        };
+        ordinal += 1;
+        let live = retained
+            .saturating_add(working)
+            .saturating_add(payload)
+            .saturating_add(slot);
+        budget(
+            live.saturating_add(heap.capacity().saturating_mul(slot)),
+            cap,
+        )?;
+        if heap.len() == keep {
+            let mut worst = heap.peek_mut().unwrap();
+            if candidate < *worst {
+                retained -= output_size(&worst.row)? - size_of::<OutputRow>();
+                *worst = candidate;
+                retained += payload;
+            }
+        } else {
+            if heap.len() == heap.capacity() {
+                // Reserve geometrically, bounded by the actual inputs, K and free bytes.
+                let capacity = heap
+                    .len()
+                    .saturating_mul(2)
+                    .max(1)
+                    .min(keep)
+                    .min((cap - live) / slot);
+                if capacity <= heap.len() {
+                    return Err(Error::new(
+                        ErrorKind::ResourceLimit,
+                        "statement memory budget exceeded",
+                    ));
+                }
+                heap.reserve_exact(capacity - heap.len());
+            }
+            heap.push(candidate);
+            retained += payload;
+        }
+    }
+    drop(input);
+    // The sorted heap and the vector of result-row headers can coexist
+    // while ownership of the projected values is transferred.
+    budget(
+        retained
+            .saturating_add(heap.capacity().saturating_mul(slot))
+            .saturating_add(
+                heap.len()
+                    .saturating_sub(offset)
+                    .saturating_mul(size_of::<Vec<Value>>()),
+            ),
+        cap,
+    )?;
+    Ok(heap
+        .into_sorted_vec()
+        .into_iter()
+        .skip(offset)
+        .map(|entry| entry.row.values)
+        .collect())
+}
+
 struct Group {
-    sample: Vec<Value>,
     totals: Vec<Value>,
 }
 
 impl Group {
-    fn new(select: &Select, row: &[Value]) -> Self {
+    fn new(select: &Select) -> Self {
         let totals = select
             .aggregates
             .iter()
@@ -317,10 +440,7 @@ impl Group {
                 Aggregate::Sum(_) => Value::Null,
             })
             .collect();
-        Self {
-            sample: row.to_vec(),
-            totals,
-        }
+        Self { totals }
     }
 
     fn add(&mut self, select: &Select, row: &[Value], params: Params<'_>) -> Result<()> {
@@ -374,12 +494,17 @@ pub(super) fn materialize(
     let mut used = 0usize;
     let grouped =
         !select.group.is_empty() || !select.aggregates.is_empty() || select.having.is_some();
+    if sort
+        && !grouped
+        && let Some(keep) = limit.and_then(|n| n.checked_add(offset))
+        && keep <= cap / size_of::<RankedRow>()
+    {
+        return top_n(select, access, txn, params, keep, offset, stats);
+    }
     if grouped {
         let mut groups: HashMap<Vec<Value>, Group> = HashMap::new();
         if select.group.is_empty() {
-            let empty_row =
-                vec![Value::Null; select.sources.iter().map(|s| s.table.columns.len()).sum()];
-            let group = Group::new(select, &empty_row);
+            let group = Group::new(select);
             used = group_cost(&[], &group)?;
             budget(used, cap)?;
             groups.insert(Vec::new(), group);
@@ -394,7 +519,7 @@ pub(super) fn materialize(
             let group = match groups.entry(key) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let group = Group::new(select, row);
+                    let group = Group::new(select);
                     used = used.saturating_add(group_cost(entry.key(), &group)?);
                     budget(used, cap)?;
                     entry.insert(group)
@@ -403,13 +528,13 @@ pub(super) fn materialize(
             group.add(select, row, params)?;
         }
         drop(input);
-        for (_, group) in groups {
+        for (key, group) in groups {
             if let Some(having) = &select.having
-                && having.eval(&group.sample, params, &group.totals)?.truth()? != Some(true)
+                && having.eval(&key, params, &group.totals)?.truth()? != Some(true)
             {
                 continue;
             }
-            let row = output_row(select, &group.sample, params, &group.totals, sort)?;
+            let row = output_row(select, &key, params, &group.totals, sort)?;
             used = used.saturating_add(output_size(&row)?);
             budget(used, cap)?;
             rows.push(row);
@@ -423,22 +548,7 @@ pub(super) fn materialize(
         }
     }
     if sort {
-        rows.sort_unstable_by(|a, b| {
-            for ((a, b), order) in a.order.iter().zip(&b.order).zip(&select.order) {
-                let mut cmp = compare(a, b);
-                if *a == Value::Null || *b == Value::Null {
-                    if order.nulls_first {
-                        cmp = cmp.reverse();
-                    }
-                } else if !order.ascending {
-                    cmp = cmp.reverse();
-                }
-                if !cmp.is_eq() {
-                    return cmp;
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
+        rows.sort_unstable_by(|a, b| compare_order(a, b, &select.order));
     }
     Ok(rows
         .into_iter()
@@ -450,7 +560,6 @@ pub(super) fn materialize(
 
 fn group_cost(key: &[Value], group: &Group) -> Result<usize> {
     Ok(row_size(key)?
-        .saturating_add(row_size(&group.sample)?)
         .saturating_add(row_size(&group.totals)?)
         .saturating_add(size_of::<Group>() * 2))
 }
@@ -493,31 +602,25 @@ pub(super) fn short_range(
         .flatten();
     // The plan guarantees the native scan order, while the residual determines
     // whether a candidate contributes to LIMIT.
-    super::scan::visit_range(
-        txn,
-        &select.sources[0].table,
-        access,
-        params,
-        stats,
-        physical_limit,
-        |row| {
-            if !access.exact_predicate && !matches_predicate(select, row, params)? {
-                return Ok(true);
-            }
-            if offset > 0 {
-                offset -= 1;
-                return Ok(true);
-            }
-            budget(
-                row_size(row)?,
-                txn.statement_limit().saturating_sub(max_bytes),
-            )?;
-            for expr in &select.projection {
-                output.push(expr.eval(row, params, &[])?);
-            }
-            produced += 1;
-            Ok(produced < limit)
-        },
-    )?;
+    super::scan::visit_range(txn, select, access, params, stats, physical_limit, |row| {
+        if !(access.exact_predicate || (access.index_residual && txn.is_read_only()))
+            && !matches_predicate(select, row, params)?
+        {
+            return Ok(true);
+        }
+        if offset > 0 {
+            offset -= 1;
+            return Ok(true);
+        }
+        budget(
+            row_size(row)?,
+            txn.statement_limit().saturating_sub(max_bytes),
+        )?;
+        for expr in &select.projection {
+            output.push(expr.eval(row, params, &[])?);
+        }
+        produced += 1;
+        Ok(produced < limit)
+    })?;
     Ok(Some(output))
 }

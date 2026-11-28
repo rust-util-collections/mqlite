@@ -33,6 +33,7 @@ pub(crate) struct Access {
     pub(crate) reverse: bool,
     pub(crate) covered: bool,
     pub(crate) exact_predicate: bool,
+    pub(crate) index_residual: bool,
     equality: Vec<Equality>,
     intervals: Vec<Interval>,
     columns: Vec<usize>,
@@ -296,6 +297,12 @@ pub(super) fn choose(
                     reverse: ordering.unwrap_or(false),
                     covered,
                     exact_predicate,
+                    index_residual: allow_cover
+                        && !covered
+                        && !exact_predicate
+                        && !index.primary
+                        && !unique
+                        && predicate.is_some_and(|expr| expr.covered(&coverage)),
                     columns,
                     equality,
                     intervals,

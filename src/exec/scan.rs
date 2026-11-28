@@ -2,7 +2,7 @@
 
 use super::StatementStats;
 use crate::catalog::{Index, Table};
-use crate::plan::{Access, AccessPath, KeyRange};
+use crate::plan::{Access, AccessPath, KeyRange, Select};
 use crate::storage::{
     PhysicalTable, RangeCursor,
     codec::{KeyBytes, decode_row, decode_row_into, push_key, read_key},
@@ -178,6 +178,44 @@ impl SourceScan {
             .then_some(row))
     }
 
+    /// Consume a single-source SELECT, preserving the transaction's read dependencies
+    /// on the ordinary path for a read-write transaction.
+    pub(super) fn next_matching(
+        &mut self,
+        txn: &TxnView,
+        select: &Select,
+        access: &Access,
+        params: Params<'_>,
+        stats: &mut StatementStats,
+        row: &mut Vec<Value>,
+    ) -> Result<bool> {
+        let table = &select.sources[0].table;
+        let limit = txn.statement_limit();
+        if access.index_residual && txn.is_read_only() {
+            let State::Range(range) = &mut self.state else {
+                // NULL bounds can make a planned index range empty.
+                debug_assert!(matches!(self.state, State::Empty));
+                return Ok(false);
+            };
+            while let Some(accepted) = range.next(txn.native()?, limit, |key, _| {
+                filtered_index_row(txn, select, access, params, key, stats, row)
+            })? {
+                if accepted {
+                    super::budget(super::row_size(row)?, limit)?;
+                    return Ok(true);
+                }
+            }
+        } else {
+            while self.next_into(txn, table, access, limit, stats, row)? {
+                super::budget(super::row_size(row)?, limit)?;
+                if access.exact_predicate || super::query::matches_predicate(select, row, params)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn next_into(
         &mut self,
         txn: &TxnView,
@@ -274,11 +312,36 @@ fn fetch_primary(
     Ok(())
 }
 
+/// Evaluate the entire residual on columns present in the index key. Only a
+/// qualifying candidate needs its base row for projection or sorting.
+fn filtered_index_row(
+    txn: &TxnView,
+    select: &Select,
+    access: &Access,
+    params: Params<'_>,
+    key: &[u8],
+    stats: &mut StatementStats,
+    row: &mut Vec<Value>,
+) -> Result<bool> {
+    let AccessPath::IndexRange(index) = &access.path else {
+        unreachable!()
+    };
+    let table = &select.sources[0].table;
+    stats.index_visits += 1;
+    let primary = decode_index_into(table, index, key, None, row)?;
+    super::budget(super::row_size(row)?, txn.statement_limit())?;
+    if !super::query::matches_predicate(select, row, params)? {
+        return Ok(false);
+    }
+    fetch_primary(txn, table, primary, row, stats)?;
+    Ok(true)
+}
+
 /// A scoped native scan amortizes cursor setup and avoids detached guard
 /// references when the plan can consume a bounded range in one call.
 pub(super) fn visit_range(
     txn: &TxnView,
-    table: &Table,
+    select: &Select,
     access: &Access,
     params: Params<'_>,
     stats: &mut StatementStats,
@@ -286,6 +349,7 @@ pub(super) fn visit_range(
     mut visit: impl FnMut(&[Value]) -> Result<bool>,
 ) -> Result<()> {
     use std::ops::Bound;
+    let table = &select.sources[0].table;
     let range = access.range(table, &[], params)?;
     let KeyRange::Range { lower, upper } = range else {
         if matches!(range, KeyRange::Empty) {
@@ -309,6 +373,15 @@ pub(super) fn visit_range(
         }
         AccessPath::IndexRange(index) => {
             stats.index_scans += 1;
+            if access.index_residual && txn.is_read_only() {
+                return txn.visit(PhysicalTable::Indexes, bounds, access.reverse, |key, _| {
+                    if filtered_index_row(txn, select, access, params, key, stats, &mut row)? {
+                        visit(&row)
+                    } else {
+                        Ok(true)
+                    }
+                });
+            }
             let read = |key: &[u8], _: &[u8]| {
                 stats.index_visits += 1;
                 let primary = decode_index_into(table, index, key, None, &mut row)?;

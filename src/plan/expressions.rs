@@ -451,17 +451,26 @@ fn binary_type(
     )
 }
 
-pub(super) fn grouped(expr: &Expr, group: &[Expr]) -> bool {
-    if group.contains(expr) {
-        return true;
+/// After aggregation, column positions address the group key. Aggregate
+/// arguments and GROUP BY expressions themselves still address the input row.
+pub(super) fn bind_group_output(expr: &mut Expr, group: &[Expr]) -> Result<()> {
+    if let Some(position) = group.iter().position(|key| key == expr) {
+        expr.kind = ExprKind::Column(position);
+        return Ok(());
     }
-    match &expr.kind {
-        ExprKind::Column(_) => false,
+    match &mut expr.kind {
+        ExprKind::Column(_) => Err(Error::new(
+            ErrorKind::Grouping,
+            "column must appear in GROUP BY or an aggregate",
+        )),
         ExprKind::Unary(_, child) | ExprKind::Cast(child, _) | ExprKind::Is(_, _, child) => {
-            grouped(child, group)
+            bind_group_output(child, group)
         }
-        ExprKind::Binary(_, left, right) => grouped(left, group) && grouped(right, group),
-        _ => true,
+        ExprKind::Binary(_, left, right) => {
+            bind_group_output(left, group)?;
+            bind_group_output(right, group)
+        }
+        _ => Ok(()),
     }
 }
 

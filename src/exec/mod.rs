@@ -68,6 +68,7 @@ pub(crate) fn query(
             statement,
             access,
             sort,
+            point_projection,
         } => {
             let (offset, limit) = query::limits(statement, params)?;
             if *sort
@@ -93,14 +94,17 @@ pub(crate) fn query(
                 )
             {
                 if txn.is_read_only()
-                    && matches!(access[0].path, crate::plan::AccessPath::PrimaryPoint)
-                    && access[0].exact_predicate
-                    && statement
-                        .projection
-                        .iter()
-                        .all(|expr| matches!(expr.kind, crate::expr::ExprKind::Column(_)))
+                    && let Some(fields) = point_projection
                 {
-                    return encoded_point(statement, &access[0], txn, params, offset, limit);
+                    return encoded_point(
+                        &statement.sources[0].table,
+                        &access[0],
+                        fields,
+                        txn,
+                        params,
+                        offset,
+                        limit,
+                    );
                 }
                 let mut stats = StatementStats::default();
                 let row = query::single_point(
@@ -153,14 +157,14 @@ pub(crate) fn query(
 }
 
 fn encoded_point(
-    select: &crate::plan::Select,
+    table: &crate::catalog::Table,
     access: &crate::plan::Access,
+    projection: &[(usize, usize)],
     txn: &TxnView,
     params: Params<'_>,
     offset: usize,
     limit: Option<usize>,
 ) -> Result<Cursor> {
-    let table = &select.sources[0].table;
     let mut stats = StatementStats::default();
     let value = if offset == 0
         && limit != Some(0)
@@ -174,21 +178,17 @@ fn encoded_point(
             .map(|bytes| {
                 budget(
                     bytes.as_slice().len().saturating_add(
-                        select
-                            .projection
+                        projection
                             .len()
                             .saturating_mul(size_of::<crate::types::Field>()),
                     ),
                     txn.statement_limit(),
                 )?;
-                let columns = select.projection.iter().map(|expr| {
-                    let crate::expr::ExprKind::Column(index) = expr.kind else {
-                        unreachable!()
-                    };
-                    index
-                });
-                let fields =
-                    crate::storage::codec::project_fields(bytes.as_slice(), &table.types, columns)?;
+                let fields = crate::storage::codec::project_fields(
+                    bytes.as_slice(),
+                    &table.types,
+                    projection,
+                )?;
                 Ok((bytes, fields))
             })
             .transpose()?

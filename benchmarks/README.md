@@ -78,6 +78,10 @@ python3 benchmarks/score.py "$scratch/release-results" "$scratch/calibration-res
 
 New datasets use the `mqlite-oltp-dataset-v1` hash prefix. Archived samples use the current engine label and the dataset digests recorded by their producing revisions. The [one-scenario fixture](../docs/research/results/calibration-smoke/) exercises the calibration audit. Formal scoring requires the complete matrix.
 
+## Query operators
+
+For a focused before/after check of point projection, filtered index scans, grouping and bounded sorting, use the [query operator diagnostic](../docs/research/query-operator-performance.md). It runs through the public SQL API on one selected backend and checks every result.
+
 ## Native storage diagnosis
 
 ```sh
