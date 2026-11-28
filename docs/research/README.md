@@ -9,7 +9,7 @@ M0–M2 functional acceptance is complete and is recorded in the [functional acc
 | Where is the M3 release measurement and recovery evidence? | [M3 run record](m3-acceptance.md) · [VM power-loss trials](m3-vm-recovery/README.md) |
 | Which application contracts have passed? | [Functional acceptance matrix](functional-completion.md) |
 | What happened under commit faults, process termination and interrupted backup? | [MMDB verification matrix](release-verification.md#recovery-and-consistency-evidence) · [Native MMDB fault reproduction](native-mmdb-faults/README.md) |
-| Why MMDB, and what could improve the integration? | [Storage decision](../decisions/0001-storage-engine.md) · [Durable write tracing](../proposals/mmdb-durable-write-report.md) · [Cold SST point reads](../proposals/mmdb-cold-point-read.md) · [Native storage research](storage-evaluation.md) |
+| Why MMDB, and what could improve execution and storage? | [Storage decision](../decisions/0001-storage-engine.md) · [Execution structures](../proposals/execution-structures.md) · [Durable write tracing](../proposals/mmdb-durable-write-report.md) · [Cold SST point reads](../proposals/mmdb-cold-point-read.md) · [Native storage research](storage-evaluation.md) |
 | What did the Go SQL survey propose, and what was adopted? | [Historical survey](go-sql-engines.md) · [Operator measurements](query-operator-performance.md) |
 | What did the SQL operator optimizations change in measured workloads? | [Paired before/after results and SQLite/Turso diagnostics](query-operator-performance.md) |
 | What changed after independent review? | [Design review and experiments](design-review.md) · [Engineering reference review](technical-reference-review.md) · [Implementation review log](implementation-review.md) |
