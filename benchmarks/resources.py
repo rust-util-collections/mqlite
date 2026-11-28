@@ -40,10 +40,10 @@ class Resources:
             "close_ns": record.get("close_ns"),
         })
         writer = sample.get("writer_metrics")
-        if key[-1] != "mqldb":
+        if key[-1] != "mqlite":
             return
         if not isinstance(writer, dict) or not writer:
-            raise ValueError(f"missing mqldb writer timing evidence in {key}")
+            raise ValueError(f"missing mqlite writer timing evidence in {key}")
         for field, count_field in (
             ("admitted_wait_histogram", "admitted"),
             ("rejected_wait_histogram", "rejected"),

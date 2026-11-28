@@ -2,7 +2,7 @@
 
 #![cfg(feature = "mmdb-prototype")]
 
-use mqldb::{Backend, Database, DatabaseOptions, ErrorKind, Mode, Result, Value};
+use mqlite::{Backend, Database, DatabaseOptions, ErrorKind, Mode, Result, Value};
 
 fn options() -> DatabaseOptions {
     let mut options = DatabaseOptions::default();
@@ -91,7 +91,7 @@ fn stale_read_modify_write_is_aborted_instead_of_losing_an_increment() -> Result
 
 #[test]
 fn memoized_points_and_bounded_ranges_respect_commits_and_old_snapshots() -> Result<()> {
-    use mqldb::ValueRef;
+    use mqlite::ValueRef;
     let (_dir, db) = database();
     let mut writer = db.connect()?;
     let mut reader = db.connect()?;
@@ -108,7 +108,7 @@ fn memoized_points_and_bounded_ranges_respect_commits_and_old_snapshots() -> Res
     let forward =
         reader.prepare("SELECT id FROM t WHERE bucket=$1 ORDER BY id LIMIT 2 OFFSET 1")?;
     let reverse = reader.prepare("SELECT id FROM t WHERE bucket=$1 ORDER BY id DESC LIMIT 2")?;
-    let range = |rows: &mut mqldb::Rows<'_>| -> Result<Vec<i32>> {
+    let range = |rows: &mut mqlite::Rows<'_>| -> Result<Vec<i32>> {
         let mut ids = Vec::new();
         while let Some(row) = rows.next()? {
             let Some(ValueRef::Integer(id)) = row.get(0) else {
@@ -287,7 +287,7 @@ fn disjoint_writers_can_commit_together_and_preserve_old_snapshots() -> Result<(
                 let mut tx = c.transaction(Mode::ReadWrite)?;
                 tx.execute(
                     "UPDATE t SET n=n+1 WHERE id=$1",
-                    &[mqldb::ValueRef::Integer(id)],
+                    &[mqlite::ValueRef::Integer(id)],
                 )?;
                 barrier.wait();
                 tx.commit()
@@ -418,8 +418,8 @@ fn reverse_and_forward_overlay_scans_cross_multiple_pages_without_duplicates() -
             tx.execute(
                 &insert,
                 &[
-                    mqldb::ValueRef::Integer(id),
-                    mqldb::ValueRef::Integer(id % 2),
+                    mqlite::ValueRef::Integer(id),
+                    mqlite::ValueRef::Integer(id % 2),
                 ],
             )?;
         }
@@ -504,7 +504,7 @@ fn closed_directory_backup_restores_verified_data_and_reopens_source()
     let duplicate = db.backup(&backup).unwrap_err();
     assert_eq!(
         duplicate.publication,
-        mqldb::BackupPublication::NotPublished
+        mqlite::BackupPublication::NotPublished
     );
     assert!(duplicate.source_available);
     {

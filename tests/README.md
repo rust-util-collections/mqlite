@@ -19,14 +19,14 @@ Run `cargo test --locked` for unit, integration and rustdoc tests.
 | MMDB prototype | [mmdb_prototype.rs](mmdb_prototype.rs) exercises overlapping writers, conflicts, range overlays, schema and foreign-key races, snapshots, reopen and directory backup. |
 | Recovery and backup | [recovery.rs](recovery.rs) reconciles external receipts after terminating the writer. [backup.rs](backup.rs) verifies cold copy, work-copy verification, publication and source availability. |
 | Writer and DDL activity | [transactions.rs](transactions.rs) exercises the public FIFO queue and [storage_stats.rs](storage_stats.rs) checks separate DDL writer hold/commit observations. [storage tests](../src/storage/tests.rs) verify single invocation of a public closure during an actual native commit synchronization failure. |
-| Format compatibility | [format_compatibility.rs](format_compatibility.rs) opens a checked, [archived physical redb image](fixtures/README.md) from a previous revision, verifies typed results, restores a backup, and commits new data. |
+| Format compatibility | [format_compatibility.rs](format_compatibility.rs) opens a checked, [archived physical redb image](fixtures/README.md) with the mqlite v1 identity marker, verifies typed results, restores a backup, and commits new data. |
 | Logical transfer | [logical_migration.rs](logical_migration.rs) verifies exact deterministic exports, fresh offline targets, index reconstruction, constraint/allocator preservation, rejection of damaged streams and transfer between both native formats. |
 | API borrowing | [borrow_contracts.md](borrow_contracts.md) includes a compiling example and three deliberate borrow-check failures. |
 
 To compare with PostgreSQL 18, install or build PostgreSQL 18 including `initdb`, `pg_ctl` and `psql`. The test creates an isolated cluster with C collation and a Unix socket:
 
 ```sh
-MQLDB_PG18_BIN=/path/to/postgresql18/bin cargo test --locked --test postgres18 -- --ignored
+MQLITE_PG18_BIN=/path/to/postgresql18/bin cargo test --locked --test postgres18 -- --ignored
 ```
 
 See [postgres18.rs](postgres18.rs) for the exact shared syntax and expected error states. The native research probes and Python savepoint reference model in [docs/research](../docs/research/design-review.md) are independent evidence. The [implementation review record](../docs/research/implementation-review.md) describes the actual CLI reviews and their dispositions.
@@ -35,8 +35,8 @@ Run the same frontend, constraint, savepoint, backup, process recovery and Postg
 
 ```sh
 cargo test --locked --features mmdb-prototype
-MQLDB_TEST_BACKEND=mmdb cargo test --locked --features mmdb-prototype
-MQLDB_TEST_BACKEND=mmdb MQLDB_PG18_BIN=/path/to/postgresql18/bin \
+MQLITE_TEST_BACKEND=mmdb cargo test --locked --features mmdb-prototype
+MQLITE_TEST_BACKEND=mmdb MQLITE_PG18_BIN=/path/to/postgresql18/bin \
   cargo test --locked --features mmdb-prototype --test postgres18 -- --ignored
 ```
 

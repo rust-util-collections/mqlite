@@ -383,7 +383,7 @@ fn validate(native: &redb::Database) -> Result<()> {
     {
         return Err(Error::new(
             ErrorKind::InvalidDatabase,
-            "missing mqldb file marker",
+            "missing mqlite file marker",
         ));
     }
     let version = meta
@@ -393,7 +393,7 @@ fn validate(native: &redb::Database) -> Result<()> {
     if version.value() != layout::FORMAT_VERSION.to_be_bytes() {
         return Err(Error::new(
             ErrorKind::UnsupportedFormat,
-            "unsupported mqldb logical format",
+            "unsupported mqlite logical format",
         ));
     }
     let features = meta
@@ -403,7 +403,7 @@ fn validate(native: &redb::Database) -> Result<()> {
     if features.value() != 0_u64.to_be_bytes() {
         return Err(Error::new(
             ErrorKind::UnsupportedFormat,
-            "unsupported mqldb feature flags",
+            "unsupported mqlite feature flags",
         ));
     }
     for key in [layout::NEXT_OBJECT_ID, layout::CATALOG_VERSION] {

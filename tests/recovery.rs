@@ -2,7 +2,7 @@
 
 mod support;
 
-use mqldb::{Database, Value};
+use mqlite::{Database, Value};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHILD_PATH: &str = "MQLDB_RECOVERY_TEST_PATH";
-const CHILD_MODE: &str = "MQLDB_RECOVERY_TEST_MODE";
+const CHILD_PATH: &str = "MQLITE_RECOVERY_TEST_PATH";
+const CHILD_MODE: &str = "MQLITE_RECOVERY_TEST_MODE";
 
 #[test]
 fn recovery_worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -31,7 +31,7 @@ fn recovery_worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
         "CREATE TABLE claim(id INTEGER PRIMARY KEY, task_id INTEGER REFERENCES task(id))",
         &[],
     )?;
-    conn.with_transaction(mqldb::Mode::ReadWrite, |tx| {
+    conn.with_transaction(mqlite::Mode::ReadWrite, |tx| {
         tx.execute("INSERT INTO task VALUES (1,'committed')", &[])?;
         tx.execute("INSERT INTO claim VALUES (100,1)", &[])?;
         Ok(())
@@ -45,7 +45,7 @@ fn recovery_worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
     drop(receipt);
 
     if std::env::var_os(CHILD_MODE).as_deref() == Some(std::ffi::OsStr::new("before-commit")) {
-        let mut tx = conn.transaction(mqldb::Mode::ReadWrite)?;
+        let mut tx = conn.transaction(mqlite::Mode::ReadWrite)?;
         tx.execute("UPDATE task SET state='unfinished' WHERE id=1", &[])?;
         tx.execute("INSERT INTO claim VALUES (101,1)", &[])?;
         tx.execute("CREATE TABLE unfinished(id INTEGER PRIMARY KEY)", &[])?;
@@ -56,7 +56,7 @@ fn recovery_worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
             thread::park();
         }
     }
-    conn.with_transaction(mqldb::Mode::ReadWrite, |tx| {
+    conn.with_transaction(mqlite::Mode::ReadWrite, |tx| {
         tx.execute("UPDATE task SET state='second' WHERE id=1", &[])?;
         tx.execute("INSERT INTO claim VALUES (101,1)", &[])?;
         Ok(())
@@ -133,7 +133,7 @@ fn crash_recovery_reconciles_confirmed_and_unacknowledged_results()
                 conn.query_optional("SELECT id FROM unfinished", &[])
                     .unwrap_err()
                     .kind(),
-                mqldb::ErrorKind::TableNotFound
+                mqlite::ErrorKind::TableNotFound
             );
             assert_eq!(db.check_integrity()?.tables, 2);
             drop(conn);

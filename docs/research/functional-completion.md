@@ -33,7 +33,7 @@ All counts below are actual test runs on the source checkpoint above, not benchm
 |---|---:|
 | Default redb build: `cargo test --locked --offline` | 89 passed, 1 explicitly ignored, 0 failed |
 | All-feature build: `cargo test --locked --offline --all-features` | 111 passed, 1 explicitly ignored, 0 failed |
-| Shared tests with `MQLDB_TEST_BACKEND=mmdb` and all features | 111 passed, 1 explicitly ignored, 0 failed |
+| Shared tests with `MQLITE_TEST_BACKEND=mmdb` and all features | 111 passed, 1 explicitly ignored, 0 failed |
 | PostgreSQL 18.1 external differential, redb and MMDB selected | Both passed |
 | Rust formatting (library and benchmark package), all-target/all-feature clippy, and rustdoc | Passed |
 | Benchmark infrastructure tests, without a performance comparison | 9 Rust tests and 20 Python tests passed |

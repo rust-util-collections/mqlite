@@ -55,8 +55,8 @@ The root library and `benchmarks/` have their own Cargo manifests and lockfiles.
 
 | Change | Useful validation |
 |---|---|
-| One SQL, API, or transaction behavior | Run its named test target or test filter first. For shared behavior repeat with `MQLDB_TEST_BACKEND=mmdb cargo test --locked --all-features --test <target>`. |
-| Shared Rust contracts or repository-wide overhaul | `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked`, `cargo test --locked --all-features`, and `MQLDB_TEST_BACKEND=mmdb cargo test --locked --all-features`. Explicit redb-only tests retain redb. |
+| One SQL, API, or transaction behavior | Run its named test target or test filter first. For shared behavior repeat with `MQLITE_TEST_BACKEND=mmdb cargo test --locked --all-features --test <target>`. |
+| Shared Rust contracts or repository-wide overhaul | `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked`, `cargo test --locked --all-features`, and `MQLITE_TEST_BACKEND=mmdb cargo test --locked --all-features`. Explicit redb-only tests retain redb. |
 | PostgreSQL-facing behavior | Run the shared SQL differential on the affected backend using an installed PostgreSQL 18 bin directory. See the [exact commands](../../tests/README.md). Report an unavailable reference process separately from a passing test. |
 | Backup, recovery, format or migration | Select the [recovery and compatibility cases](review.md#subsystem-map). Use test-owned temporary databases and the archived fixture. Preserve the original fixture and verify an independent reopen. |
 | Benchmark harness implementation | `cargo fmt --manifest-path benchmarks/Cargo.toml --check`, `cargo test --locked --manifest-path benchmarks/Cargo.toml --all-features` and `python3 -m unittest discover -s benchmarks -p 'test_*.py'` exercise the harness. Formal performance measurement follows its own protocol. |

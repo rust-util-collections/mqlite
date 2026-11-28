@@ -1,4 +1,4 @@
-# mqldb embedded SQL database design
+# mqlite embedded SQL database design
 
 | Field | Value |
 |---|---|
@@ -13,16 +13,16 @@ The [engineering reference](reference/README.md) describes the proposed Rust mod
 
 ## 1. Goals and architecture decisions
 
-mqldb provides PostgreSQL-style relational queries and ACID transactions to Rust applications that need local persistence. For example, one commit can update a task's status, record its claim, and maintain a unique index. Other connections can continue reading previously committed data while the write transaction is active.
+mqlite provides PostgreSQL-style relational queries and ACID transactions to Rust applications that need local persistence. For example, one commit can update a task's status, record its claim, and maintain a unique index. Other connections can continue reading previously committed data while the write transaction is active.
 
 | Decision | Implementation and observable behavior |
 |---|---|
 | One redb file per database | The application opens the database once. Connections share the database handle. Tables, indexes, and the catalog share an atomic commit boundary. |
 | Native serializable redb transactions | A database supports multiple concurrent snapshot readers and one writer. While W1 is active, W2 waits even if it will update another table. Existing and newly started read-only transactions can read committed data. |
-| `Immediate` durability | mqldb acknowledges a write only after the native transaction commits successfully. The filesystem and device must honor local synchronization guarantees. |
-| SQL implemented in Rust | mqldb handles binding, type checking, relational constraints, execution, SQL savepoints, and errors. redb handles snapshots, page reclamation, whole-transaction commits, and crash recovery. |
+| `Immediate` durability | mqlite acknowledges a write only after the native transaction commits successfully. The filesystem and device must honor local synchronization guarantees. |
+| SQL implemented in Rust | mqlite handles binding, type checking, relational constraints, execution, SQL savepoints, and errors. redb handles snapshots, page reclamation, whole-transaction commits, and crash recovery. |
 
-The target workload consists of point lookups, short range scans, and small transactions spanning multiple tables. The first release implements the PostgreSQL 18 syntax, types, and behaviors listed below. The client interface is the Rust API, and the file format combines redb with mqldb's logical encodings. A native write transaction holds the database's write slot even while waiting for the application between statements. The API, monitoring, and performance tests account for that time. [Pinned redb design](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/docs/design.md) and [storage evaluation](research/storage-evaluation.md).
+The target workload consists of point lookups, short range scans, and small transactions spanning multiple tables. The first release implements the PostgreSQL 18 syntax, types, and behaviors listed below. The client interface is the Rust API, and the file format combines redb with mqlite's logical encodings. A native write transaction holds the database's write slot even while waiting for the application between statements. The API, monitoring, and performance tests account for that time. [Pinned redb design](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/docs/design.md) and [storage evaluation](research/storage-evaluation.md).
 
 | Goal | Acceptance criterion |
 |---|---|
@@ -91,7 +91,7 @@ let inserted = conn.with_transaction(Mode::ReadWrite, |tx| {
 })?;
 ```
 
-The API returns `Result<T, mqldb::Error>`. Applications use `kind()` and the optional `sqlstate()` to distinguish contention, constraint violations, and unknown commit outcomes. `source()` exposes the underlying cause. `Error::application(message)` creates an application-level rejection without a SQLSTATE or engine fault; returning it from a transaction closure aborts all its writes, including successfully executed earlier statements. The SDK never automatically replays the closure after an execution or commit error. A caller can reschedule after a `Busy` known to precede admission, or reconcile a lost response using the business request ID.
+The API returns `Result<T, mqlite::Error>`. Applications use `kind()` and the optional `sqlstate()` to distinguish contention, constraint violations, and unknown commit outcomes. `source()` exposes the underlying cause. `Error::application(message)` creates an application-level rejection without a SQLSTATE or engine fault; returning it from a transaction closure aborts all its writes, including successfully executed earlier statements. The SDK never automatically replays the closure after an execution or commit error. A caller can reschedule after a `Busy` known to precede admission, or reconcile a lost response using the business request ID.
 
 ## 4. Transactions, admission and errors
 
@@ -105,7 +105,7 @@ The API returns `Result<T, mqldb::Error>`. Applications use `kind()` and the opt
 | Autocommit DML or DDL | One `WriteTransaction` | Read data and catalog, validate, mutate, and commit durably within the same native transaction. |
 | `COMMIT` / `ROLLBACK` | Commit or abort the native writer, or release the reader's snapshot | A read transaction started after a successful commit sees that commit. Previously acquired read snapshots retain their earlier state. |
 
-The database uses redb's default `ExclusiveWriter` process mode. All explicit write transactions, autocommit DML, and DDL enter through one in-process admission point. An uncontended request takes the slot directly. Contending requests acquire it in enqueue order. Read transactions bypass this queue. redb supplies blocking and immediate acquisition, and mqldb supplies FIFO ordering and deadlines. [redb write transaction entry](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/db.rs#L1887-L1920) and [redb write slot](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/transaction_tracker.rs#L273-L345).
+The database uses redb's default `ExclusiveWriter` process mode. All explicit write transactions, autocommit DML, and DDL enter through one in-process admission point. An uncontended request takes the slot directly. Contending requests acquire it in enqueue order. Read transactions bypass this queue. redb supplies blocking and immediate acquisition, and mqlite supplies FIFO ordering and deadlines. [redb write transaction entry](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/db.rs#L1887-L1920) and [redb write slot](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/transaction_tracker.rs#L273-L345).
 
 | Write admission policy | Behavior |
 |---|---|
@@ -135,7 +135,7 @@ In redb 5.0.0, `commit()` returning `TransactionPoisoned` confirms rollback of t
 
 ### 4.3 SQL savepoints
 
-The SQL interface supports `SAVEPOINT s`, `ROLLBACK TO [SAVEPOINT] s`, and `RELEASE [SAVEPOINT] s`. redb 5.0.0 requires a clean native write transaction to create a savepoint. Even opening a user table can make savepoint creation return `InvalidSavepoint`. mqldb uses **transaction-local undo records for physical keys** so a SQL savepoint can be established between any two completed statements. [redb savepoint restrictions](https://docs.rs/redb/5.0.0/redb/struct.WriteTransaction.html#method.ephemeral_savepoint) and [PostgreSQL savepoints](https://www.postgresql.org/docs/18/sql-savepoint.html).
+The SQL interface supports `SAVEPOINT s`, `ROLLBACK TO [SAVEPOINT] s`, and `RELEASE [SAVEPOINT] s`. redb 5.0.0 requires a clean native write transaction to create a savepoint. Even opening a user table can make savepoint creation return `InvalidSavepoint`. mqlite uses **transaction-local undo records for physical keys** so a SQL savepoint can be established between any two completed statements. [redb savepoint restrictions](https://docs.rs/redb/5.0.0/redb/struct.WriteTransaction.html#method.ephemeral_savepoint) and [PostgreSQL savepoints](https://www.postgresql.org/docs/18/sql-savepoint.html).
 
 1. Each savepoint records the first before-image of each changed physical key and the order of first modification. Names may repeat. Lookup selects the most recent matching name. Read-only transactions may also set markers and recover from a statement error.
 2. Before changing a key, check only the innermost savepoint. If the key has no entry there, reserve memory and save the physical table, key, and old value. Represent absence separately from an empty byte string. Repeated writes in the same frame reuse that entry. Cover rows, indexes, unique-key entries, catalog data, and object allocation metadata. A transaction without savepoints delegates full rollback to redb and takes no before-image copies.
@@ -147,11 +147,11 @@ A key changed 1,000 times within one frame must use one before-image. Compare ra
 
 ## 5. Physical layout and catalog
 
-Each mqldb file contains five fixed redb tables with byte-string keys and values. The logical catalog stores SQL table and index names. DDL updates the catalog and associated keys inside one native write transaction. Fixed physical tables allow the same savepoint mechanism to undo both DDL and DML.
+Each mqlite file contains five fixed redb tables with byte-string keys and values. The logical catalog stores SQL table and index names. DDL updates the catalog and associated keys inside one native write transaction. Fixed physical tables allow the same savepoint mechanism to undo both DDL and DML.
 
 | Physical table | Key | Value |
 |---|---|---|
-| `mq_meta` | Fixed metadata key | mqldb marker, logical format version, required feature bits, next object ID, catalog version |
+| `mq_meta` | Fixed metadata key | mqlite marker, logical format version, required feature bits, next object ID, catalog version |
 | `mq_catalog` | Object kind and normalized name, or object kind and ID | Name-to-ID mapping, column definitions, primary key, constraints, and index descriptors |
 | `mq_rows` | Table ID followed by the order-preserving primary-key tuple | Row layout version, NULL bitmap, and column values in layout order |
 | `mq_indexes` | Index ID, order-preserving index tuple, and primary-key tuple | Empty in the first release. The primary-key suffix orders duplicate index values and identifies the base row. |
@@ -165,7 +165,7 @@ For a byte prefix `p`, find its last byte other than `FF`, increment it, and dis
 
 **Objects and caches.** An explicit primary key identifies each SQL row. Recreating an object after a committed drop assigns a fresh ID. Catalog versions advance in the DDL transaction. On execution, compare a prepared plan's object IDs and catalog version with the active transaction's catalog and rebind when necessary. Plans bound against uncommitted DDL remain private to that transaction. DDL, rollback to a savepoint, and transaction completion invalidate affected plans. This also handles reuse of catalog version values or unpublished object IDs after rollback. SQL object identity is independent of redb pages, tree roots, and file offsets.
 
-**Opening and upgrading.** `create_new` reserves a new filename exclusively. In that new file, create the five physical tables and write the mqldb marker in a single `Immediate` transaction, then sync the parent directory before reporting success. Opening a file left incomplete by interrupted initialization produces a diagnosable error. `open` requires an existing file. Check the marker, required tables, key/value types, versions, and feature bits using a native read transaction. Opening a table in a write transaction can implicitly create it, so format inspection must use the read path. Handle redb physical versions and mqldb logical versions separately. For a migration that changes key ordering or introduces an incompatible layout, export to a new file, validate it, then switch. Retain the original for rollback. [redb table opening semantics](https://docs.rs/redb/5.0.0/redb/struct.WriteTransaction.html#method.open_table).
+**Opening and upgrading.** `create_new` reserves a new filename exclusively. In that new file, create the five physical tables and write the mqlite marker in a single `Immediate` transaction, then sync the parent directory before reporting success. Opening a file left incomplete by interrupted initialization produces a diagnosable error. `open` requires an existing file. Check the marker, required tables, key/value types, versions, and feature bits using a native read transaction. Opening a table in a write transaction can implicitly create it, so format inspection must use the read path. Handle redb physical versions and mqlite logical versions separately. For a migration that changes key ordering or introduces an incompatible layout, export to a new file, validate it, then switch. Retain the original for rollback. [redb table opening semantics](https://docs.rs/redb/5.0.0/redb/struct.WriteTransaction.html#method.open_table).
 
 ## 6. SQL semantics and execution
 
@@ -180,7 +180,7 @@ PostgreSQL 18 is the reference for the subset below. The first application-ready
 | Writes | INSERT, UPDATE, DELETE, RETURNING, and `ON CONFLICT (columns...) DO NOTHING`. The conflict target must match a primary key or the column set of a unique index, including one created by a UNIQUE constraint. A violation solely of another unique constraint returns `23505`. |
 | Transactions | Autocommit, BEGIN, READ ONLY / READ WRITE, COMMIT, ROLLBACK, and SQL savepoints. Accept explicit SERIALIZABLE. Other requested isolation levels return `0A000`. |
 
-SQL uses three-valued logic. WHERE retains TRUE, and CHECK rejects FALSE and accepts UNKNOWN. All primary-key components must be non-NULL. By default UNIQUE allows multiple tuples containing NULL. Foreign keys use MATCH SIMPLE, so a NULL in any composite foreign-key component skips the parent lookup. The binder enumerates supported casts, functions, and implicit conversions. SUM(BIGINT) in PostgreSQL returns NUMERIC and is deferred until mqldb supports NUMERIC. [Constraint semantics](https://www.postgresql.org/docs/18/ddl-constraints.html), [ordering](https://www.postgresql.org/docs/18/queries-order.html), and [aggregate result types](https://www.postgresql.org/docs/18/functions-aggregate.html).
+SQL uses three-valued logic. WHERE retains TRUE, and CHECK rejects FALSE and accepts UNKNOWN. All primary-key components must be non-NULL. By default UNIQUE allows multiple tuples containing NULL. Foreign keys use MATCH SIMPLE, so a NULL in any composite foreign-key component skips the parent lookup. The binder enumerates supported casts, functions, and implicit conversions. SUM(BIGINT) in PostgreSQL returns NUMERIC and is deferred until mqlite supports NUMERIC. [Constraint semantics](https://www.postgresql.org/docs/18/ddl-constraints.html), [ordering](https://www.postgresql.org/docs/18/queries-order.html), and [aggregate result types](https://www.postgresql.org/docs/18/functions-aggregate.html).
 
 ### 6.1 Point lookups and short range scans
 
@@ -219,8 +219,8 @@ After the first writer commits, the queued second writer starts a native transac
 
 - **Memory and waiting.** Set the redb page cache budget explicitly at open. Limit per-statement sort space, aggregation, target rows, and RETURNING buffers, and per-transaction savepoint undo bytes. Expose writer wait time, hold time, commit time, age of the oldest read transaction, peak RSS, and file size. Long-lived readers delay reuse of old pages. Initial benchmarks compare 16 MiB and 64 MiB page-cache configurations. Measure the process's total memory separately.
 - **Recovery.** Use native redb commits and recovery. After an unclean shutdown the default mode can verify pages and rebuild the allocator. Start with default repair, measure reopen time on large databases, and use the results to decide whether to adopt quick repair. Validate the logical format on reopening. Report corruption or incompatibility and preserve the source file. Report SIGKILL evidence separately from power-loss tests on the target filesystem. [redb commit and repair design](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/docs/design.md).
-- **Cold backup.** Block new connections, transactions, and reopens using mqldb's lifecycle controls. An ordinary `close()` with active borrows returns `InUse` before calling the consuming native close. For cold backup, wait for connections, cursors, and transactions to drain and confirm native `close()` succeeded. Keep the source file quiescent, copy it to a fresh temporary target, record a checksum, sync the file, publish atomically, and sync its parent directory. A failed backup must preserve the previous valid backup.
-- **Restore.** Restore to a new path. Open a working copy for verification with a writable handle and `set_check_integrity_on_open(true)`. Retain the backup itself. Check the mqldb catalog, row decoding, row/index consistency in both directions, uniqueness, and foreign keys. Make the restored path available only after verification. Offline compaction also requires draining transactions. Measure reclaimed space from the resulting file size. [redb integrity checks and maintenance](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/db.rs).
+- **Cold backup.** Block new connections, transactions, and reopens using mqlite's lifecycle controls. An ordinary `close()` with active borrows returns `InUse` before calling the consuming native close. For cold backup, wait for connections, cursors, and transactions to drain and confirm native `close()` succeeded. Keep the source file quiescent, copy it to a fresh temporary target, record a checksum, sync the file, publish atomically, and sync its parent directory. A failed backup must preserve the previous valid backup.
+- **Restore.** Restore to a new path. Open a working copy for verification with a writable handle and `set_check_integrity_on_open(true)`. Retain the backup itself. Check the mqlite catalog, row decoding, row/index consistency in both directions, uniqueness, and foreign keys. Make the restored path available only after verification. Offline compaction also requires draining transactions. Measure reclaimed space from the resulting file size. [redb integrity checks and maintenance](https://github.com/cberner/redb/blob/0d53424a7e0a38b2665e4d41f40bb6372da953ad/src/db.rs).
 
 ## 8. Implementation and acceptance
 

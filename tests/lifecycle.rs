@@ -1,6 +1,6 @@
 //! Public file lifecycle and exclusive file identity.
 
-use mqldb::{Database, DatabaseOptions, ErrorKind, Mode};
+use mqlite::{Database, DatabaseOptions, ErrorKind, Mode};
 
 #[test]
 fn repeated_creation_never_overwrites_the_existing_file() {
@@ -39,17 +39,17 @@ fn opening_unknown_file_preserves_bytes_and_missing_path() {
 }
 
 #[test]
-fn newly_created_database_closes_and_reopens() -> mqldb::Result<()> {
+fn newly_created_database_closes_and_reopens() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("new.mqldb");
+    let path = dir.path().join("new.mqlite");
     Database::create_new(&path, Default::default())?.close()?;
     Database::open(&path, Default::default())?.close()
 }
 
 #[test]
-fn close_requires_drained_connections_and_invalidates_shared_handles() -> mqldb::Result<()> {
+fn close_requires_drained_connections_and_invalidates_shared_handles() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("new.mqldb");
+    let path = dir.path().join("new.mqlite");
     let db = Database::create_new(&path, Default::default())?;
     let clone = db.clone();
     let mut conn = db.connect()?;
@@ -89,7 +89,7 @@ fn concurrent_exclusive_create_has_one_winner() {
 
 #[cfg(unix)]
 #[test]
-fn aliases_cannot_open_the_same_database_twice() -> mqldb::Result<()> {
+fn aliases_cannot_open_the_same_database_twice() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let alias = dir.path().join("alias");

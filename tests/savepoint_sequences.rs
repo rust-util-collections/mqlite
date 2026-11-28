@@ -2,7 +2,7 @@
 
 mod support;
 
-use mqldb::{Database, Mode, Result, Value, ValueRef};
+use mqlite::{Database, Mode, Result, Value, ValueRef};
 use std::collections::BTreeMap;
 
 struct Generator(u64);

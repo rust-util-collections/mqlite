@@ -10,7 +10,7 @@ def main():
     source, revision, target = sys.argv[1:]
     data = pathlib.Path(source).read_bytes()
     with pathlib.Path(target).open("x", encoding="ascii") as output:
-        output.write("mqldb-redb-format-v1\n")
+        output.write("mqlite-redb-format-v1\n")
         output.write(f"source {revision}\n")
         output.write("redb 5.0.0\n")
         output.write(f"size {len(data)}\n")

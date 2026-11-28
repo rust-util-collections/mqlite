@@ -2,7 +2,7 @@
 
 Author: `ktmlm <hui.fan@mail.ru>`. Scope: local embedded OLTP. **Formal release measurements are pending and follow functional implementation review. The acceptance criteria remain unchanged.**
 
-On each platform proposed for release, mqldb's end-to-end SQL performance must beat upstream SQLite and local Turso Database independently. A tie, a win against only one baseline, an advantage within measurement noise, or a missing valid baseline fails to establish a pass. A simpler implementation or lower development cost cannot waive the requirement. A small number of individual metrics may regress within the limits below. Correctness, isolation, and durability remain separate requirements.
+On each platform proposed for release, mqlite's end-to-end SQL performance must beat upstream SQLite and local Turso Database independently. A tie, a win against only one baseline, an advantage within measurement noise, or a missing valid baseline fails to establish a pass. A simpler implementation or lower development cost cannot waive the requirement. A small number of individual metrics may regress within the limits below. Correctness, isolation, and durability remain separate requirements.
 
 ## Independent baselines
 
@@ -10,7 +10,7 @@ On each platform proposed for release, mqldb's end-to-end SQL performance must b
 |---|---|
 | Upstream SQLite | Pin the official release and compile flags. Use an in-process release build, local file, WAL, and `synchronous=FULL` on every write connection. Record pragma readbacks, transaction entry, checkpointing, and busy policy. [WAL](https://sqlite.org/wal.html), [synchronous pragma](https://sqlite.org/pragma.html#pragma_synchronous) |
 | Turso Database | Pin the local embedded Rust engine, SDK, and release build. Record the logging and concurrency modes, sync settings, and evidence for their effective behavior. Use the local SQL interface. Exclude cloud round trips, remote replicas, and legacy libSQL. [Turso upstream](https://github.com/tursodatabase/turso) |
-| mqldb | Use the application's public Rust SQL interface and redb Immediate. Raw redb point lookups and write batches measure storage overhead separately. |
+| mqlite | Use the application's public Rust SQL interface and redb Immediate. Raw redb point lookups and write batches measure storage overhead separately. |
 
 Each engine may use its appropriate prepared interface, transaction entry, and officially supported optimized settings. Tune on independent calibration data and freeze the choices. Match host and filesystem, CPU and memory budgets, logical schema and indexes, parameter sequence, rows per commit, transaction boundaries, durability at acknowledgment, and required business outcomes. Allow necessary syntax adaptations such as placeholder spelling. Record isolation levels and verify concurrent outcomes. Select configurations that meet the same business guarantee. A cell without established equivalence remains unresolved and cannot be dropped or counted as a win.
 
@@ -38,11 +38,11 @@ Each scenario has two separately measured metrics:
 - **Throughput.** Use a sustained closed-loop workload with fixed concurrency. Measure confirmed successful business transactions per second with a monotonic clock. Include queuing, retries, and the drain of outstanding requests in elapsed time. Report rows per second for batches as well.
 - **Tail latency.** Replay the same open-loop arrival schedule and connection count on all three engines. Measure from scheduled arrival to final acknowledgment, including client backlog, queuing, and retries. Set the offered rate during calibration to a level all three can sustain. Record target and actual arrival rates. Compute nearest-rank p99 per round at position `ceil(0.99 * N)` in ascending business-request latency order. Freeze the minimum sample count and duration in advance.
 
-Scored traffic consists of valid business requests expected to succeed. Charge transient Busy and conflict retries to the original request. Disclose terminal timeout, omitted requests, unconfirmed writes, unexpected business rejection, or wrong results. Remaining successes alone cannot establish a winning trial. A reproducible mqldb failure of this kind fails the gate. An invalid baseline or environment leaves the comparison inconclusive. Test deliberate faults and rejections separately.
+Scored traffic consists of valid business requests expected to succeed. Charge transient Busy and conflict retries to the original request. Disclose terminal timeout, omitted requests, unconfirmed writes, unexpected business rejection, or wrong results. Remaining successes alone cannot establish a winning trial. A reproducible mqlite failure of this kind fails the gate. An invalid baseline or environment leaves the comparison inconclusive. Test deliberate faults and rejections separately.
 
 ## Score and release decision
 
-Compute one score per platform for baseline `B = SQLite` and another for `B = Turso`. Test all three engines in each paired round using the same seed and reset conditions. Use `mqldb throughput / B throughput` and `B p99 / mqldb p99`, so a ratio above 1 favors mqldb for either metric. Take logs of positive, finite ratios. Weight scenarios equally within a family, give throughput and latency half the weight each, and weight all six families and all paired rounds equally. Exponentiate the weighted mean log ratio to obtain the overall gain against B.
+Compute one score per platform for baseline `B = SQLite` and another for `B = Turso`. Test all three engines in each paired round using the same seed and reset conditions. Use `mqlite throughput / B throughput` and `B p99 / mqlite p99`, so a ratio above 1 favors mqlite for either metric. Take logs of positive, finite ratios. Weight scenarios equally within a family, give throughput and latency half the weight each, and weight all six families and all paired rounds equally. Exponentiate the weighted mean log ratio to obtain the overall gain against B.
 
 | Gate | Decision |
 |---|---|

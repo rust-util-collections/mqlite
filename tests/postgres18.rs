@@ -1,12 +1,12 @@
 //! Differential tests against an isolated PostgreSQL 18 process with C collation.
-//! Set MQLDB_PG18_BIN to the directory containing initdb, pg_ctl and psql,
+//! Set MQLITE_PG18_BIN to the directory containing initdb, pg_ctl and psql,
 //! then run cargo test --test postgres18 -- --ignored.
 
 mod support;
 
 #[cfg(unix)]
 mod postgres18 {
-    use mqldb::{Connection, Database, ValueRef};
+    use mqlite::{Connection, Database, ValueRef};
     use std::{
         path::{Path, PathBuf},
         process::{Command, Output, Stdio},
@@ -22,8 +22,8 @@ mod postgres18 {
     impl Reference {
         fn start() -> Result<Self> {
             let bin = PathBuf::from(
-                std::env::var_os("MQLDB_PG18_BIN")
-                    .ok_or("set MQLDB_PG18_BIN to PostgreSQL 18 bin directory")?,
+                std::env::var_os("MQLITE_PG18_BIN")
+                    .ok_or("set MQLITE_PG18_BIN to PostgreSQL 18 bin directory")?,
             );
             let version = Command::new(bin.join("psql")).arg("--version").output()?;
             assert!(version.status.success());
@@ -209,7 +209,7 @@ mod postgres18 {
     }
 
     #[test]
-    #[ignore = "requires an isolated PostgreSQL 18 installation; set MQLDB_PG18_BIN"]
+    #[ignore = "requires an isolated PostgreSQL 18 installation; set MQLITE_PG18_BIN"]
     fn shared_sql_results_and_constraint_outcomes_match_postgres18() -> Result<()> {
         let reference = Reference::start()?;
         let local = tempfile::tempdir()?;

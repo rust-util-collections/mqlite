@@ -41,8 +41,8 @@ fn main() {
     } else {
         "dirty"
     };
-    println!("cargo:rustc-env=MQLDB_BENCH_BUILD_REVISION={revision}");
-    println!("cargo:rustc-env=MQLDB_BENCH_BUILD_TREE_STATE={state}");
+    println!("cargo:rustc-env=MQLITE_BENCH_BUILD_REVISION={revision}");
+    println!("cargo:rustc-env=MQLITE_BENCH_BUILD_TREE_STATE={state}");
     let mut configuration = Vec::new();
     for name in [
         "PROFILE",
@@ -72,11 +72,11 @@ fn main() {
         .unwrap_or_else(|| "unavailable".to_owned());
     configuration.push(version);
     println!(
-        "cargo:rustc-env=MQLDB_BENCH_BUILD_PROFILE={}",
+        "cargo:rustc-env=MQLITE_BENCH_BUILD_PROFILE={}",
         std::env::var("PROFILE").unwrap_or_default()
     );
     println!(
-        "cargo:rustc-env=MQLDB_BENCH_BUILD_CONFIG={}",
+        "cargo:rustc-env=MQLITE_BENCH_BUILD_CONFIG={}",
         configuration.join(" | ")
     );
 }

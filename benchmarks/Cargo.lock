@@ -1302,7 +1302,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqldb"
+name = "mqlite"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
@@ -1318,12 +1318,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqldb-benchmarks"
+name = "mqlite-benchmarks"
 version = "0.1.0"
 dependencies = [
  "futures",
  "mmdb",
- "mqldb",
+ "mqlite",
  "redb",
  "rusqlite",
  "serde",

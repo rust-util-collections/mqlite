@@ -2,7 +2,7 @@
 
 mod support;
 
-use mqldb::{Connection, Database, Error, ErrorKind, Mode, PreparedStatement, Result, ValueRef};
+use mqlite::{Connection, Database, Error, ErrorKind, Mode, PreparedStatement, Result, ValueRef};
 
 struct Transfer {
     debit: PreparedStatement,

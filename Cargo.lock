@@ -323,7 +323,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqldb"
+name = "mqlite"
 version = "0.1.0"
 dependencies = [
  "arc-swap",

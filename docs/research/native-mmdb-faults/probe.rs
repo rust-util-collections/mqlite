@@ -1,5 +1,5 @@
 //! Exercise real native WAL errors through the public SQL API in a disposable database.
-use mqldb::{Backend, Database, DatabaseOptions, ErrorKind, Mode, ValueRef};
+use mqlite::{Backend, Database, DatabaseOptions, ErrorKind, Mode, ValueRef};
 use std::sync::{Arc, Barrier};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -26,7 +26,7 @@ fn exercise(fault: u8, writers: usize) -> Result<()> {
         let db = db.clone();
         let ready = ready.clone();
         let release = release.clone();
-        handles.push(std::thread::spawn(move || -> mqldb::Result<ErrorKind> {
+        handles.push(std::thread::spawn(move || -> mqlite::Result<ErrorKind> {
             let mut c = db.connect()?;
             let mut tx = c.transaction(Mode::ReadWrite)?;
             let token = format!("request-{id}");

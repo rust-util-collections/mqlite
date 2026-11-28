@@ -1,4 +1,4 @@
-# Reviewing mqldb
+# Reviewing mqlite
 
 Start with the public operation that observes the change. Follow its inputs through binding, execution, storage and the caller's result. For each proposed finding, identify the supported input or interleaving, the contract it violates, and the expected and observed result. Record whether the evidence comes from a regression test or a source trace. Group symptoms that share a root cause.
 

@@ -1,9 +1,9 @@
 ---
 name: x-fix
-description: Repair confirmed mqldb issues recorded as Open in the audit registry, validate each repair, and create focused local commits.
+description: Repair confirmed mqlite issues recorded as Open in the audit registry, validate each repair, and create focused local commits.
 ---
 
-# Fix recorded mqldb findings
+# Fix recorded mqlite findings
 
 Use `$x-fix` for all Open entries or `$x-fix MQ-0001` for one recorded ID. An empty Open section requires no work. Report a requested ID's actual state, including an absent ID.
 

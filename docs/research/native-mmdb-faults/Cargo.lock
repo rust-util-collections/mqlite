@@ -321,7 +321,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqldb"
+name = "mqlite"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
@@ -337,11 +337,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "mqldb-mmdb-native-fault-probe"
+name = "mqlite-mmdb-native-fault-probe"
 version = "0.1.0"
 dependencies = [
  "mmdb",
- "mqldb",
+ "mqlite",
  "tempfile",
 ]
 

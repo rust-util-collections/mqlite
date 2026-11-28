@@ -2,16 +2,16 @@
 
 mod support;
 
-use mqldb::{BackupPublication, Database, ErrorKind, Result, Value, WriteWait};
+use mqlite::{BackupPublication, Database, ErrorKind, Result, Value, WriteWait};
 use std::time::Duration;
 
 #[test]
 fn verified_backup_restores_without_overwriting_later_source_changes()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let source_path = dir.path().join("source.mqldb");
+    let source_path = dir.path().join("source.mqlite");
     let backup_path = dir.path().join("backup");
-    let target_path = dir.path().join("restored.mqldb");
+    let target_path = dir.path().join("restored.mqlite");
     let db = Database::create_new(&source_path, Default::default())?;
     {
         let mut c = db.connect()?;
@@ -32,7 +32,7 @@ fn verified_backup_restores_without_overwriting_later_source_changes()
     }
     db.backup(&backup_path)?;
     let manifest = std::fs::read(backup_path.join("manifest.txt"))?;
-    let original = std::fs::read(backup_path.join("database.mqldb"))?;
+    let original = std::fs::read(backup_path.join("database.mqlite"))?;
     {
         let mut c = db.connect()?;
         c.execute("UPDATE parent SET name='after' WHERE id=1", &[])?;
@@ -51,7 +51,10 @@ fn verified_backup_restores_without_overwriting_later_source_changes()
     assert_eq!(duplicate.publication, BackupPublication::NotPublished);
     assert!(duplicate.source_available);
     assert_eq!(std::fs::read(backup_path.join("manifest.txt"))?, manifest);
-    assert_eq!(std::fs::read(backup_path.join("database.mqldb"))?, original);
+    assert_eq!(
+        std::fs::read(backup_path.join("database.mqlite"))?,
+        original
+    );
 
     let restored = Database::restore(&backup_path, &target_path, Default::default())?;
     assert_eq!(restored.check_integrity()?, report);
@@ -72,7 +75,10 @@ fn verified_backup_restores_without_overwriting_later_source_changes()
             .kind(),
         ErrorKind::AlreadyExists
     );
-    assert_eq!(std::fs::read(backup_path.join("database.mqldb"))?, original);
+    assert_eq!(
+        std::fs::read(backup_path.join("database.mqlite"))?,
+        original
+    );
     {
         let mut c = db.connect()?;
         assert_eq!(
@@ -96,7 +102,7 @@ fn corrupt_backup_is_never_published_as_a_restored_database()
     db.backup(&backup_path)?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .open(backup_path.join("database.mqldb"))?;
+        .open(backup_path.join("database.mqlite"))?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(b"corrupt")?;
     file.sync_all()?;
@@ -125,7 +131,7 @@ fn maintenance_timeout_leaves_source_online_and_admitted_work_can_finish() -> Re
     assert!(error.source_available);
     c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])?;
 
-    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    let mut tx = c.transaction(mqlite::Mode::ReadWrite)?;
     tx.execute("INSERT INTO t VALUES (1)", &[])?;
     let source = db.clone();
     let (done, waiting) = mpsc::channel();

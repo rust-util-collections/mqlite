@@ -2,7 +2,7 @@
 
 mod support;
 
-use mqldb::{Connection, Database, Mode, Result, Value, ValueRef};
+use mqlite::{Connection, Database, Mode, Result, Value, ValueRef};
 
 fn rows(
     connection: &mut Connection,

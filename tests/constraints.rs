@@ -2,11 +2,11 @@
 
 mod support;
 
-use mqldb::{Database, ErrorKind, Result, Value};
+use mqlite::{Database, ErrorKind, Result, Value};
 
 #[test]
 fn key_preserving_point_update_observes_old_assignments_and_rebinds_after_ddl() -> Result<()> {
-    use mqldb::ValueRef;
+    use mqlite::ValueRef;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
@@ -49,7 +49,7 @@ fn key_preserving_point_update_observes_old_assignments_and_rebinds_after_ddl() 
     assert_eq!(c.execute("UPDATE t SET a=9 WHERE id=1 AND b=8", &[])?, 0);
     assert_eq!(c.execute("UPDATE t SET a=9 WHERE id=99", &[])?, 0);
     {
-        let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+        let mut tx = c.transaction(mqlite::Mode::ReadWrite)?;
         tx.execute("SAVEPOINT s", &[])?;
         tx.execute("UPDATE t SET a=42 WHERE id=1", &[])?;
         tx.execute("ROLLBACK TO s", &[])?;
@@ -242,7 +242,7 @@ fn writer_serialization_prevents_a_child_parent_race() -> Result<()> {
         &[],
     )?;
     c.execute("INSERT INTO p VALUES(1)", &[])?;
-    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    let mut tx = c.transaction(mqlite::Mode::ReadWrite)?;
     tx.execute("INSERT INTO q VALUES(1,1)", &[])?;
     let (started, wait) = mpsc::channel();
     let other = db.clone();

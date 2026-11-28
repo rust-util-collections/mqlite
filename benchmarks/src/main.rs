@@ -116,10 +116,10 @@ fn environment(path: &Path, registered_manifest: bool) -> Environment {
         rust: output("rustc", &["--version"]),
         revision: output("git", &["rev-parse", "HEAD"]),
         worktree_state: output("git", &["status", "--short"]),
-        build_revision: env!("MQLDB_BENCH_BUILD_REVISION"),
-        build_tree_state: env!("MQLDB_BENCH_BUILD_TREE_STATE"),
-        build_profile: env!("MQLDB_BENCH_BUILD_PROFILE"),
-        build_configuration: env!("MQLDB_BENCH_BUILD_CONFIG"),
+        build_revision: env!("MQLITE_BENCH_BUILD_REVISION"),
+        build_tree_state: env!("MQLITE_BENCH_BUILD_TREE_STATE"),
+        build_profile: env!("MQLITE_BENCH_BUILD_PROFILE"),
+        build_configuration: env!("MQLITE_BENCH_BUILD_CONFIG"),
         // On Linux read the executing inode, not a path that another build
         // might replace while a long paired trial is running.
         binary_sha256: runner_executable()
@@ -154,7 +154,7 @@ struct Record<'a> {
 fn dataset_digest(rows: usize, seed: u64) -> String {
     // Canonical input sequence for the deterministic dataset generator.
     let mut digest = Sha256::new();
-    digest.update(b"mqldb-oltp-dataset-v1");
+    digest.update(b"mqlite-oltp-dataset-v1");
     digest.update(seed.to_be_bytes());
     for ordinal in 0..rows {
         digest.update(((ordinal + 1) as u64).to_be_bytes());
@@ -321,7 +321,7 @@ fn bounded_child(command: &mut Command, logs: &Path, timeout: u64) -> Result<()>
     let stdout = File::create(logs.join("child.stdout"))?;
     let stderr = File::create(logs.join("child.stderr"))?;
     let mut child = command
-        .env("MQLDB_BENCH_OWNER_PID", std::process::id().to_string())
+        .env("MQLITE_BENCH_OWNER_PID", std::process::id().to_string())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .spawn()?;
@@ -353,7 +353,7 @@ fn bounded_child(command: &mut Command, logs: &Path, timeout: u64) -> Result<()>
 /// with a resumed measurement. Each child watches its own parent and, for
 /// formal runs, holds an exclusive output-local child lock during its work.
 fn child_lifetime() -> Result<Option<File>> {
-    let lock = if let Some(path) = std::env::var_os("MQLDB_BENCH_CHILD_LOCK") {
+    let lock = if let Some(path) = std::env::var_os("MQLITE_BENCH_CHILD_LOCK") {
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -367,7 +367,7 @@ fn child_lifetime() -> Result<Option<File>> {
         None
     };
     #[cfg(target_os = "linux")]
-    if let Ok(owner) = std::env::var("MQLDB_BENCH_OWNER_PID") {
+    if let Ok(owner) = std::env::var("MQLITE_BENCH_OWNER_PID") {
         let owner = owner.parse::<u32>()?;
         let parent = || -> Option<u32> {
             let stat = fs::read_to_string("/proc/self/stat").ok()?;
@@ -450,7 +450,7 @@ impl Seeds {
                 .arg(&path);
             if matches!(manifest.purpose.as_str(), "release" | "journal_smoke") {
                 command.env(
-                    "MQLDB_BENCH_CHILD_LOCK",
+                    "MQLITE_BENCH_CHILD_LOCK",
                     root.parent()
                         .ok_or("missing seed output parent")?
                         .join("child.lock"),
@@ -560,7 +560,7 @@ fn trial(
             .arg(&result_file);
         if matches!(manifest.purpose.as_str(), "release" | "journal_smoke") {
             command.env(
-                "MQLDB_BENCH_CHILD_LOCK",
+                "MQLITE_BENCH_CHILD_LOCK",
                 directory
                     .parent()
                     .ok_or("missing trial output parent")?
@@ -666,8 +666,11 @@ impl<W: Write> Recorder<'_, W> {
                 && sample.measured.successes >= scenario.minimum_requests as u64
                 && sample.oracle_sha256.is_some();
             eprintln!(
-                "{engine:?} {:?} {} {:?} {mode:?}: {rate:.2} requests/s, valid={valid}",
-                scenario.family, scenario.connections, scenario.workset
+                "{} {:?} {} {:?} {mode:?}: {rate:.2} requests/s, valid={valid}",
+                engine.name(),
+                scenario.family,
+                scenario.connections,
+                scenario.workset
             );
             if valid {
                 TrialStatus::Valid {
@@ -688,13 +691,13 @@ impl<W: Write> Recorder<'_, W> {
             TrialStatus::Invalid
         };
         if let Some(error) = &error {
-            eprintln!("{engine:?} failed: {error}");
+            eprintln!("{} failed: {error}", engine.name());
         }
         let baseline_configuration = match engine {
-            Engine::Mqldb if manifest.mmdb_candidate => {
+            Engine::Mqlite if manifest.mmdb_candidate => {
                 "experimental MMDB WalSync; serializable validation and grouped commits"
             }
-            Engine::Mqldb => "redb Immediate; FIFO bounded admission",
+            Engine::Mqlite => "redb Immediate; FIFO bounded admission",
             Engine::Sqlite if manifest.baseline_fair_writes => {
                 "WAL, synchronous FULL, BEGIN IMMEDIATE, FIFO client writer admission"
             }
@@ -1157,6 +1160,6 @@ fn main() -> Result<()> {
         [command, manifest, directory] if command == "run" => run(&path(manifest), &path(directory)),
         [command, manifest, directory, reason] if command == "resume-release" => release::run(&path(manifest),&path(directory),Some(reason.to_str().ok_or("resume reason must be UTF-8")?)),
         [command, template, directory, result] if command == "calibrate" => calibrate(&path(template), &path(directory), &path(result)),
-        _ => Err("usage: mqldb-benchmarks manifest FILE | smoke-manifest FILE | calibrate TEMPLATE OUT_DIR MANIFEST | run MANIFEST OUT_DIR | resume-release MANIFEST OUT_DIR EXTERNAL_INTERRUPTION_REASON".into()),
+        _ => Err("usage: mqlite-benchmarks manifest FILE | smoke-manifest FILE | calibrate TEMPLATE OUT_DIR MANIFEST | run MANIFEST OUT_DIR | resume-release MANIFEST OUT_DIR EXTERNAL_INTERRUPTION_REASON".into()),
     }
 }

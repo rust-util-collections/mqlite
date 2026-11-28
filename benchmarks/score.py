@@ -21,7 +21,7 @@ FAMILIES = (
     "read_heavy",
     "transfer_mix",
 )
-ENGINES = ("mqldb", "sqlite", "turso")
+ENGINES = ("mqlite", "sqlite", "turso")
 MODES = ("throughput", "latency")
 
 
@@ -138,8 +138,8 @@ def score(directory):
                 fail(f"invalid or unreconciled trial {key}")
             if environment["platform"].startswith("linux") and not sample.get("peak_rss_kib"):
                 fail(f"missing peak process RSS in {key}")
-            if record["engine"] == "mqldb" and sample.get("writer_metrics") is None:
-                fail(f"missing mqldb writer counters in {key}")
+            if record["engine"] == "mqlite" and sample.get("writer_metrics") is None:
+                fail(f"missing mqlite writer counters in {key}")
             for field in ("maintenance_at_end", "maintenance_after_checkpoint", "maintenance_after_drain"):
                 if not isinstance(sample.get(field), dict):
                     fail(f"missing maintenance resource snapshot {field} in {key}")
@@ -223,7 +223,7 @@ def score(directory):
         for round_number in range(rounds):
             logs = []
             for cell in cells:
-                mq = observed[(round_number, *cell, "mqldb")]
+                mq = observed[(round_number, *cell, "mqlite")]
                 other = observed[(round_number, *cell, baseline)]
                 gain = mq / other if cell[-1] == "throughput" else other / mq
                 logged = math.log(gain)
@@ -247,7 +247,7 @@ def score(directory):
                         math.log(observed[(i, *cell, engine)]) for i in range(rounds)
                     )
                 )
-                for engine in ("mqldb", baseline)
+                for engine in ("mqlite", baseline)
             }
             item = {
                 "family": cell[0],

@@ -1,9 +1,9 @@
 ---
 name: x-overhaul
-description: Run a scoped mqldb correctness audit, repair confirmed in-scope regressions, reconcile the audit registry, and commit validated units locally.
+description: Run a scoped mqlite correctness audit, repair confirmed in-scope regressions, reconcile the audit registry, and commit validated units locally.
 ---
 
-# Review and repair mqldb
+# Review and repair mqlite
 
 Use `$x-overhaul [scope]`. The default is the latest commit. Use `all` for the tracked repository. Follow the [scope and ownership rules](../../../docs/ai/workflows.md) throughout the run.
 

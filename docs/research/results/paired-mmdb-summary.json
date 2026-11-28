@@ -100,7 +100,7 @@
   "trials": [
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 1,
@@ -196,7 +196,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 1,
@@ -292,7 +292,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 4,
@@ -388,7 +388,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 4,
@@ -484,7 +484,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "range",
         "connections": 1,
@@ -580,7 +580,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "range",
         "connections": 1,
@@ -676,7 +676,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "range",
         "connections": 4,
@@ -772,7 +772,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "range",
         "connections": 4,
@@ -868,7 +868,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "single_write",
         "connections": 1,
@@ -964,7 +964,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "single_write",
         "connections": 1,
@@ -1060,7 +1060,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "single_write",
         "connections": 4,
@@ -1156,7 +1156,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "single_write",
         "connections": 4,
@@ -1252,7 +1252,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "single_write",
         "connections": 16,
@@ -1348,7 +1348,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "single_write",
         "connections": 16,
@@ -1444,7 +1444,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "transfer_mix",
         "connections": 1,
@@ -1540,7 +1540,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "transfer_mix",
         "connections": 1,

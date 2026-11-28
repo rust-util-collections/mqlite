@@ -131,9 +131,9 @@ fn physical_format_rejection_preserves_metadata_and_existing_rows() -> crate::Re
     Ok(())
 }
 
-const BACKUP_TEST_ROOT: &str = "MQLDB_TEST_INTERRUPTED_BACKUP_ROOT";
-const BACKUP_TEST_BACKEND: &str = "MQLDB_TEST_INTERRUPTED_BACKUP_BACKEND";
-const BACKUP_TEST_PHASE: &str = "MQLDB_TEST_INTERRUPTED_BACKUP_PHASE";
+const BACKUP_TEST_ROOT: &str = "MQLITE_TEST_INTERRUPTED_BACKUP_ROOT";
+const BACKUP_TEST_BACKEND: &str = "MQLITE_TEST_INTERRUPTED_BACKUP_BACKEND";
+const BACKUP_TEST_PHASE: &str = "MQLITE_TEST_INTERRUPTED_BACKUP_PHASE";
 
 #[test]
 fn interrupted_backup_worker() -> Result<(), Box<dyn std::error::Error>> {

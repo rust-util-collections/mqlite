@@ -6,7 +6,7 @@ if [ "$#" -ne 1 ]; then
 fi
 research=$(cd -- "$(dirname -- "$0")" && pwd)
 project=$(cd -- "$research/../../.." && pwd)
-scratch=$(mktemp -d /tmp/mqldb-native-fault-repro-XXXXXXXX)
+scratch=$(mktemp -d /tmp/mqlite-native-fault-repro-XXXXXXXX)
 mkdir "$scratch/source" "$scratch/probe" "$scratch/probe/src"
 git -C "$1" archive bbfd67e314a799f48863be8ad5bf6819d17f22e8 | tar -x -C "$scratch/source"
 (
@@ -24,12 +24,12 @@ import sys
 project = json.dumps(sys.argv[1])
 probe = pathlib.Path(sys.argv[2]) / "probe" / "Cargo.toml"
 probe.write_text(f'''[package]
-name = "mqldb-mmdb-native-fault-probe"
+name = "mqlite-mmdb-native-fault-probe"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-mqldb = {{ path = {project}, features = ["mmdb-prototype"] }}
+mqlite = {{ path = {project}, features = ["mmdb-prototype"] }}
 mmdb = {{ version = "=6.0.5", features = ["test-utils"] }}
 tempfile = "3"
 
@@ -38,5 +38,5 @@ mmdb = {{ path = "../source" }}
 ''')
 PY
 printf 'Scratch: %s\n' "$scratch"
-printf 'mqldb_source=%s\n' "$(git -C "$project" rev-parse HEAD)"
+printf 'mqlite_source=%s\n' "$(git -C "$project" rev-parse HEAD)"
 CARGO_TARGET_DIR="$scratch/target" cargo run --locked --offline --manifest-path "$scratch/probe/Cargo.toml"

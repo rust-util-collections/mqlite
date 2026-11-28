@@ -34,7 +34,7 @@ pub(super) const TABLES: [ByteTable; 5] = [
     PhysicalTable::Unique.definition(),
 ];
 
-pub(super) const MARKER: &[u8] = b"mqldb";
+pub(super) const MARKER: &[u8] = b"mqlite";
 pub(super) const MARKER_KEY: &[u8] = b"identity";
 pub(super) const FORMAT_KEY: &[u8] = b"format";
 pub(crate) const FORMAT_VERSION: u32 = 1;

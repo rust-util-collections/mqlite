@@ -1,7 +1,7 @@
-//! redb 5.0.0 probe for the mqldb design. Run on Linux in a fresh directory.
+//! redb 5.0.0 probe for the mqlite design. Run on Linux in a fresh directory.
 //!
 //!     probe=$(mktemp -d)
-//!     cargo init --quiet --bin --name mqldb-redb-probe "$probe"
+//!     cargo init --quiet --bin --name mqlite-redb-probe "$probe"
 //!     cp docs/research/redb_probe.rs "$probe/src/main.rs"
 //!     (cd "$probe" && cargo add redb@=5.0.0 && cargo run --locked -- "$probe/rounds")
 //!
@@ -191,6 +191,6 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        _ => Err("usage: mqldb-redb-probe FRESH_DIRECTORY".into()),
+        _ => Err("usage: mqlite-redb-probe FRESH_DIRECTORY".into()),
     }
 }

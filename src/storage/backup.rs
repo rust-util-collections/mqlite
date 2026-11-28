@@ -94,7 +94,7 @@ impl ColdResult {
     }
 }
 
-const DATA_FILE: &str = "database.mqldb";
+const DATA_FILE: &str = "database.mqlite";
 const MANIFEST: &str = "manifest.txt";
 
 #[cfg(test)]
@@ -146,7 +146,7 @@ struct Fingerprint {
 impl Fingerprint {
     fn manifest(&self) -> String {
         format!(
-            "mqldb-backup=1\nlength={}\nsha256={}\n",
+            "mqlite-backup=1\nlength={}\nsha256={}\n",
             self.length, self.sha256
         )
     }
@@ -162,7 +162,7 @@ impl Fingerprint {
             let [version, length, sha256] = lines.as_slice() else {
                 return None;
             };
-            if *version != "mqldb-backup=1" {
+            if *version != "mqlite-backup=1" {
                 return None;
             }
             let length = length.strip_prefix("length=")?.parse().ok()?;
@@ -279,7 +279,7 @@ pub(crate) fn backup_file(source: &Path, target: &Path) -> (Publication, Result<
     let result = (|| {
         check_new_path(target)?;
         let temp = tempfile::Builder::new()
-            .prefix(".mqldb-backup-")
+            .prefix(".mqlite-backup-")
             .tempdir_in(parent(target))
             .map_err(Error::io)?;
         let data_path = temp.path().join(DATA_FILE);
@@ -330,7 +330,7 @@ pub(crate) fn restore_file(dir: &Path, target: &Path) -> Result<tempfile::NamedT
     let expected = Fingerprint::read(dir)?;
     let mut source = File::open(dir.join(DATA_FILE)).map_err(Error::io)?;
     let mut temporary = tempfile::Builder::new()
-        .prefix(".mqldb-restore-")
+        .prefix(".mqlite-restore-")
         .tempfile_in(parent(target))
         .map_err(Error::io)?;
     let actual = copy_and_digest(&mut source, temporary.as_file_mut())?;
@@ -370,7 +370,7 @@ mod directory {
     use super::*;
     use std::collections::BTreeMap;
 
-    const DIRECTORY_MANIFEST: &str = "mqldb-mmdb-backup=1";
+    const DIRECTORY_MANIFEST: &str = "mqlite-mmdb-backup=1";
     const ENGINE_DIR: &str = "database";
 
     fn invalid(message: &str) -> Error {
@@ -511,7 +511,7 @@ mod directory {
             }
             let entries = directory_entries(source)?;
             let temp = tempfile::Builder::new()
-                .prefix(".mqldb-mmdb-backup-")
+                .prefix(".mqlite-mmdb-backup-")
                 .tempdir_in(parent(target))
                 .map_err(Error::io)?;
             let data = temp.path().join(ENGINE_DIR);
@@ -552,7 +552,7 @@ mod directory {
             return Err(invalid("backup manifest and file set disagree"));
         }
         let temp = tempfile::Builder::new()
-            .prefix(".mqldb-mmdb-restore-")
+            .prefix(".mqlite-mmdb-restore-")
             .tempdir_in(parent(target))
             .map_err(Error::io)?;
         for (name, source) in entries {

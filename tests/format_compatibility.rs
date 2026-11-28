@@ -1,14 +1,14 @@
-//! Open a real closed database image produced by the previous implementation revision.
+//! Open a real closed database image from the mqlite v1 format baseline.
 
-use mqldb::{Database, ErrorKind, Mode, Value, ValueRef};
+use mqlite::{Database, ErrorKind, Mode, Value, ValueRef};
 use sha2::{Digest, Sha256};
 
 fn image() -> Vec<u8> {
     let mut lines = include_str!("fixtures/redb-v1.image.txt").lines();
-    assert_eq!(lines.next(), Some("mqldb-redb-format-v1"));
+    assert_eq!(lines.next(), Some("mqlite-redb-format-v1"));
     assert_eq!(
         lines.next(),
-        Some("source 02437a45b1a2e9bf72bc223cb460c2eb3c7b1719")
+        Some("source 02437a45b1a2e9bf72bc223cb460c2eb3c7b1719+mqlite-marker")
     );
     assert_eq!(lines.next(), Some("redb 5.0.0"));
     let size: usize = lines
@@ -38,7 +38,7 @@ fn image() -> Vec<u8> {
     bytes
 }
 
-fn expected_rows(connection: &mut mqldb::Connection) -> mqldb::Result<()> {
+fn expected_rows(connection: &mut mqlite::Connection) -> mqlite::Result<()> {
     let expected = [
         vec![
             Value::Integer(1),
@@ -100,7 +100,7 @@ fn archived_format_opens_restores_and_accepts_new_commits() -> Result<(), Box<dy
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("fixture.db");
     std::fs::write(&path, image())?;
-    let mut options = mqldb::DatabaseOptions::default();
+    let mut options = mqlite::DatabaseOptions::default();
     options.check_integrity_on_open = true;
     let db = Database::open(&path, options.clone())?;
     let report = db.check_integrity()?;

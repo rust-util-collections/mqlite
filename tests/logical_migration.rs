@@ -1,9 +1,9 @@
 //! Logical exports preserve typed data and catalog identity across native stores.
 
-use mqldb::{Database, DatabaseOptions, ErrorKind, ValueRef};
+use mqlite::{Database, DatabaseOptions, ErrorKind, ValueRef};
 use sha2::{Digest, Sha256};
 
-fn seed(db: &Database) -> mqldb::Result<()> {
+fn seed(db: &Database) -> mqlite::Result<()> {
     let mut c = db.connect()?;
     c.execute("CREATE TABLE parent(a INTEGER,b BIGINT,title TEXT NOT NULL,flag BOOLEAN,payload BYTEA,tag TEXT UNIQUE,PRIMARY KEY(a,b))",&[])?;
     c.execute("CREATE INDEX by_title ON parent(title)", &[])?;
@@ -97,14 +97,17 @@ fn migration(
     );
 
     let bytes = std::fs::read(&export)?;
+    let magic = b"mqlite-logical-v1";
+    assert!(bytes.starts_with(magic));
+    let version = magic.len()..magic.len() + size_of::<u32>();
+    let allocator = version.end..version.end + size_of::<u64>();
     let mut stale_allocator = bytes.clone();
-    // Magic and logical format version precede the eight-byte allocator.
-    stale_allocator[20..28].copy_from_slice(&1u64.to_be_bytes());
+    stale_allocator[allocator].copy_from_slice(&1u64.to_be_bytes());
     let body_end = stale_allocator.len() - 32;
     let checksum = Sha256::digest(&stale_allocator[..body_end]);
     stale_allocator[body_end..].copy_from_slice(&checksum);
     let mut future_version = bytes.clone();
-    future_version[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+    future_version[version].copy_from_slice(&u32::MAX.to_be_bytes());
     let checksum = Sha256::digest(&future_version[..body_end]);
     future_version[body_end..].copy_from_slice(&checksum);
     for (suffix, broken, expected) in [
@@ -165,7 +168,7 @@ fn redb_logical_roundtrip_and_corruption_rejection() -> Result<(), Box<dyn std::
 fn logical_migration_between_native_formats_in_both_directions()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut mmdb = DatabaseOptions::default();
-    mmdb.backend = mqldb::Backend::MmdbPrototype;
+    mmdb.backend = mqlite::Backend::MmdbPrototype;
     migration(DatabaseOptions::default(), mmdb.clone())?;
     migration(mmdb, DatabaseOptions::default())
 }
@@ -183,7 +186,7 @@ fn logical_import_spans_bounded_private_batches_and_preserves_indexes()
     )?;
     c.execute("CREATE INDEX bucket_idx ON t(bucket)", &[])?;
     let insert = c.prepare("INSERT INTO t VALUES($1,$2,$3)")?;
-    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    let mut tx = c.transaction(mqlite::Mode::ReadWrite)?;
     for id in 1..=1024 {
         let title = format!("row-{id}-{}", "payload".repeat(15));
         tx.execute(
@@ -201,7 +204,7 @@ fn logical_import_spans_bounded_private_batches_and_preserves_indexes()
     let report = source.export_logical(&artifact)?;
     assert_eq!(report.rows, 1024);
     let mut options = DatabaseOptions::default();
-    options.backend = mqldb::Backend::MmdbPrototype;
+    options.backend = mqlite::Backend::MmdbPrototype;
     options.mmdb_transaction_memory_limit = 64 * 1024;
     let dest = Database::import_logical(&artifact, &dir.path().join("target"), options.clone())?;
     assert_eq!(dest.export_logical(&dir.path().join("roundtrip"))?, report);
@@ -233,7 +236,7 @@ fn export_is_a_committed_snapshot_even_while_writer_has_private_changes()
     let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
     seed(&db)?;
     let mut c = db.connect()?;
-    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    let mut tx = c.transaction(mqlite::Mode::ReadWrite)?;
     tx.execute(
         "UPDATE parent SET title='uncommitted' WHERE a=1 AND b=4294967297",
         &[],

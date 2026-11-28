@@ -1,9 +1,9 @@
 ---
 name: x-commit
-description: Review and validate intended mqldb working-tree changes and create atomic local commits, preserving unrelated index and working-tree edits.
+description: Review and validate intended mqlite working-tree changes and create atomic local commits, preserving unrelated index and working-tree edits.
 ---
 
-# Commit intended mqldb changes
+# Commit intended mqlite changes
 
 Use `$x-commit [pathspec ...]`. With no pathspec select the changes intended by the current task. Treat pathspecs as Git arguments following `--`. A clean or unmatched selection needs no commit.
 

@@ -732,7 +732,7 @@ mod tests {
         for engine in Engine::ALL {
             let base = root.path().join(engine.name());
             fs::create_dir(&base)?;
-            if engine == Engine::Mqldb {
+            if engine == Engine::Mqlite {
                 fs::create_dir(base.join("db"))?;
                 fs::write(base.join("db/data.sst"), b"rows")?;
             } else {
@@ -743,7 +743,7 @@ mod tests {
         fs::write(root.path().join("sqlite/db-wal"), b"wal")?;
         assert_ne!(index_seeds(root.path(), "manifest", "dataset")?, original);
         fs::remove_file(root.path().join("sqlite/db-wal"))?;
-        fs::write(root.path().join("mqldb/db/data.sst"), b"edit")?;
+        fs::write(root.path().join("mqlite/db/data.sst"), b"edit")?;
         assert_ne!(index_seeds(root.path(), "manifest", "dataset")?, original);
         Ok(())
     }

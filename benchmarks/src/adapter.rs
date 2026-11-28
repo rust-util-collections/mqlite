@@ -12,17 +12,17 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
-    Mqldb,
+    Mqlite,
     Sqlite,
     Turso,
 }
 
 impl Engine {
-    pub const ALL: [Self; 3] = [Self::Mqldb, Self::Sqlite, Self::Turso];
+    pub const ALL: [Self; 3] = [Self::Mqlite, Self::Sqlite, Self::Turso];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Mqldb => "mqldb",
+            Self::Mqlite => "mqlite",
             Self::Sqlite => "sqlite",
             Self::Turso => "turso",
         }
@@ -62,17 +62,17 @@ impl fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 
-impl From<mqldb::Error> for Failure {
-    fn from(e: mqldb::Error) -> Self {
+impl From<mqlite::Error> for Failure {
+    fn from(e: mqlite::Error) -> Self {
         Self {
             retryable: matches!(
                 e.kind(),
-                mqldb::ErrorKind::Busy | mqldb::ErrorKind::SerializationFailure
+                mqlite::ErrorKind::Busy | mqlite::ErrorKind::SerializationFailure
             ),
-            uncertain: e.kind() == mqldb::ErrorKind::CommitUnknown,
+            uncertain: e.kind() == mqlite::ErrorKind::CommitUnknown,
             rolled_back: matches!(
                 e.kind(),
-                mqldb::ErrorKind::SerializationFailure | mqldb::ErrorKind::RolledBack
+                mqlite::ErrorKind::SerializationFailure | mqlite::ErrorKind::RolledBack
             ),
             message: e.to_string(),
         }
@@ -278,7 +278,7 @@ const SQL: [&str; 13] = [
 fn statements(engine: Engine) -> Vec<String> {
     SQL.iter()
         .map(|sql| {
-            if engine == Engine::Mqldb {
+            if engine == Engine::Mqlite {
                 (*sql).to_owned()
             } else if *sql == "BEGIN" {
                 "BEGIN IMMEDIATE".to_owned()
@@ -307,7 +307,7 @@ pub trait Worker {
 }
 
 pub enum Database {
-    Mqldb(mqldb::Database),
+    Mqlite(mqlite::Database),
     Sqlite {
         path: PathBuf,
         cache_kib: usize,
@@ -342,28 +342,28 @@ impl Database {
     ) -> Result<Self> {
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
-            Engine::Mqldb => {
-                let mut options = mqldb::DatabaseOptions::default();
+            Engine::Mqlite => {
+                let mut options = mqlite::DatabaseOptions::default();
                 options.cache_size = cache_bytes;
-                options.write_wait = mqldb::WriteWait::Timeout(timeout);
+                options.write_wait = mqlite::WriteWait::Timeout(timeout);
                 if mmdb_candidate {
                     #[cfg(feature = "mmdb-candidate")]
                     {
-                        options.backend = mqldb::Backend::MmdbPrototype;
+                        options.backend = mqlite::Backend::MmdbPrototype;
                     }
                     #[cfg(not(feature = "mmdb-candidate"))]
                     {
                         return Err(Failure::invalid("build with --features mmdb-candidate"));
                     }
                 }
-                let db = mqldb::Database::create_new(path, options)?;
+                let db = mqlite::Database::create_new(path, options)?;
                 let mut conn = db.connect()?;
                 for sql in SCHEMA {
                     conn.execute(sql, &[])?;
                 }
                 conn.execute("CREATE TABLE ledger (id BIGINT PRIMARY KEY, source_id INTEGER NOT NULL, destination_id INTEGER NOT NULL)", &[])?;
                 drop(conn);
-                Ok(Self::Mqldb(db))
+                Ok(Self::Mqlite(db))
             }
             Engine::Sqlite => {
                 let conn = rusqlite::Connection::open(path)?;
@@ -420,21 +420,21 @@ impl Database {
     ) -> Result<Self> {
         let cache_kib = (cache_bytes / 1024 / connections).max(1);
         match engine {
-            Engine::Mqldb => {
-                let mut options = mqldb::DatabaseOptions::default();
+            Engine::Mqlite => {
+                let mut options = mqlite::DatabaseOptions::default();
                 options.cache_size = cache_bytes;
-                options.write_wait = mqldb::WriteWait::Timeout(timeout);
+                options.write_wait = mqlite::WriteWait::Timeout(timeout);
                 if mmdb_candidate {
                     #[cfg(feature = "mmdb-candidate")]
                     {
-                        options.backend = mqldb::Backend::MmdbPrototype;
+                        options.backend = mqlite::Backend::MmdbPrototype;
                     }
                     #[cfg(not(feature = "mmdb-candidate"))]
                     {
                         return Err(Failure::invalid("build with --features mmdb-candidate"));
                     }
                 }
-                Ok(Self::Mqldb(mqldb::Database::open(path, options)?))
+                Ok(Self::Mqlite(mqlite::Database::open(path, options)?))
             }
             Engine::Sqlite => {
                 let conn = rusqlite::Connection::open_with_flags(
@@ -471,16 +471,16 @@ impl Database {
         }
     }
 
-    pub fn writer_stats(&self) -> Option<mqldb::DatabaseStats> {
+    pub fn writer_stats(&self) -> Option<mqlite::DatabaseStats> {
         match self {
-            Self::Mqldb(db) => Some(db.stats()),
+            Self::Mqlite(db) => Some(db.stats()),
             _ => None,
         }
     }
 
     pub fn close(self) -> Result<()> {
         match self {
-            Self::Mqldb(db) => db.close()?,
+            Self::Mqlite(db) => db.close()?,
             Self::Sqlite { keeper, .. } => keeper
                 .into_inner()
                 .map_err(|_| Failure::invalid("SQLite control connection mutex poisoned"))?
@@ -493,10 +493,10 @@ impl Database {
 
     pub fn worker<T>(&self, run: impl FnOnce(&mut dyn Worker) -> Result<T>) -> Result<T> {
         match self {
-            Self::Mqldb(db) => {
+            Self::Mqlite(db) => {
                 let mut conn = db.connect()?;
                 let mut prepared = Vec::new();
-                for sql in statements(Engine::Mqldb) {
+                for sql in statements(Engine::Mqlite) {
                     prepared.push(conn.prepare(&sql)?);
                 }
                 run(&mut MqWorker { conn, prepared })
@@ -544,7 +544,7 @@ impl Database {
 
     pub fn checkpoint(&self) -> Result<()> {
         match self {
-            Self::Mqldb(db) => Ok(db.checkpoint()?),
+            Self::Mqlite(db) => Ok(db.checkpoint()?),
             Self::Sqlite { keeper, .. } => {
                 let conn = keeper
                     .lock()
@@ -588,7 +588,7 @@ impl Database {
             }
         }
         match self {
-            Self::Mqldb(db) => {
+            Self::Mqlite(db) => {
                 let stats = db.storage_stats()?;
                 Ok(MaintenanceStats {
                     native: Some(NativeMaintenance {
@@ -615,7 +615,7 @@ impl Database {
     }
 
     pub fn drain_pending_compaction(&self) -> Result<bool> {
-        if let Self::Mqldb(db) = self
+        if let Self::Mqlite(db) = self
             && db.storage_stats()?.compaction_pending
         {
             db.compact()?;
@@ -722,17 +722,17 @@ fn configure_turso(conn: &turso::Connection, cache_kib: usize, timeout: Duration
 }
 
 struct MqWorker {
-    conn: mqldb::Connection,
-    prepared: Vec<mqldb::PreparedStatement>,
+    conn: mqlite::Connection,
+    prepared: Vec<mqlite::PreparedStatement>,
 }
 
-fn mq_args<T>(args: &[Arg<'_>], run: impl FnOnce(mqldb::Params<'_>) -> T) -> T {
-    let mut values = [mqldb::ValueRef::Null; 4];
+fn mq_args<T>(args: &[Arg<'_>], run: impl FnOnce(mqlite::Params<'_>) -> T) -> T {
+    let mut values = [mqlite::ValueRef::Null; 4];
     for (slot, value) in values.iter_mut().zip(args) {
         *slot = match value {
-            Arg::Integer(i) => mqldb::ValueRef::Integer(*i),
-            Arg::BigInt(i) => mqldb::ValueRef::BigInt(*i),
-            Arg::Text(s) => mqldb::ValueRef::Text(s),
+            Arg::Integer(i) => mqlite::ValueRef::Integer(*i),
+            Arg::BigInt(i) => mqlite::ValueRef::BigInt(*i),
+            Arg::Text(s) => mqlite::ValueRef::Text(s),
         };
     }
     run(&values[..args.len()])
@@ -756,14 +756,14 @@ impl Worker for MqWorker {
         })?;
         while let Some(row) = rows.next()? {
             let integer = match row.get(0) {
-                Some(mqldb::ValueRef::Integer(i)) => i as i64,
-                Some(mqldb::ValueRef::BigInt(i)) => i,
-                _ => return Err(Failure::invalid("mqldb integer result mismatch")),
+                Some(mqlite::ValueRef::Integer(i)) => i as i64,
+                Some(mqlite::ValueRef::BigInt(i)) => i,
+                _ => return Err(Failure::invalid("mqlite integer result mismatch")),
             };
             let text = if text {
                 match row.get(1) {
-                    Some(mqldb::ValueRef::Text(s)) => Some(s),
-                    _ => return Err(Failure::invalid("mqldb text result mismatch")),
+                    Some(mqlite::ValueRef::Text(s)) => Some(s),
+                    _ => return Err(Failure::invalid("mqlite text result mismatch")),
                 }
             } else {
                 None
@@ -778,13 +778,13 @@ impl Worker for MqWorker {
         let mut rows = self.conn.query(&self.prepared[stmt as usize], &[])?;
         while let Some(row) = rows.next()? {
             let integer = |index| match row.get(index) {
-                Some(mqldb::ValueRef::Integer(value)) => Ok(i64::from(value)),
-                Some(mqldb::ValueRef::BigInt(value)) => Ok(value),
+                Some(mqlite::ValueRef::Integer(value)) => Ok(i64::from(value)),
+                Some(mqlite::ValueRef::BigInt(value)) => Ok(value),
                 _ => Err(Failure::invalid("expected integer in oracle row")),
             };
             let payload = if task_rows {
                 match row.get(3) {
-                    Some(mqldb::ValueRef::Text(text)) => Some(text),
+                    Some(mqlite::ValueRef::Text(text)) => Some(text),
                     _ => return Err(Failure::invalid("expected text in oracle row")),
                 }
             } else {

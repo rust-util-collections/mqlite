@@ -800,9 +800,9 @@ pub struct WriterMetrics {
 }
 
 impl WriterMetrics {
-    fn between(before: &mqldb::DatabaseStats, after: &mqldb::DatabaseStats) -> Self {
+    fn between(before: &mqlite::DatabaseStats, after: &mqlite::DatabaseStats) -> Self {
         let ns = |duration: Duration| duration.as_nanos().min(u64::MAX as u128) as u64;
-        let histogram = |before: &mqldb::DurationHistogram, after: &mqldb::DurationHistogram| {
+        let histogram = |before: &mqlite::DurationHistogram, after: &mqlite::DurationHistogram| {
             before
                 .buckets()
                 .zip(after.buckets())

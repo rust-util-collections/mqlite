@@ -1,9 +1,9 @@
 ---
 name: x-review
-description: Review a scoped mqldb change or the whole repository for SQL, transaction, recovery, and compatibility defects. Reconcile confirmed findings with the audit registry.
+description: Review a scoped mqlite change or the whole repository for SQL, transaction, recovery, and compatibility defects. Reconcile confirmed findings with the audit registry.
 ---
 
-# Review mqldb
+# Review mqlite
 
 Use `$x-review [scope] [--fix]`. The default scope is the latest commit. Resolve the scope and record baseline ownership using the [workflow guide](../../../docs/ai/workflows.md#establish-the-scope).
 

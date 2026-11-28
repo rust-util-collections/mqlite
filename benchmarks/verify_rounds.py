@@ -23,7 +23,7 @@ def read(path):
 
 
 def inspect_interrupted(path, manifest, round_number, manifest_hash, dataset_hash):
-    engines = ["mqldb", "sqlite", "turso"]
+    engines = ["mqlite", "sqlite", "turso"]
     rotation = (round_number // 2) % 3
     engines = engines[rotation:] + engines[:rotation]
     if round_number % 2:
@@ -92,7 +92,7 @@ def audit(directory):
     seed = read(seed_root / "index.json")
     require(seed["manifest_sha256"] == manifest_hash and seed["dataset_sha256"] == dataset, "seed index belongs to different inputs")
     actual_names = []
-    for engine in ("mqldb", "sqlite", "turso"):
+    for engine in ("mqlite", "sqlite", "turso"):
         database = seed_root / engine / "db"
         if database.is_dir():
             actual_names.extend(str(path.relative_to(seed_root)) for path in database.iterdir())

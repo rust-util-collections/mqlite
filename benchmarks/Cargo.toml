@@ -1,11 +1,11 @@
 [package]
-name = "mqldb-benchmarks"
+name = "mqlite-benchmarks"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [dependencies]
-mqldb = { path = ".." }
+mqlite = { path = ".." }
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
 turso = { version = "=0.8.4", default-features = false, features = ["mimalloc"] }
 futures = "0.3"
@@ -16,7 +16,7 @@ tempfile = "3"
 
 [features]
 storage-study = ["dep:mmdb", "dep:redb"]
-mmdb-candidate = ["mqldb/mmdb-prototype"]
+mmdb-candidate = ["mqlite/mmdb-prototype"]
 
 [dependencies.mmdb]
 version = "=6.0.5"

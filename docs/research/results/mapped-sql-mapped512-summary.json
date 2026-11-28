@@ -84,7 +84,7 @@
   "trials": [
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 1,
@@ -285,7 +285,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 1,
@@ -486,7 +486,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 1,
@@ -687,7 +687,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 1,
@@ -888,7 +888,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 4,
@@ -1089,7 +1089,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 4,
@@ -1290,7 +1290,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 16,
@@ -1491,7 +1491,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "point",
         "connections": 16,
@@ -1692,7 +1692,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "range",
         "connections": 1,
@@ -1893,7 +1893,7 @@
     },
     {
       "round": 0,
-      "engine": "mqldb",
+      "engine": "mqlite",
       "scenario": {
         "family": "range",
         "connections": 1,

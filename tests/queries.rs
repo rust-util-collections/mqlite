@@ -2,12 +2,12 @@
 
 mod support;
 
-use mqldb::{Database, Value, ValueRef};
+use mqlite::{Database, Value, ValueRef};
 
 #[test]
 fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let db = Database::create_new(&dir.path().join("tasks.mqldb"), support::options())?;
+    let db = Database::create_new(&dir.path().join("tasks.mqlite"), support::options())?;
     let mut conn = db.connect()?;
     conn.execute(
         "CREATE TABLE task (id INTEGER PRIMARY KEY, title TEXT)",
@@ -31,8 +31,8 @@ fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::e
 }
 
 #[test]
-fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqldb::Result<()> {
-    use mqldb::{ErrorKind, Mode};
+fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqlite::Result<()> {
+    use mqlite::{ErrorKind, Mode};
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut connection = db.connect()?;
@@ -117,7 +117,7 @@ fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqldb:
 }
 
 #[test]
-fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqldb::Result<()> {
+fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut reader = db.connect()?;
@@ -178,7 +178,7 @@ fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqldb::Result<(
 }
 
 #[test]
-fn point_keys_keep_variable_lengths_numeric_widths_and_null_semantics() -> mqldb::Result<()> {
+fn point_keys_keep_variable_lengths_numeric_widths_and_null_semantics() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
@@ -229,10 +229,10 @@ fn point_keys_keep_variable_lengths_numeric_widths_and_null_semantics() -> mqldb
 }
 
 fn all(
-    conn: &mut mqldb::Connection,
+    conn: &mut mqlite::Connection,
     sql: &str,
     params: &[ValueRef<'_>],
-) -> mqldb::Result<Vec<Vec<Value>>> {
+) -> mqlite::Result<Vec<Vec<Value>>> {
     let mut rows = conn.query(sql, params)?;
     let mut values = Vec::new();
     while let Some(row) = rows.next()? {
@@ -242,7 +242,7 @@ fn all(
 }
 
 #[test]
-fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqldb::Result<()> {
+fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("tasks"), support::options())?;
     let mut conn = db.connect()?;
@@ -295,7 +295,7 @@ fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqldb::Result
 }
 
 #[test]
-fn explain_reports_effective_bounds_coverage_filters_and_safe_limit_position() -> mqldb::Result<()>
+fn explain_reports_effective_bounds_coverage_filters_and_safe_limit_position() -> mqlite::Result<()>
 {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
@@ -303,14 +303,16 @@ fn explain_reports_effective_bounds_coverage_filters_and_safe_limit_position() -
     conn.execute("CREATE TABLE t(a INTEGER,b INTEGER,u INTEGER UNIQUE,bucket INTEGER,flag BOOLEAN,PRIMARY KEY(a,b))", &[])?;
     conn.execute("CREATE INDEX bucket_idx ON t(bucket)", &[])?;
     conn.execute("INSERT INTO t VALUES(1,2,3,4,TRUE),(5,6,7,8,FALSE)", &[])?;
-    let explain =
-        |c: &mut mqldb::Connection, sql: &str, args: mqldb::Params<'_>| -> mqldb::Result<String> {
-            let row = c.query_optional(sql, args)?.unwrap();
-            let Some(ValueRef::Text(plan)) = row.get(0) else {
-                panic!("expected plan text")
-            };
-            Ok(plan.to_owned())
+    let explain = |c: &mut mqlite::Connection,
+                   sql: &str,
+                   args: mqlite::Params<'_>|
+     -> mqlite::Result<String> {
+        let row = c.query_optional(sql, args)?.unwrap();
+        let Some(ValueRef::Text(plan)) = row.get(0) else {
+            panic!("expected plan text")
         };
+        Ok(plan.to_owned())
+    };
     let plan = explain(
         &mut conn,
         "EXPLAIN SELECT a FROM t WHERE u=$1 AND a=$2",
@@ -367,7 +369,7 @@ fn explain_reports_effective_bounds_coverage_filters_and_safe_limit_position() -
 }
 
 #[test]
-fn typed_operators_bounds_and_null_ordering() -> mqldb::Result<()> {
+fn typed_operators_bounds_and_null_ordering() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
@@ -377,7 +379,7 @@ fn typed_operators_bounds_and_null_ordering() -> mqldb::Result<()> {
     )?;
     c.execute("CREATE INDEX by_value ON \"Mixed\"(v)", &[])?;
     c.execute("INSERT INTO \"Mixed\" VALUES (1,NULL,'a','\\x00ff'::bytea),(2,-10,'b','\\x'::bytea),(3,10,'c','\\x01'::bytea),(4,0,'d',NULL)", &[])?;
-    let ids = |c: &mut mqldb::Connection, sql: &str| -> mqldb::Result<Vec<i32>> {
+    let ids = |c: &mut mqlite::Connection, sql: &str| -> mqlite::Result<Vec<i32>> {
         Ok(all(c, sql, &[])?
             .into_iter()
             .map(|r| match &r[0] {
@@ -425,17 +427,17 @@ fn typed_operators_bounds_and_null_ordering() -> mqldb::Result<()> {
         c.query_optional("SELECT 2147483647 + 1", &[])
             .unwrap_err()
             .kind(),
-        mqldb::ErrorKind::NumericOverflow
+        mqlite::ErrorKind::NumericOverflow
     );
     assert_eq!(
         c.query_optional("SELECT 1 / 0", &[]).unwrap_err().kind(),
-        mqldb::ErrorKind::DivisionByZero
+        mqlite::ErrorKind::DivisionByZero
     );
     Ok(())
 }
 
 #[test]
-fn joins_and_grouping_match_their_relational_results() -> mqldb::Result<()> {
+fn joins_and_grouping_match_their_relational_results() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
@@ -503,7 +505,7 @@ fn joins_and_grouping_match_their_relational_results() -> mqldb::Result<()> {
             .values(),
         &[Value::BigInt(4)]
     );
-    let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+    let mut tx = c.transaction(mqlite::Mode::ReadWrite)?;
     tx.execute("INSERT INTO child VALUES (14,2,8)", &[])?;
     let mut rows = tx.query(
         "SELECT a.id, b.id FROM child a JOIN child b ON a.pid=b.pid ORDER BY a.id,b.id LIMIT 2",
@@ -523,8 +525,8 @@ fn joins_and_grouping_match_their_relational_results() -> mqldb::Result<()> {
 }
 
 #[test]
-fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqldb::Result<()> {
-    use mqldb::ErrorKind;
+fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite::Result<()> {
+    use mqlite::ErrorKind;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut connection = db.connect()?;
@@ -616,7 +618,7 @@ fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqldb:
 }
 
 #[test]
-fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mqldb::Result<()> {
+fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut a = db.connect()?;
@@ -634,9 +636,9 @@ fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mq
         b.query_optional(&lookup, &[ValueRef::Integer(1)])
             .unwrap_err()
             .kind(),
-        mqldb::ErrorKind::WrongConnection
+        mqlite::ErrorKind::WrongConnection
     );
-    let mut old = a.transaction(mqldb::Mode::ReadOnly)?;
+    let mut old = a.transaction(mqlite::Mode::ReadOnly)?;
     b.execute("DROP TABLE t", &[])?;
     b.execute("CREATE TABLE t (value BIGINT, id INTEGER PRIMARY KEY)", &[])?;
     b.execute("INSERT INTO t VALUES (55,1)", &[])?;
@@ -658,7 +660,7 @@ fn prepared_plan_rebinds_after_schema_changes_and_wrong_connection_fails() -> mq
 
 #[test]
 fn prepared_lookup_cannot_reuse_private_catalog_bindings_across_savepoint_rollback()
--> mqldb::Result<()> {
+-> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut connection = db.connect()?;
@@ -670,7 +672,7 @@ fn prepared_lookup_cannot_reuse_private_catalog_bindings_across_savepoint_rollba
         connection.query_optional(&query, &args)?.unwrap().get(0),
         Some(ValueRef::Text("committed"))
     );
-    let mut tx = connection.transaction(mqldb::Mode::ReadWrite)?;
+    let mut tx = connection.transaction(mqlite::Mode::ReadWrite)?;
     tx.execute("SAVEPOINT original", &[])?;
     tx.execute("DROP TABLE item", &[])?;
     tx.execute(

@@ -2,7 +2,7 @@
 
 mod support;
 
-use mqldb::{Database, ErrorKind, Mode, Result, ValueRef};
+use mqlite::{Database, ErrorKind, Mode, Result, ValueRef};
 
 #[test]
 fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes() -> Result<()> {

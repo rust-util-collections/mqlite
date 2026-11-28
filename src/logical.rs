@@ -18,7 +18,7 @@ use crate::storage::{
 use crate::txn::TxnView;
 use crate::{Database, DatabaseOptions, Error, ErrorKind, Mode, Result, WriteWait};
 
-const MAGIC: &[u8; 16] = b"mqldb-logical-v1";
+const MAGIC: &[u8] = b"mqlite-logical-v1";
 const DESCRIPTOR_LIMIT: usize = 1024 * 1024;
 const ROW: u8 = 1;
 const END: u8 = 0;
@@ -253,10 +253,10 @@ impl Database {
         }
         let file = File::open(source).map_err(Error::io)?;
         let mut decoder = Decoder::new(BufReader::new(file));
-        if &decoder.array::<16>()? != MAGIC {
+        if decoder.array::<{ MAGIC.len() }>()? != MAGIC {
             return Err(Error::new(
                 ErrorKind::InvalidDatabase,
-                "not a logical mqldb export",
+                "not a logical mqlite export",
             ));
         }
         if u32::from_be_bytes(decoder.array()?) != LOGICAL_FORMAT_VERSION {
@@ -277,7 +277,7 @@ impl Database {
         }
 
         let staging = tempfile::Builder::new()
-            .prefix(".mqldb-logical-import-")
+            .prefix(".mqlite-logical-import-")
             .tempdir_in(backup::parent(target))
             .map_err(Error::io)?;
         let path = staging.path().join("database");

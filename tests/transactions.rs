@@ -2,13 +2,13 @@
 
 mod support;
 
-use mqldb::{Database, Mode, ValueRef};
+use mqlite::{Database, Mode, ValueRef};
 
 #[test]
 fn rolled_back_insert_is_invisible_to_another_connection() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
-    let db = Database::create_new(&dir.path().join("tasks.mqldb"), support::options())?;
+    let db = Database::create_new(&dir.path().join("tasks.mqlite"), support::options())?;
     let mut writer = db.connect()?;
     let mut reader = db.connect()?;
     writer.execute("CREATE TABLE task (id INTEGER PRIMARY KEY)", &[])?;
@@ -24,13 +24,13 @@ fn rolled_back_insert_is_invisible_to_another_connection() -> Result<(), Box<dyn
     Ok(())
 }
 
-fn one(conn: &mut mqldb::Connection, sql: &str) -> mqldb::Result<mqldb::OwnedRow> {
+fn one(conn: &mut mqlite::Connection, sql: &str) -> mqlite::Result<mqlite::OwnedRow> {
     Ok(conn.query_optional(sql, &[])?.expect("expected one row"))
 }
 
 #[test]
-fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqldb::Result<()> {
-    use mqldb::{Completion, ErrorKind, Value};
+fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqlite::Result<()> {
+    use mqlite::{Completion, ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut a = db.connect()?;
@@ -94,8 +94,8 @@ fn nested_same_name_sql_savepoints_restore_data_indexes_and_schema() -> mqldb::R
 }
 
 #[test]
-fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqldb::Result<()> {
-    use mqldb::{Completion, ErrorKind, Value};
+fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqlite::Result<()> {
+    use mqlite::{Completion, ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
@@ -152,8 +152,8 @@ fn sql_and_guard_use_the_same_failure_and_rollback_semantics() -> mqldb::Result<
 }
 
 #[test]
-fn failed_multirow_autocommit_and_returning_are_atomic() -> mqldb::Result<()> {
-    use mqldb::{ErrorKind, Value};
+fn failed_multirow_autocommit_and_returning_are_atomic() -> mqlite::Result<()> {
+    use mqlite::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
@@ -193,8 +193,8 @@ fn failed_multirow_autocommit_and_returning_are_atomic() -> mqldb::Result<()> {
 }
 
 #[test]
-fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqldb::Result<()> {
-    use mqldb::{ErrorKind, WriteWait};
+fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqlite::Result<()> {
+    use mqlite::{ErrorKind, WriteWait};
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut a = db.connect()?;
@@ -236,8 +236,8 @@ fn explicit_writer_drop_and_closure_abort_release_the_slot() -> mqldb::Result<()
 }
 
 #[test]
-fn public_writer_queue_preserves_fifo_across_cancellation_and_expiry() -> mqldb::Result<()> {
-    use mqldb::{CancellationToken, Completion, ErrorKind, WriteWait};
+fn public_writer_queue_preserves_fifo_across_cancellation_and_expiry() -> mqlite::Result<()> {
+    use mqlite::{CancellationToken, Completion, ErrorKind, WriteWait};
     use std::{
         thread,
         time::{Duration, Instant},
@@ -269,7 +269,7 @@ fn public_writer_queue_preserves_fifo_across_cancellation_and_expiry() -> mqldb:
         let token = cancel.clone();
         workers.push((
             id,
-            thread::spawn(move || -> mqldb::Result<()> {
+            thread::spawn(move || -> mqlite::Result<()> {
                 let mut connection = db.connect()?;
                 if id == 2 {
                     connection.set_write_cancellation(Some(token));
@@ -352,8 +352,8 @@ fn public_writer_queue_preserves_fifo_across_cancellation_and_expiry() -> mqldb:
 }
 
 #[test]
-fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
-    use mqldb::Value;
+fn concurrent_read_modify_write_keeps_every_increment() -> mqlite::Result<()> {
+    use mqlite::Value;
     use std::sync::{Arc, Barrier};
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
@@ -368,7 +368,7 @@ fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
         .map(|_| {
             let db = db.clone();
             let barrier = barrier.clone();
-            std::thread::spawn(move || -> mqldb::Result<()> {
+            std::thread::spawn(move || -> mqlite::Result<()> {
                 let mut c = db.connect()?;
                 let read = c.prepare("SELECT n FROM counter WHERE id=1")?;
                 let write = c.prepare("UPDATE counter SET n=$1 WHERE id=1")?;
@@ -387,7 +387,7 @@ fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
                         match result {
                             Ok(()) => break,
                             Err(error)
-                                if error.kind() == mqldb::ErrorKind::SerializationFailure
+                                if error.kind() == mqlite::ErrorKind::SerializationFailure
                                     && attempts < 100 =>
                             {
                                 attempts += 1;
@@ -411,8 +411,8 @@ fn concurrent_read_modify_write_keeps_every_increment() -> mqldb::Result<()> {
 }
 
 #[test]
-fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mqldb::Result<()> {
-    use mqldb::Value;
+fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mqlite::Result<()> {
+    use mqlite::Value;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut c = db.connect()?;
@@ -446,8 +446,8 @@ fn releasing_an_outer_marker_preserves_the_earliest_image_in_its_parent() -> mql
 }
 
 #[test]
-fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqldb::Result<()> {
-    use mqldb::{ErrorKind, Value};
+fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqlite::Result<()> {
+    use mqlite::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
     let mut options = support::options();
     options.undo_memory_limit = 1024;
@@ -476,8 +476,8 @@ fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqldb::Result<()> 
 }
 
 #[test]
-fn point_update_returning_budget_failure_rolls_back_the_write() -> mqldb::Result<()> {
-    use mqldb::{ErrorKind, Value};
+fn point_update_returning_budget_failure_rolls_back_the_write() -> mqlite::Result<()> {
+    use mqlite::{ErrorKind, Value};
     let dir = tempfile::tempdir().unwrap();
     let mut options = support::options();
     options.statement_memory_limit = 1024;
@@ -503,7 +503,7 @@ fn point_update_returning_budget_failure_rolls_back_the_write() -> mqldb::Result
         &[Value::Integer(0)]
     );
     {
-        let mut tx = c.transaction(mqldb::Mode::ReadWrite)?;
+        let mut tx = c.transaction(mqlite::Mode::ReadWrite)?;
         tx.execute("SAVEPOINT s", &[])?;
         let error = tx
             .query(returning, &[])
@@ -523,8 +523,8 @@ fn point_update_returning_budget_failure_rolls_back_the_write() -> mqldb::Result
 }
 
 #[test]
-fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqldb::Result<()> {
-    use mqldb::Value;
+fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqlite::Result<()> {
+    use mqlite::Value;
     use std::sync::mpsc;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
@@ -541,7 +541,7 @@ fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqldb:
     assert_eq!(db.stats().active_readers, 1);
     let (send, received) = mpsc::channel();
     let writer = db.clone();
-    let handle = std::thread::spawn(move || -> mqldb::Result<()> {
+    let handle = std::thread::spawn(move || -> mqlite::Result<()> {
         let mut c = writer.connect()?;
         let update = c.prepare("UPDATE t SET n=n+1 WHERE id=1")?;
         for n in 1..=32 {

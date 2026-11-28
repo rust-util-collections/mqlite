@@ -1,6 +1,6 @@
 # Rust modules, dependencies, and ownership
 
-Author: `ktmlm <hui.fan@mail.ru>`. The proposed implementation uses a single `mqldb` library crate. Application behavior follows the [system design](../design.md).
+Author: `ktmlm <hui.fan@mail.ru>`. The proposed implementation uses a single `mqlite` library crate. Application behavior follows the [system design](../design.md).
 
 ## Module boundaries
 
@@ -44,7 +44,7 @@ Planning and execution use logical identifiers such as `TableId` and `IndexId`, 
 
 ## Calling conventions
 
-These public signature sketches omit fields and method bodies. Examples and compile tests use the crate root. `Input` can reference SQL text or a prepared handle associated with a connection. `Params` borrows parameters for one call. `Result` carries mqldb's error type.
+These public signature sketches omit fields and method bodies. Examples and compile tests use the crate root. `Input` can reference SQL text or a prepared handle associated with a connection. `Params` borrows parameters for one call. `Result` carries mqlite's error type.
 
 ```rust
 impl Database {

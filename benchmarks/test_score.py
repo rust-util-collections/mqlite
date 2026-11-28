@@ -87,13 +87,13 @@ class GateTest(unittest.TestCase):
                     range(2), range(len(scenarios)), score.MODES, score.ENGINES
                 ):
                     if mode == "throughput":
-                        n = 120 if engine == "mqldb" else 100
+                        n = 120 if engine == "mqlite" else 100
                         wall = 1_000_000_000
                         latency = []
                     else:
                         n = 5
                         wall = 1_000_000_000
-                        latency = [100 if engine == "mqldb" else 120] * n
+                        latency = [100 if engine == "mqlite" else 120] * n
                     record = {
                         "manifest_sha256": digest,
                         "dataset_sha256": "synthetic-dataset",
@@ -103,7 +103,7 @@ class GateTest(unittest.TestCase):
                         "engine": engine,
                         "measurement": mode,
                         "baseline_configuration": {
-                            "mqldb": "redb Immediate; FIFO bounded admission",
+                            "mqlite": "redb Immediate; FIFO bounded admission",
                             "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
                             "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
                         }[engine],
@@ -144,18 +144,18 @@ class GateTest(unittest.TestCase):
 
     def test_small_regression_allowed_but_large_regression_fails(self):
         def change(i, record):
-            if record["engine"] == "mqldb" and record["measurement"] == "latency" and i == 0:
+            if record["engine"] == "mqlite" and record["measurement"] == "latency" and i == 0:
                 record["sample"]["measured"]["latency_ns"] = [123] * 5
         self.assertTrue(self.run_case(change)["pass"])
 
         def large(i, record):
-            if record["engine"] == "mqldb" and record["measurement"] == "latency" and i == 0:
+            if record["engine"] == "mqlite" and record["measurement"] == "latency" and i == 0:
                 record["sample"]["measured"]["latency_ns"] = [130] * 5
         self.assertFalse(self.run_case(large)["pass"])
 
     def test_too_many_small_regressions_fail(self):
         def change(i, record):
-            if record["engine"] == "mqldb" and record["measurement"] == "latency" and i < 13:
+            if record["engine"] == "mqlite" and record["measurement"] == "latency" and i < 13:
                 record["sample"]["measured"]["latency_ns"] = [123] * 5
         self.assertFalse(self.run_case(change)["pass"])
 
@@ -165,7 +165,7 @@ class GateTest(unittest.TestCase):
 
     def test_late_results_cannot_be_dropped(self):
         def change(i, record):
-            if i == 0 and record["engine"] == "mqldb":
+            if i == 0 and record["engine"] == "mqlite":
                 record["sample"]["measured"]["late"] = 1
         with self.assertRaisesRegex(ValueError, "unsuccessful"):
             self.run_case(change)
@@ -179,7 +179,7 @@ class GateTest(unittest.TestCase):
         report = self.run_case(change)
         self.assertTrue(report["pass"])
         cell = next(c for c in report["baselines"]["sqlite"]["cells"] if c["metric"] == "latency")
-        self.assertAlmostEqual(cell["absolute_geometric_means"]["mqldb"], 100)
+        self.assertAlmostEqual(cell["absolute_geometric_means"]["mqlite"], 100)
         self.assertAlmostEqual(cell["absolute_geometric_means"]["sqlite"], 120)
 
     def test_histogram_and_open_loop_oracle_must_reconcile(self):
@@ -208,15 +208,15 @@ class GateTest(unittest.TestCase):
 
     def test_writer_histogram_counts_and_quantile_bounds_are_reported(self):
         def change(_, record):
-            if record["engine"] == "mqldb":
+            if record["engine"] == "mqlite":
                 writer = record["sample"]["writer_metrics"]
                 writer.update(admitted=10, rejected=1, admitted_wait_histogram=[[7,9],[31,1]], rejected_wait_histogram=[[63,1]], hold_histogram=[[127,10]], commit_histogram=[[63,10]])
         report=self.run_case(change)
-        cell=next(c for c in report["resource_diagnostics"] if c["engine"]=="mqldb")
+        cell=next(c for c in report["resource_diagnostics"] if c["engine"]=="mqlite")
         timing=cell["writer_duration_upper_bounds_ns"]["admitted_wait_histogram"]
         self.assertEqual(timing,{"count":20,"p50":7,"p95":31,"p99":31})
         def invalid(_, record):
-            if record["engine"]=="mqldb":record["sample"]["writer_metrics"]["admitted"]=1
+            if record["engine"]=="mqlite":record["sample"]["writer_metrics"]["admitted"]=1
         with self.assertRaisesRegex(ValueError,"timing count mismatch"):
             self.run_case(invalid)
 

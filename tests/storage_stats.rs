@@ -2,10 +2,10 @@
 
 mod support;
 
-use mqldb::{Database, ErrorKind};
+use mqlite::{Database, ErrorKind};
 
 #[test]
-fn storage_gauges_are_available_throughout_open_lifetime() -> mqldb::Result<()> {
+fn storage_gauges_are_available_throughout_open_lifetime() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let options = support::options();
     let db = Database::create_new(&dir.path().join("db"), options.clone())?;
@@ -23,7 +23,7 @@ fn storage_gauges_are_available_throughout_open_lifetime() -> mqldb::Result<()> 
     assert!(after.cache_read_hits >= before.cache_read_hits);
     assert!(after.cache_read_misses >= before.cache_read_misses);
     #[cfg(feature = "mmdb-prototype")]
-    if options.backend == mqldb::Backend::MmdbPrototype {
+    if options.backend == mqlite::Backend::MmdbPrototype {
         assert!(after.bytes_written.unwrap() > before.bytes_written.unwrap());
         assert!(after.logical_cache_bytes > 0);
         assert!(after.memtable_bytes > 0);
@@ -37,8 +37,8 @@ fn storage_gauges_are_available_throughout_open_lifetime() -> mqldb::Result<()> 
 }
 
 #[test]
-fn ddl_writer_hold_and_commit_metrics_are_separate_from_data_writes() -> mqldb::Result<()> {
-    use mqldb::Mode;
+fn ddl_writer_hold_and_commit_metrics_are_separate_from_data_writes() -> mqlite::Result<()> {
+    use mqlite::Mode;
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), support::options())?;
     let mut connection = db.connect()?;
@@ -75,8 +75,8 @@ fn ddl_writer_hold_and_commit_metrics_are_separate_from_data_writes() -> mqldb::
 
 #[test]
 fn offline_checkpoint_and_compaction_preserve_data_and_require_drained_connections()
--> mqldb::Result<()> {
-    use mqldb::ValueRef;
+-> mqlite::Result<()> {
+    use mqlite::ValueRef;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let options = support::options();

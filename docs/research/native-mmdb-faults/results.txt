@@ -11,7 +11,7 @@ db::tests::recovery_preserves_a_wal_with_trailing_batch_bytes: ok
 db::tests::recovery_keeps_long_same_key_runs_in_separate_wal_generations: ok
 
 Public SQL probe (test-only native hooks):
-mqldb_source=1f8b286b0e2110ddf58064a752c6fb9aedfb17fb
+mqlite_source=1f8b286b0e2110ddf58064a752c6fb9aedfb17fb
 native_fault=1 writers=1 commit_unknown=1 known_rejected=0 recovered=1 verified=true
 native_fault=1 writers=8 commit_unknown=8 known_rejected=0 recovered=8 verified=true
 native_fault=2 writers=1 commit_unknown=1 known_rejected=0 recovered=0 verified=true

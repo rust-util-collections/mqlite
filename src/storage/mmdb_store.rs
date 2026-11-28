@@ -845,7 +845,7 @@ impl Store {
         if meta(layout::MARKER_KEY)?.as_deref() != Some(layout::MARKER) {
             return Err(Error::new(
                 ErrorKind::InvalidDatabase,
-                "missing mqldb marker",
+                "missing mqlite marker",
             ));
         }
         if meta(layout::FORMAT_KEY)?.as_deref() != Some(&layout::FORMAT_VERSION.to_be_bytes())
@@ -895,7 +895,7 @@ impl Store {
         });
         let worker_core = core.clone();
         let worker = thread::Builder::new()
-            .name("mqldb-mmdb-commit".to_owned())
+            .name("mqlite-mmdb-commit".to_owned())
             .spawn(move || {
                 if let Err(payload) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_core.run()))

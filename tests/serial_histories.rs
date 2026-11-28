@@ -2,7 +2,7 @@
 
 mod support;
 
-use mqldb::{Database, ErrorKind, Mode, Result, ValueRef};
+use mqlite::{Database, ErrorKind, Mode, Result, ValueRef};
 use std::{
     sync::{Arc, Barrier},
     thread,
@@ -30,7 +30,7 @@ enum Observed {
 }
 
 impl Operation {
-    fn run(self, tx: &mut mqldb::Transaction<'_>) -> Result<Observed> {
+    fn run(self, tx: &mut mqlite::Transaction<'_>) -> Result<Observed> {
         let id = |key: usize| ValueRef::Integer(key as i32);
         Ok(match self {
             Self::Point(key) => {
@@ -109,7 +109,7 @@ impl Operation {
 }
 
 fn aggregate(
-    tx: &mut mqldb::Transaction<'_>,
+    tx: &mut mqlite::Transaction<'_>,
     sql: &str,
     params: &[ValueRef<'_>],
 ) -> Result<Observed> {

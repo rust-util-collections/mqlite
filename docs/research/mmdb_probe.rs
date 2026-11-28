@@ -1,9 +1,9 @@
-//! MMDB 6.0.5 probe for the mqldb design. Run on Linux with a fresh directory.
+//! MMDB 6.0.5 probe for the mqlite design. Run on Linux with a fresh directory.
 //!
 //! From the repository root, using stable Rust and Cargo:
 //!
 //!     probe=$(mktemp -d)
-//!     cargo init --quiet --bin --name mqldb-mmdb-probe "$probe"
+//!     cargo init --quiet --bin --name mqlite-mmdb-probe "$probe"
 //!     cp docs/research/mmdb_probe.rs "$probe/src/main.rs"
 //!     (cd "$probe" && cargo add mmdb@=6.0.5 && cargo run --locked -- run "$probe/rounds")
 //!
@@ -205,7 +205,7 @@ fn main() -> Result<()> {
         [_, mode, path] if mode == "write" => writer(Path::new(path)),
         [_, mode, path] if mode == "read" => reader(Path::new(path)),
         _ => {
-            eprintln!("usage: mqldb-mmdb-probe (run FRESH_DIR | write FRESH_DB | read DB)");
+            eprintln!("usage: mqlite-mmdb-probe (run FRESH_DIR | write FRESH_DB | read DB)");
             process::exit(2)
         }
     }

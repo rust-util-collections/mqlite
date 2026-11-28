@@ -8,7 +8,7 @@ import math
 import pathlib
 import sys
 
-ENGINES = {"mqldb", "sqlite", "turso"}
+ENGINES = {"mqlite", "sqlite", "turso"}
 MASK = (1 << 64) - 1
 
 
@@ -61,7 +61,7 @@ def capacity_only(counts):
 def engine_configuration(manifest, engine):
     candidate = manifest.get("mmdb_candidate", False)
     configurations = {
-        "mqldb": "experimental MMDB WalSync; serializable validation and grouped commits" if candidate else "redb Immediate; FIFO bounded admission",
+        "mqlite": "experimental MMDB WalSync; serializable validation and grouped commits" if candidate else "redb Immediate; FIFO bounded admission",
         "sqlite": "WAL, synchronous FULL, BEGIN IMMEDIATE",
         "turso": "local WAL, synchronous FULL, BEGIN IMMEDIATE",
     }
@@ -72,14 +72,14 @@ def engine_configuration(manifest, engine):
     mapping = manifest.get("sst_mapping_bytes", 0)
     if mapping:
         detail = {
-            "mqldb": f"bounded native SST mapping allowance {mapping} bytes" if candidate else "positional storage reader",
+            "mqlite": f"bounded native SST mapping allowance {mapping} bytes" if candidate else "positional storage reader",
             "sqlite": f"verified mmap_size={mapping} bytes per connection",
             "turso": "no configurable file-mapping option in pinned SDK",
         }[engine]
         result += "; " + detail
     index = manifest.get("sst_index_bytes", 0)
     block = manifest.get("sst_block_bytes", 8192)
-    if engine == "mqldb" and candidate and (index or block != 8192):
+    if engine == "mqlite" and candidate and (index or block != 8192):
         result += f"; retained SST index budget {index} bytes (inside common engine-cache budget); block size {block} bytes"
     return result
 

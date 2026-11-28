@@ -27,8 +27,8 @@
   "calibration": {
     "template_sha256": "a83010d404a17eb9d6dca5133c5398718ef49f3c064d6f1ffa216599602244bc",
     "throughput_manifest_sha256": "bdb55ed0007b5600b59d89c77f33edd00ffcdf176db745bb8dc5c4c8fc6879b9",
-    "throughput_samples_sha256": "0bf6eddb44913e243b046dc3c8c44371712a0950fdc93f05ebe6ca85aafe2f72",
-    "latency_samples_sha256": "5d25680a46e628360cd1192f5f2be96a405a06f0300122dc23e4b7f341ef00ee",
+    "throughput_samples_sha256": "30ea5d47de427c985eb3139c9d768e7c086f13605255788c111d0bd8ef1e5d4d",
+    "latency_samples_sha256": "1201df2f0c2744f277afa2c5653c3f6af1b2d9e8d6031bf0b05b7c976a83374e",
     "registered_config_sha256": "850410ae5d19bdcb4c1c717bc349d1d5182aae4e21a4a6c7d01a4b8817eb4abc",
     "environment_sha256": "defd4bac2c60200c9e34c115eea9af628699508bc135964c0ea7194ba930a2cc",
     "platform_fingerprint": "1a88fafd46a5b321c57e6fea317982dbdade895a30526da5358da9e3b9c678f8",

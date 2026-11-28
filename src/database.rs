@@ -33,7 +33,7 @@ impl Database {
         Ok(Self::from_store(store, options))
     }
 
-    /// Open an existing mqldb file.
+    /// Open an existing mqlite file.
     pub fn open(path: &Path, options: DatabaseOptions) -> Result<Self> {
         let store = Store::open(path, &options)?;
         #[cfg(feature = "mmdb-prototype")]

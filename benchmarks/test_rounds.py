@@ -19,7 +19,7 @@ def make_bundle(root):
     dataset = "d" * 64
     seeds = root / "seed-images"
     seed_files = []
-    for engine in ("mqldb", "sqlite", "turso"):
+    for engine in ("mqlite", "sqlite", "turso"):
         path = seeds / engine / "db"
         path.parent.mkdir(parents=True)
         path.write_bytes(engine.encode())
@@ -28,12 +28,12 @@ def make_bundle(root):
     round_dir = root / "rounds" / "0000"
     round_dir.mkdir(parents=True)
     counts = {"requests": 1, "successes": 1, "attempts": 1, "retries": 0, "failed": 0, "late": 0, "omitted": 0, "unknown": 0}
-    record = {"manifest_sha256": manifest_hash, "dataset_sha256": dataset, "round": 0, "seed": (5 * 0x9E3779B97F4A7C15) & ((1 << 64) - 1), "scenario": scenario, "engine": "mqldb", "measurement": "throughput", "error": None, "sample": {"verified": True,"wall_ns":100_000_000,"oracle_sha256":"a"*64,"warmup": counts, "measured": counts}}
+    record = {"manifest_sha256": manifest_hash, "dataset_sha256": dataset, "round": 0, "seed": (5 * 0x9E3779B97F4A7C15) & ((1 << 64) - 1), "scenario": scenario, "engine": "mqlite", "measurement": "throughput", "error": None, "sample": {"verified": True,"wall_ns":100_000_000,"oracle_sha256":"a"*64,"warmup": counts, "measured": counts}}
     partial = round_dir / "attempt-0000.jsonl"
     partial.write_bytes(json.dumps(record).encode() + b"\n{\"sample\":")
     write(round_dir / "interrupted-0000.json", {"reason": "external process interruption", "sha256": sha(partial), "progress": {"complete_records": 1, "torn_tail": True}})
     accepted_path = round_dir / "attempt-0001.jsonl"
-    accepted_path.write_bytes(b"".join((json.dumps(dict(record, engine=engine, measurement=mode)) + "\n").encode() for mode in ("throughput", "latency") for engine in ("mqldb", "sqlite", "turso")))
+    accepted_path.write_bytes(b"".join((json.dumps(dict(record, engine=engine, measurement=mode)) + "\n").encode() for mode in ("throughput", "latency") for engine in ("mqlite", "sqlite", "turso")))
     accepted = {"round": 0, "attempt": 1, "records": 6, "sha256": sha(accepted_path)}
     write(round_dir / "accepted.json", accepted)
     (root / "samples.jsonl").write_bytes(accepted_path.read_bytes())

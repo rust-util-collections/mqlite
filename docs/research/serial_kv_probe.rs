@@ -1,4 +1,4 @@
-//! Single-writer storage timing for mqldb on a local filesystem.
+//! Single-writer storage timing for mqlite on a local filesystem.
 //!
 //! Each fresh database starts with 32 eight-byte keys and eight-byte counters.
 //! One thread reads a counter, adds one and commits immediately. It cycles

@@ -4,7 +4,7 @@ A prepared handle does not borrow the connection. A cursor does borrow its
 executor, and a projected row may borrow the cursor's current data.
 
 ```no_run
-use mqldb::{Connection, Mode, Result, ValueRef};
+use mqlite::{Connection, Mode, Result, ValueRef};
 
 fn lookup(conn: &mut Connection) -> Result<()> {
     let stmt = conn.prepare("SELECT id FROM task WHERE id = $1")?;
@@ -22,7 +22,7 @@ fn lookup(conn: &mut Connection) -> Result<()> {
 A borrowed row cannot be used after advancing the same cursor.
 
 ```compile_fail
-use mqldb::{Result, Rows};
+use mqlite::{Result, Rows};
 
 fn advance_while_borrowed(rows: &mut Rows<'_>) -> Result<()> {
     let first = rows.next()?;
@@ -35,7 +35,7 @@ fn advance_while_borrowed(rows: &mut Rows<'_>) -> Result<()> {
 A transaction cannot be modified while a cursor borrowing it is still in use.
 
 ```compile_fail
-use mqldb::{Result, Transaction};
+use mqlite::{Result, Transaction};
 
 fn update_while_scanning(tx: &mut Transaction<'_>) -> Result<()> {
     let mut rows = tx.query("SELECT id FROM task", &[])?;
@@ -48,7 +48,7 @@ fn update_while_scanning(tx: &mut Transaction<'_>) -> Result<()> {
 The same applies to consuming the transaction to commit.
 
 ```compile_fail
-use mqldb::{Result, Transaction};
+use mqlite::{Result, Transaction};
 
 fn commit_while_scanning(mut tx: Transaction<'_>) -> Result<()> {
     let mut rows = tx.query("SELECT id FROM task", &[])?;

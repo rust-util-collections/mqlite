@@ -1,4 +1,4 @@
 interface:
-  display_name: "mqldb Overhaul"
-  short_description: "Audit mqldb, repair confirmed defects, and commit each fix"
+  display_name: "mqlite Overhaul"
+  short_description: "Audit mqlite, repair confirmed defects, and commit each fix"
   default_prompt: "Use $x-overhaul to review the latest commit and commit verified repairs locally."
