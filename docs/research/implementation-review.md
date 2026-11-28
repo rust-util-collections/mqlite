@@ -173,3 +173,11 @@ The broad independent CLI packet `7ff6f5386a0b237be838693ee67b036fa72dbaebb3f04e
 | Grok: division or remainder by zero might be mapped to overflow; commit error needs explicit rollback. | The compact excerpt omitted the preceding zero-divisor check in `expr::binary`. The cursor-error test observes `DivisionByZero` from the actual evaluator. The same source and actual public commit-fault test establish consuming commit behavior. No extra recovery attempt is appropriate after an unknown result. |
 
 The project separately exercised actual native writer-open failure, eight ordered public writers with cancellation and expiry, a partial savepoint replay fault, separate DDL hold/commit counters, sorting/grouping/target-budget failure, and offline maintenance with exact data checks. The final [functional acceptance checklist](functional-completion.md) links every design area to the evidence. Formal comparative performance and physical-device power-loss validation remain separate outstanding release work.
+
+## Repository maintenance skills
+
+Grok Build, Claude Code and OpenCode independently reviewed the four project workflows using packet SHA-256 `b28664eee658e4a1609f96c1a64262d1d4d4d1841d3e170ae6e6aa91ef947804`. The scenarios covered staged and unstaged versions of the same file, an unrelated staged entry, an old MMDB finding, and an empty Open registry.
+
+All three reviewers identified a risk of validating a different tree from the one being reviewed or committed. The [workflow guide](../ai/workflows.md#preserve-the-selected-changes) now identifies the exact index snapshot and commit tree for each operation. A local Git exercise verified that the example committed only the selected staged version, preserved the unrelated staged entry, and retained both an unstaged edit and an untracked file. The overhaul instructions now distinguish confirmed, still-present defects from unresolved questions and associate validation with the backend affected. OpenCode also suggested an explicit empty-registry exit, which was already present in `x-fix`.
+
+All four skill manifests passed the skill validator. A fresh Codex app server running `skills/list` for the repository reported all four skills enabled at repository scope.
