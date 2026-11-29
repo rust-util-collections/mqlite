@@ -117,6 +117,23 @@ pub(crate) fn read_key(data: &mut &[u8], ty: SqlType) -> Result<Value> {
     })
 }
 
+/// Largest encoded row for a fixed-width schema. Variable-length columns have
+/// no useful per-row bound before reading their payloads.
+pub(crate) fn max_fixed_row_len(types: &[SqlType]) -> Option<usize> {
+    types.iter().try_fold(
+        size_of_val(&ROW_VERSION) + types.len().div_ceil(8),
+        |bytes, ty| {
+            let width = match ty {
+                SqlType::Boolean => 1,
+                SqlType::Integer => 4,
+                SqlType::BigInt => 8,
+                SqlType::Text | SqlType::Bytea => return None,
+            };
+            bytes.checked_add(width)
+        },
+    )
+}
+
 pub(crate) fn encode_row(values: &[Value]) -> Result<RowBytes> {
     let bitmap_size = values.len().div_ceil(8);
     let capacity = values.iter().try_fold(4 + bitmap_size, |total, v| {

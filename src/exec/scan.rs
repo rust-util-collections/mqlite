@@ -7,12 +7,18 @@ use crate::catalog::{Index, Table};
 use crate::plan::{Access, AccessPath, KeyRange, Select};
 use crate::storage::{
     PhysicalTable, RangeCursor, StorageBytes,
-    codec::{KeyBytes, decode_row, decode_row_into, push_key, read_key},
+    codec::{KeyBytes, decode_row, decode_row_into, max_fixed_row_len, push_key, read_key},
 };
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value};
 
 const MAX_BATCH_KEYS: usize = 32;
+
+// Leave space for the index cursor, keys and the current decoded row. Account
+// for pins by logical payload length, independently of MMDB's block cache.
+fn batch_key_limit(budget: usize, max_row_len: usize) -> usize {
+    (budget / 4 / max_row_len.max(256)).clamp(1, MAX_BATCH_KEYS)
+}
 
 pub(super) fn row_key(table: &Table, row: &[Value]) -> KeyBytes {
     let mut key = KeyBytes::from_slice(&table.id.to_be_bytes());
@@ -146,6 +152,7 @@ enum State {
         /// delivered in order before surfacing a later row's error.
         deferred_error: Option<Error>,
         batch_size: usize,
+        max_row_len: usize,
         exhausted: bool,
     },
 }
@@ -189,6 +196,7 @@ impl SourceScan {
                 if txn.is_read_only()
                     && !access.covered
                     && matches!(access.path, AccessPath::IndexRange(_))
+                    && let Some(max_row_len) = max_fixed_row_len(&table.types)
                 {
                     State::BatchedIndex {
                         range: cursor,
@@ -196,6 +204,7 @@ impl SourceScan {
                         index_scratch: Vec::new(),
                         deferred_error: None,
                         batch_size: 4,
+                        max_row_len,
                         exhausted: false,
                     }
                 } else {
@@ -244,13 +253,14 @@ impl SourceScan {
             index_scratch,
             deferred_error,
             batch_size,
+            max_row_len,
             exhausted,
         } = &mut self.state
         {
             let AccessPath::IndexRange(index) = &access.path else {
                 unreachable!()
             };
-            let budget_cap = (limit / 1024).clamp(1, MAX_BATCH_KEYS);
+            let budget_cap = batch_key_limit(limit, *max_row_len);
             loop {
                 if pending.is_empty() {
                     if let Some(err) = deferred_error.take() {
@@ -369,6 +379,7 @@ impl SourceScan {
                 index_scratch,
                 deferred_error,
                 batch_size,
+                max_row_len,
                 exhausted,
             } => {
                 let AccessPath::IndexRange(index) = &access.path else {
@@ -384,7 +395,7 @@ impl SourceScan {
                     if *exhausted {
                         return Ok(false);
                     }
-                    let budget_cap = (budget / 1024).clamp(1, MAX_BATCH_KEYS);
+                    let budget_cap = batch_key_limit(budget, *max_row_len);
                     let cap = (*batch_size).min(budget_cap);
                     *batch_size = (*batch_size * 2).min(MAX_BATCH_KEYS);
                     refill_batched_index(
@@ -620,7 +631,10 @@ pub(super) fn visit_range(
         }
         AccessPath::IndexRange(index) => {
             stats.index_scans += 1;
-            if !access.covered && txn.is_read_only() {
+            if !access.covered
+                && txn.is_read_only()
+                && let Some(max_row_len) = max_fixed_row_len(&table.types)
+            {
                 let mut cursor = RangeCursor::new(
                     txn.native()?,
                     PhysicalTable::Indexes,
@@ -635,7 +649,7 @@ pub(super) fn visit_range(
                 let mut remaining = qualifying_limit;
                 let mut batch_size = 4usize;
                 let limit = txn.statement_limit();
-                let budget_cap = (limit / 1024).clamp(1, MAX_BATCH_KEYS);
+                let budget_cap = batch_key_limit(limit, max_row_len);
                 loop {
                     if pending.is_empty() {
                         if let Some(err) = deferred_error.take() {
