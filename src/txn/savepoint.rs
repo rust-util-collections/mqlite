@@ -30,6 +30,12 @@ struct Frame {
 }
 
 impl Frame {
+    fn marker_charge(name: &str) -> usize {
+        size_of::<Self>()
+            .saturating_add(name.len())
+            .saturating_add(64)
+    }
+
     fn hash_key(&self, table: PhysicalTable, key: &[u8]) -> u64 {
         let mut h = self.hasher.build_hasher();
         (table as u8).hash(&mut h);
@@ -84,6 +90,7 @@ impl Frame {
         self.entries.try_reserve(1).map_err(memory_error)?;
         let hash = self.hash_key(image.table, &image.key);
         let idx = self.entries.len();
+        self.charge += image.charge;
         self.entries.push(image);
         let mask = self.slots.len() - 1;
         let mut pos = (hash as usize) & mask;
@@ -92,12 +99,6 @@ impl Frame {
         }
         self.slots[pos] = idx;
         Ok(())
-    }
-
-    fn size(&self) -> usize {
-        self.entries.iter().fold(self.charge, |total, entry| {
-            total.saturating_add(entry.charge)
-        })
     }
 }
 
@@ -109,9 +110,7 @@ pub(super) struct Savepoints {
 
 impl Savepoints {
     pub(super) fn push(&mut self, name: &str, budget: usize) -> Result<()> {
-        let charge = size_of::<Frame>()
-            .saturating_add(name.len())
-            .saturating_add(64);
+        let charge = Frame::marker_charge(name);
         self.reserve(charge, budget)?;
         self.frames.try_reserve(1).map_err(memory_error)?;
         self.frames.push(Frame {
@@ -173,14 +172,16 @@ impl Savepoints {
     pub(super) fn pop_undo_frame(&mut self, pos: usize) -> Option<Vec<BeforeImage>> {
         if self.frames.len() > pos + 1 {
             let frame = self.frames.pop().unwrap();
-            self.bytes -= frame.size();
+            self.bytes -= frame.charge;
             return Some(frame.entries);
         }
         let target = &mut self.frames[pos];
         if target.entries.is_empty() {
             return None;
         }
-        self.bytes -= target.size() - target.charge;
+        let marker_charge = Frame::marker_charge(&target.name);
+        self.bytes -= target.charge - marker_charge;
+        target.charge = marker_charge;
         target.slots = Vec::new();
         Some(std::mem::take(&mut target.entries))
     }
@@ -188,7 +189,10 @@ impl Savepoints {
     pub(super) fn release(&mut self, pos: usize) -> Result<()> {
         // The caller abandons the entire transaction if a merge fails.
         let (retained, released) = self.frames.split_at_mut(pos);
+        let released_bytes: usize = released.iter().map(|frame| frame.charge).sum();
+        let mut promoted_bytes = 0;
         if let Some(parent) = retained.last_mut() {
+            let previous_charge = parent.charge;
             // Oldest child first; the earliest available image wins. Release
             // each child's flat slot table before merging into the parent.
             for frame in released {
@@ -199,9 +203,10 @@ impl Savepoints {
                     }
                 }
             }
+            promoted_bytes = parent.charge - previous_charge;
         }
         self.frames.truncate(pos);
-        self.bytes = self.frames.iter().map(Frame::size).sum();
+        self.bytes -= released_bytes - promoted_bytes;
         Ok(())
     }
 
@@ -227,6 +232,40 @@ fn memory_error(error: std::collections::TryReserveError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_charges_only_first_images_promoted_to_the_parent() -> Result<()> {
+        let mut log = Savepoints::default();
+        let table = PhysicalTable::Rows;
+        let budget = 64 * 1024;
+        log.push("parent", budget)?;
+        let marker = log.bytes;
+        log.record(table, b"p", Some(b"original"), budget)?;
+        let parent = log.bytes;
+
+        log.push("child", budget)?;
+        log.record(table, b"p", Some(b"parent edit"), budget)?;
+        let before = log.bytes;
+        log.record(table, b"c", None, budget)?;
+        let child_image = log.bytes - before;
+        log.push("grandchild", budget)?;
+        log.record(table, b"c", Some(b"child edit"), budget)?;
+        let before = log.bytes;
+        log.record(table, b"g", Some(b"unchanged"), budget)?;
+        let grandchild_image = log.bytes - before;
+
+        log.release(1)?;
+        assert_eq!(log.bytes, parent + child_image + grandchild_image);
+        let charged = log.bytes;
+        log.push("empty", charged + Frame::marker_charge("empty"))?;
+        log.release(1)?;
+        assert_eq!(log.bytes, charged);
+        assert_eq!(log.pop_undo_frame(0).unwrap().len(), 3);
+        assert_eq!(log.bytes, marker);
+        log.release(0)?;
+        assert_eq!(log.bytes, 0);
+        Ok(())
+    }
 
     #[test]
     fn layered_images_keep_the_first_value_and_reuse_markers() -> Result<()> {
