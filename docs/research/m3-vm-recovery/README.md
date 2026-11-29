@@ -1,6 +1,6 @@
 # Simulated power-loss recovery
 
-Use a dedicated guest and a volatile block-device model to exercise lost acknowledgments, explicit rollbacks and recovery on two independent copies of each cut image. [M3 results](../m3-acceptance.md)
+Use a dedicated guest and a volatile block-device model to exercise lost acknowledgments, explicit rollbacks and recovery on two independent copies of each cut image. [Verified outcomes and limitations](../release-verification.md#recovery-and-consistency-evidence)
 
 ## Audit the records
 
@@ -11,7 +11,7 @@ python3 docs/research/m3-vm-recovery/audit_trial_set.py /path/to/captured/result
 python3 -m unittest discover -s docs/research/m3-vm-recovery -p 'test_*.py'
 ```
 
-The verifier reads `summary.json`, `reopen-timing.json` and `records.tar.gz` from the supplied results directory. Keep cut images and exported journals in the external experiment directory.
+The verifier reads `summary.json`, `reopen-timing.json` and `records.tar.gz` from the supplied results directory. New runs also record the initial image SHA-256 and the QEMU drive path separately for each reopen. The original 12-cut run used two consecutive opens of the same recovery copy. Keep the cut images and exported journals in the external experiment directory.
 
 ## Reproduce in a disposable VM
 

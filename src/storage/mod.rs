@@ -16,7 +16,8 @@ pub(crate) use mmdb_store::{PinnedBytes as StorageBytes, RangeCursor, StorageTxn
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DatabaseOptions {
-    /// Cache capacity requested from the storage backend; not a process RSS limit.
+    /// Cache budget requested from the storage backend, in bytes. Defaults to 1 GiB.
+    /// Memory is allocated on demand. Process RSS also includes working memory.
     pub cache_size: usize,
     /// Run the backend's integrity verification while opening an existing database.
     pub check_integrity_on_open: bool,
@@ -33,7 +34,7 @@ pub struct DatabaseOptions {
 impl Default for DatabaseOptions {
     fn default() -> Self {
         Self {
-            cache_size: 16 * 1024 * 1024,
+            cache_size: 1 << 30,
             check_integrity_on_open: false,
             statement_memory_limit: 32 * 1024 * 1024,
             undo_memory_limit: 32 * 1024 * 1024,

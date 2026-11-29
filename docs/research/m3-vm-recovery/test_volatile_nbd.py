@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 
+from vm_trials import assert_equal
 from volatile_nbd import OPT_MAGIC,OPT_REPLY,REQUEST,REPLY,exact
 
 SERVER=Path(__file__).with_name('volatile_nbd.py')
@@ -36,29 +37,30 @@ class Client:
         self.sock.settimeout(3)
         self.sock.connect(str(endpoint))
         self.cookie=0
-        assert struct.unpack('>8sQH',exact(self.sock,18))==(b'NBDMAGIC',OPT_MAGIC,3)
+        assert_equal(struct.unpack('>8sQH', exact(self.sock,18)), (b'NBDMAGIC',OPT_MAGIC,3))
         self.sock.sendall(struct.pack('>I',3 if zeroes else 1))
         if go:
             self.option(8,b'')  # structured reply unsupported; simple QEMU fallback
-            assert self.opt_reply(8)==(0x80000001,b'')
+            assert_equal(self.opt_reply(8), (0x80000001,b''))
             go_req=struct.pack('>IHH',0,1,3)
             for op in (6,7):
                 self.option(op,go_req)
                 kind,info=self.opt_reply(op)
-                assert kind==3 and struct.unpack('>H',info[:2])==(0,)
+                assert_equal((kind,struct.unpack('>H',info[:2])[0]), (3,0))
                 self.size,self.flags=struct.unpack('>QH',info[2:])
-                assert self.opt_reply(op)==(3,struct.pack('>HIII',3,1,4096,32<<20))
-                assert self.opt_reply(op)==(1,b'')
+                assert_equal(self.opt_reply(op), (3,struct.pack('>HIII',3,1,4096,32<<20)))
+                assert_equal(self.opt_reply(op), (1,b''))
         else:
             self.option(1,b'')
             self.size,self.flags=struct.unpack('>QH',exact(self.sock,10))
-            if not zeroes:assert exact(self.sock,124)==bytes(124)
-        assert self.flags & 4 and self.flags & 8
+            if not zeroes:
+                assert_equal(exact(self.sock,124), bytes(124))
+        assert_equal(self.flags & 12, 12)
     def option(self,cmd,data):
         self.sock.sendall(struct.pack('>QII',OPT_MAGIC,cmd,len(data))+data)
     def opt_reply(self,op):
         magic,cmd,kind,length=struct.unpack('>QIII',exact(self.sock,20))
-        assert (magic,cmd)==(OPT_REPLY,op)
+        assert_equal((magic,cmd), (OPT_REPLY,op))
         return kind,bytes(exact(self.sock,length))
     def header(self,cmd,off,length,flags=0):
         self.cookie+=1
@@ -68,7 +70,7 @@ class Client:
         self.sock.sendall(self.header(cmd,off,length,flags)+data)
         if cmd==2:return
         magic,err,cookie=struct.unpack('>IIQ',exact(self.sock,16))
-        assert magic==REPLY and cookie==self.cookie
+        assert_equal((magic,cookie), (REPLY,self.cookie))
         if err:return err
         if cmd==0:return bytes(exact(self.sock,length))
         return 0
@@ -88,7 +90,7 @@ def fixture(root,tag,arm=False,go=True,zeroes=True):
     c=None
     try:
         wait_state(stats,'ready')
-        assert endpoint.stat().st_mode & 0o777 == 0o700
+        assert_equal(endpoint.stat().st_mode & 0o777, 0o700)
         c=Client(endpoint,go,zeroes)
         yield c,p,image,stats,marker
     finally:

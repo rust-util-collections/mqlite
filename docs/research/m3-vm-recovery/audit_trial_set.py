@@ -20,6 +20,21 @@ def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
+def verify_recovery_input(result, opening):
+    receipt = opening / "recovery-input.json"
+    if "recovery_mode" not in result and not receipt.exists():
+        return  # Historical runs opened one recovery copy twice.
+    require(result.get("recovery_mode") == "independent-cut-copies-v1", "unknown recovery image mode")
+    require(read(receipt) == {"image": "recovered.raw", "initial_sha256": result["cut_image_sha256"]},
+            "reopen did not start at the recorded cut image")
+    argv = read(opening / "export.argv.json")
+    require(argv.count("-drive") == 1, "ambiguous recovery drive")
+    index = argv.index("-drive") + 1
+    require(index < len(argv), "missing recovery drive")
+    image = argv[index].split(",", 1)[0]
+    require(image.startswith("file=") and Path(image[5:]).parts[-3:] ==
+            (opening.parent.name, opening.name, "recovered.raw"), "wrong recovery image path")
+
 
 def audit(results):
     published = read(results / "summary.json")
@@ -67,6 +82,7 @@ def audit(results):
                 reports = []
                 for attempt in (1, 2):
                     opening = case / f"open{attempt}"
+                    verify_recovery_input(result, opening)
                     report = verify(case / "controller.jsonl", opening / "export.jsonl")
                     # The original capture stored the general receipt report. Also enforce
                     # the stronger, ID-specific invariant for the two controlled cutpoints.

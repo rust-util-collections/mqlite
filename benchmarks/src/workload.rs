@@ -66,17 +66,6 @@ pub enum Family {
     TransferMix,
 }
 
-impl Family {
-    pub const ALL: [Self; 6] = [
-        Self::Point,
-        Self::Range,
-        Self::SingleWrite,
-        Self::BatchWrite,
-        Self::ReadHeavy,
-        Self::TransferMix,
-    ];
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Workset {
@@ -119,22 +108,6 @@ pub struct Manifest {
     pub scenarios: Vec<Scenario>,
     pub purpose: String,
     pub storage_engine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<CalibrationEvidence>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CalibrationEvidence {
-    pub template_sha256: String,
-    pub throughput_manifest_sha256: String,
-    pub throughput_samples_sha256: String,
-    pub latency_samples_sha256: String,
-    pub registered_config_sha256: String,
-    pub environment_sha256: String,
-    pub platform_fingerprint: String,
-    pub accepted_latency_manifests: Vec<String>,
-    pub source_revision: String,
-    pub latency_attempts: usize,
 }
 
 fn default_trial_timeout() -> u64 {
@@ -150,32 +123,18 @@ fn default_spin_window() -> u64 {
 }
 
 impl Manifest {
-    pub fn validate_release(&self) -> std::result::Result<(), String> {
-        if self.rounds < 2 || self.scenarios.len() != 60 {
-            return Err("release requires the complete 60-scenario paired matrix".into());
-        }
-        for family in Family::ALL {
-            for connections in [1, 2, 4, 8, 16] {
-                for workset in [Workset::Resident, Workset::Large] {
-                    if !self.scenarios.iter().any(|s| {
-                        s.family == family && s.connections == connections && s.workset == workset
-                    }) {
-                        return Err("release scenario is missing".into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.rounds != 1 || self.scenarios.len() != 1 || self.purpose != "resource_round" {
+            return Err(
+                "expected a resource_round manifest with exactly one round and one scenario".into(),
+            );
+        }
         if self.storage_engine != "mmdb" {
             return Err("manifest requires storage_engine=mmdb".into());
         }
         if !(2..=i32::MAX as usize).contains(&self.rows)
             || !(2..=self.rows).contains(&self.hot_rows)
             || self.cache_bytes == 0
-            || self.rounds == 0
             || self.request_timeout_ms == 0
             || self.native_wait_ms == 0
             || self.native_wait_ms > self.request_timeout_ms
@@ -191,24 +150,20 @@ impl Manifest {
         {
             return Err("invalid manifest parameters".into());
         }
-        let mut keys = std::collections::HashSet::new();
-        if self.scenarios.is_empty()
-            || self.scenarios.iter().any(|s| {
-                s.connections == 0
-                    || s.connections > 256
-                    || s.minimum_requests == 0
-                    || !s.offered_rate.is_finite()
-                    || s.offered_rate <= 0.0
-                    || (self.purpose == "release"
-                        && s.minimum_requests as f64
-                            > (s.offered_rate * self.measure_seconds).ceil())
-                    || (s.offered_rate * self.measure_seconds.max(self.warmup_seconds)
-                        / s.connections as f64)
-                        >= (1_u64 << 47) as f64
-                    || !keys.insert((s.family, s.connections, s.workset))
-            })
+        let scenario = &self.scenarios[0];
+        // Request ledger IDs reserve 15 bits for the worker and 47 for its ordinal.
+        if scenario.connections == 0
+            || scenario.connections > 1 << 15
+            || scenario.minimum_requests == 0
+            || !scenario.offered_rate.is_finite()
+            || scenario.offered_rate <= 0.0
+            || scenario.minimum_requests as f64
+                > (scenario.offered_rate * self.measure_seconds).ceil()
+            || (scenario.offered_rate * self.measure_seconds.max(self.warmup_seconds)
+                / scenario.connections as f64)
+                >= (1_u64 << 47) as f64
         {
-            return Err("invalid or duplicate scenarios".into());
+            return Err("invalid benchmark scenario".into());
         }
         Ok(())
     }
@@ -563,6 +518,15 @@ pub struct WorkerExceptions {
     measured: Vec<NoCommitSpan>,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LateCompletion {
+    worker: usize,
+    ordinal: u64,
+    attempts: u64,
+    elapsed_ns: u64,
+    phase_offset_ns: u64,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Counts {
     pub requests: u64,
@@ -573,6 +537,8 @@ pub struct Counts {
     pub failed: u64,
     pub capacity_failures: u64,
     pub late: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slowest_late: Option<LateCompletion>,
     pub unknown: u64,
     pub omitted: u64,
     pub delta: i64,
@@ -595,6 +561,9 @@ impl Counts {
         self.failed += other.failed;
         self.capacity_failures += other.capacity_failures;
         self.late += other.late;
+        if let Some(sample) = other.slowest_late {
+            self.retain_slowest_late(sample);
+        }
         self.unknown += other.unknown;
         self.omitted += other.omitted;
         self.delta += other.delta;
@@ -602,6 +571,16 @@ impl Counts {
         self.errors.extend(other.errors);
         self.errors.truncate(16);
         self.live_latency.merge(other.live_latency);
+    }
+
+    fn retain_slowest_late(&mut self, sample: LateCompletion) {
+        if self.slowest_late.as_ref().is_none_or(|old| {
+            sample.elapsed_ns > old.elapsed_ns
+                || (sample.elapsed_ns == old.elapsed_ns
+                    && (sample.worker, sample.ordinal) < (old.worker, old.ordinal))
+        }) {
+            self.slowest_late = Some(sample);
+        }
     }
 
     fn record_noncommit(&mut self, ordinal: u64, reason: NoCommit) {
@@ -642,15 +621,6 @@ impl Counts {
             && self.omitted == 0
             && self.unknown == 0
     }
-
-    /// Calibration may reduce offered load only for known capacity failures,
-    /// never for wrong results, unclassified errors or uncertain commits.
-    pub fn capacity_only(&self) -> bool {
-        self.unknown == 0
-            && self.failed == self.capacity_failures
-            && self.requests == self.successes + self.failed + self.omitted
-            && self.late <= self.successes
-    }
 }
 
 struct Phase {
@@ -658,6 +628,26 @@ struct Phase {
     end: Instant,
     mode: Measurement,
     warmup: bool,
+}
+
+impl Phase {
+    fn late_completion(
+        &self,
+        arrival: Instant,
+        deadline: Instant,
+        checked_at: Instant,
+        worker: usize,
+        ordinal: u64,
+        retries: u32,
+    ) -> Option<LateCompletion> {
+        (checked_at > deadline).then(|| LateCompletion {
+            worker,
+            ordinal,
+            attempts: u64::from(retries) + 1,
+            elapsed_ns: (checked_at - arrival).as_nanos() as u64,
+            phase_offset_ns: (checked_at - self.start).as_nanos() as u64,
+        })
+    }
 }
 
 struct WorkerResult {
@@ -734,13 +724,22 @@ fn run_phase(
                     counts.confirmed_rows += effect.rows;
                     counts.delta += effect.delta;
                     counts.ledger += effect.ledger;
-                    if Instant::now() > deadline {
-                        counts.late += 1;
-                    }
+                    let checked_at = Instant::now();
                     if phase.mode == Measurement::Latency && !phase.warmup {
                         counts
                             .live_latency
                             .record(arrival.elapsed().as_nanos().max(1) as u64);
+                    }
+                    if let Some(sample) = phase.late_completion(
+                        arrival,
+                        deadline,
+                        checked_at,
+                        id,
+                        request_ordinal,
+                        retries,
+                    ) {
+                        counts.late += 1;
+                        counts.retain_slowest_late(sample);
                     }
                     break;
                 }
@@ -909,6 +908,12 @@ fn peak_rss_kib() -> Option<u64> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Sample {
     pub wall_ns: u64,
+    /// CPU time across all trial process threads, from worker release through the last Measured event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cpu_ns: Option<u64>,
+    /// Monotonic wall time over the CPU sampling interval, including the scheduled start delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cpu_wall_ns: Option<u64>,
     pub peak_rss_kib: Option<u64>,
     pub resident_memory: Option<ResidentMemory>,
     pub writer_metrics: Option<WriterMetrics>,
@@ -940,6 +945,18 @@ pub struct ResidentMemory {
     pub private_dirty_kib: u64,
 }
 
+#[cfg(target_os = "linux")]
+fn process_cpu_sample() -> Option<(Duration, Instant)> {
+    use rustix::time::{ClockId, clock_gettime};
+    let cpu = Duration::try_from(clock_gettime(ClockId::ProcessCPUTime)).ok()?;
+    Some((cpu, Instant::now()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cpu_sample() -> Option<(Duration, Instant)> {
+    None
+}
+
 fn resident_memory() -> Option<ResidentMemory> {
     let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
     let read = |name: &str| {
@@ -969,6 +986,7 @@ pub fn measure(
         warmup,
         counts,
         wall_ns,
+        process_cpu_window,
         workers,
         noncommits,
         writer_metrics,
@@ -1063,6 +1081,7 @@ pub fn measure(
         let before = database.writer_stats();
         let start = Instant::now() + Duration::from_millis(20);
         let end = start + Duration::from_secs_f64(manifest.measure_seconds);
+        let cpu_start = process_cpu_sample();
         for control in &controls {
             control
                 .send(Phase {
@@ -1080,6 +1099,14 @@ pub fn measure(
             drop(finish_controls);
             return Err(error);
         }
+        let process_cpu_window = cpu_start.zip(process_cpu_sample()).and_then(
+            |((start_cpu, start_wall), (end_cpu, end_wall))| {
+                Some((
+                    u64::try_from(end_cpu.checked_sub(start_cpu)?.as_nanos()).ok()?,
+                    u64::try_from(end_wall.checked_duration_since(start_wall)?.as_nanos()).ok()?,
+                ))
+            },
+        );
         let live_peak = peak_rss_kib();
         let live_memory = resident_memory();
         let disconnect_started = Instant::now();
@@ -1120,6 +1147,7 @@ pub fn measure(
             warm,
             measured,
             finished.saturating_duration_since(start).as_nanos() as u64,
+            process_cpu_window,
             workers,
             noncommits,
             writer_metrics,
@@ -1172,8 +1200,11 @@ pub fn measure(
         ((0, 0, 0), None, None)
     };
     let verified = oracle_sha256.is_some() && oracle_error.is_none();
+    let (process_cpu_ns, process_cpu_wall_ns) = process_cpu_window.unzip();
     Ok(Sample {
         wall_ns,
+        process_cpu_ns,
+        process_cpu_wall_ns,
         peak_rss_kib,
         resident_memory,
         writer_metrics,
@@ -1387,6 +1418,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_completion_uses_the_acknowledgment_clock_and_includes_retries() {
+        let start = Instant::now();
+        let phase = Phase {
+            start,
+            end: start + Duration::from_secs(2),
+            mode: Measurement::Latency,
+            warmup: false,
+        };
+        let arrival = start + Duration::from_millis(50);
+        let deadline = arrival + Duration::from_secs(2);
+        assert!(
+            phase
+                .late_completion(arrival, deadline, deadline, 3, 7, 2)
+                .is_none()
+        );
+        let checked_at = deadline + Duration::from_nanos(1);
+        assert_eq!(
+            phase.late_completion(arrival, deadline, checked_at, 3, 7, 2),
+            Some(LateCompletion {
+                worker: 3,
+                ordinal: 7,
+                attempts: 3,
+                elapsed_ns: 2_000_000_001,
+                phase_offset_ns: 2_050_000_001,
+            })
+        );
+    }
+
+    #[test]
+    fn slowest_late_survives_worker_merge_and_json_round_trip() {
+        fn worker_counts(worker: usize, ordinal: u64, elapsed_ns: u64) -> Counts {
+            Counts {
+                late: 1,
+                slowest_late: Some(LateCompletion {
+                    worker,
+                    ordinal,
+                    attempts: 1,
+                    elapsed_ns,
+                    phase_offset_ns: elapsed_ns + 100,
+                }),
+                ..Default::default()
+            }
+        }
+        let samples = [(0, 0, 8), (3, 0, 12), (1, 1, 12), (1, 0, 12)];
+        for reverse in [false, true] {
+            let mut order = samples;
+            if reverse {
+                order.reverse();
+            }
+            let mut phase = Counts::default();
+            for (worker, ordinal, elapsed) in order {
+                phase.merge(worker_counts(worker, ordinal, elapsed));
+            }
+            assert_eq!(phase.late, 4);
+            assert_eq!(phase.slowest_late, worker_counts(1, 0, 12).slowest_late);
+            let mut json = serde_json::to_value(&phase).unwrap();
+            let decoded: Counts = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(decoded.slowest_late, phase.slowest_late);
+            json.as_object_mut().unwrap().remove("slowest_late");
+            let legacy: Counts = serde_json::from_value(json).unwrap();
+            assert_eq!(legacy.late, 4);
+            assert!(
+                serde_json::to_value(legacy)
+                    .unwrap()
+                    .get("slowest_late")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn exception_spans_coalesce_and_preserve_rng_ordinals() {
         let mut counts = Counts::default();
         for (ordinal, kind) in [
@@ -1420,7 +1522,7 @@ mod tests {
 
     #[test]
     fn post_state_exposes_mutation_of_a_reported_capacity_rejection() -> Result<()> {
-        let mut manifest = crate::default_manifest(true);
+        let mut manifest = crate::resource_manifest(1024 * 1024, 2);
         manifest.rows = 16;
         manifest.hot_rows = 16;
         let scenario = Scenario {
@@ -1539,26 +1641,5 @@ mod tests {
                 [2_000_000, 1]
             ]
         );
-    }
-
-    #[test]
-    fn capacity_classification_never_hides_wrong_results_or_unknown_commits() {
-        let mut counts = Counts {
-            requests: 3,
-            successes: 2,
-            omitted: 1,
-            ..Default::default()
-        };
-        assert!(counts.capacity_only());
-        assert!(!counts.valid());
-        counts.omitted = 0;
-        counts.failed = 1;
-        assert!(!counts.capacity_only());
-        counts.capacity_failures = 1;
-        assert!(counts.capacity_only());
-        counts.failed = 0;
-        counts.capacity_failures = 0;
-        counts.unknown = 1;
-        assert!(!counts.capacity_only());
     }
 }

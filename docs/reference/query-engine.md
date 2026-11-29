@@ -103,4 +103,4 @@ An exact primary-point, key-preserving UPDATE can bypass the multi-target materi
 
 ## Verify a plan
 
-Compare returned rows with an unindexed table in the same snapshot. Check the counters as well as the result. A covered query should perform zero base-row lookups, an update to an unrelated column should perform zero index writes, and a moving index key should be updated exactly once. The SQL suites compare [indexed and full scans](../../tests/access_paths.rs), [covering and filtered reads](../../tests/queries.rs), and [row and index writes](../../tests/constraints.rs). The [MMDB read study](../../benchmarks/src/bin/storage_read_study.rs) isolates native point access.
+Compare returned rows with an unindexed table in the same snapshot. Check the counters as well as the result. A covered query should perform zero base-row lookups, an update to an unrelated column should perform zero index writes, and a moving index key should be updated exactly once. The SQL suites compare [indexed and full scans](../../tests/access_paths.rs), [covering and filtered reads](../../tests/queries.rs), and [row and index writes](../../tests/constraints.rs).

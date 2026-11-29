@@ -7,7 +7,7 @@ The [test-only patch](mmdb-wal-test-hooks.patch) adds a one-shot native WAL erro
 - Fault 1: fail a native WAL synchronization after userspace buffers flush and before successful file synchronization. The outcome is intentionally unknown; the recovered group may be entirely present or absent.
 - Fault 2: return `StorageFull` at the native WAL append entry. The tested group is entirely absent after reopening. mqlite conservatively reports CommitUnknown for the attempted native write, while requests rejected before that write return a known storage error.
 
-See the [actual test results](results.txt), including the mqlite source revision. All previously confirmed rows survived. The eight-writer synchronization case in the recorded run returned unknown for all eight writers and recovered all eight complete transactions. The append-failure case returned four unknown and four known rejections, and no new transaction survived. Group membership can vary with scheduling; the reconciliation rules are invariant.
+At mqlite revision `1f8b286`, all previously confirmed rows survived. The eight-writer synchronization case in the recorded run returned unknown for all eight writers and recovered all eight complete transactions. The append-failure case returned four unknown and four known rejections, and no new transaction survived. Group membership can vary with scheduling; the reconciliation rules are invariant.
 
 To reproduce using a local checkout of the pinned MMDB Git repository:
 

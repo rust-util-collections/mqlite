@@ -33,7 +33,7 @@ An explicit statement error enters Failed. Ordinary statements then return 25P02
 
 ## Savepoints and statement errors
 
-Each frame stores its name, the ordered keys first modified in the frame, and their before-images. A key includes the physical table. A before-image distinguishes absence from any value, including an empty byte string. Reserve memory and record the first image before the edit. Rollback restores from youngest frame through target, clears the target, and preserves its name. RELEASE merges a child's first images into its parent, retaining an existing parent image. Search for the most recent matching name. A missing name returns `3B001`. Invalidate affected private catalog plans on rollback. Reserve merge memory before changing frames. Failure must preserve all needed images or end the native transaction. [Undo reference model](../research/savepoint_model.py)
+Each frame stores its name, the ordered keys first modified in the frame, and their before-images. A key includes the physical table. A before-image distinguishes absence from any value, including an empty byte string. Reserve memory and record the first image before the edit. Rollback restores from youngest frame through target, clears the target, and preserves its name. RELEASE merges a child's first images into its parent, retaining an existing parent image. Search for the most recent matching name. A missing name returns `3B001`. Invalidate affected private catalog plans on rollback. Reserve merge memory before changing frames. Failure must preserve all needed images or end the native transaction. [Savepoint model tests](../../tests/savepoint_sequences.rs)
 
 | Operation | Observable state |
 |---|---|

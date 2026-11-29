@@ -24,7 +24,6 @@ fn main() {
         "Cargo.toml",
         "Cargo.lock",
         ".cargo",
-        "score.py",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
