@@ -4,7 +4,7 @@ use std::{collections::HashMap, ops::Bound};
 
 use super::{StatementStats, mutate, scan};
 use crate::catalog::{self, Index, Table};
-use crate::storage::{PhysicalTable, codec::decode_row};
+use crate::storage::{PhysicalTable, codec::decode_row_with_layout};
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Result, Value};
 
@@ -52,7 +52,7 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
         let table = by_id
             .get(&object_id(key)?)
             .ok_or_else(|| corrupt("row refers to an unknown table"))?;
-        let row = decode_row(value, &table.types)?;
+        let row = decode_row_with_layout(value, &table.layout)?;
         validate_constraints(txn, table, &row, &mut stats)?;
         if scan::row_key(table, &row).as_slice() != key {
             return Err(corrupt(
@@ -60,20 +60,21 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
             ));
         }
         for index in &table.indexes {
-            let entry = scan::index_key(index, &row, key);
-            let present = txn.with_value(PhysicalTable::Indexes, &entry, |entry| {
-                Ok(entry == Some(b""))
-            })?;
-            if !present {
-                return Err(corrupt("missing or malformed secondary index entry"));
-            }
             if index.unique && !mutate::has_null(&row, &index.columns) {
-                let guard = scan::index_prefix(index, &row);
-                let actual = txn.with_value(PhysicalTable::Unique, &guard, |value| {
+                let guard = scan::index_prefix(table, index, &row);
+                let actual = txn.with_value(PhysicalTable::Indexes, &guard, |value| {
                     Ok(value == Some(&key[8..]))
                 })?;
                 if !actual {
-                    return Err(corrupt("missing or conflicting unique guard"));
+                    return Err(corrupt("missing or conflicting unique index entry"));
+                }
+            } else {
+                let entry = scan::index_key(table, index, &row, key);
+                let present = txn.with_value(PhysicalTable::Indexes, &entry, |entry| {
+                    Ok(entry == Some(b""))
+                })?;
+                if !present {
+                    return Err(corrupt("missing or malformed secondary index entry"));
                 }
             }
         }
@@ -84,35 +85,29 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
         let (table, index) = indexes
             .get(&object_id(key)?)
             .ok_or_else(|| corrupt("index entry refers to an unknown index"))?;
-        if !value.is_empty() {
-            return Err(corrupt("index payload is not empty"));
-        }
-        let (_, primary) = scan::decode_index(table, index, key, None)?;
+        let (_, primary) = scan::decode_index_entry(table, index, key, value)?;
         let row = scan::get_row(txn, table, &primary, &mut stats)?
             .ok_or_else(|| corrupt("orphaned index entry"))?;
-        if scan::index_key(index, &row, &primary).as_slice() != key {
-            return Err(corrupt("index key does not agree with its row"));
+        if index.unique && !value.is_empty() {
+            if mutate::has_null(&row, &index.columns)
+                || scan::index_prefix(table, index, &row).as_slice() != key
+                || value != &primary[8..]
+            {
+                return Err(corrupt("unique index entry does not agree with its row"));
+            }
+            report.unique_entries += 1;
+        } else {
+            if (index.unique && !mutate::has_null(&row, &index.columns))
+                || scan::index_key(table, index, &row, &primary).as_slice() != key
+            {
+                return Err(corrupt("index key does not agree with its row"));
+            }
         }
         report.index_entries += 1;
         Ok(true)
     })?;
-    txn.visit(PhysicalTable::Unique, all, false, |key, value| {
-        let (table, index) = indexes
-            .get(&object_id(key)?)
-            .ok_or_else(|| corrupt("unique guard refers to an unknown index"))?;
-        if !index.unique {
-            return Err(corrupt("nonunique index has a guard"));
-        }
-        let (_, primary) = scan::decode_index(table, index, key, Some(value))?;
-        let row = scan::get_row(txn, table, &primary, &mut stats)?
-            .ok_or_else(|| corrupt("orphaned unique guard"))?;
-        if mutate::has_null(&row, &index.columns)
-            || scan::index_prefix(index, &row).as_slice() != key
-        {
-            return Err(corrupt("unique guard does not agree with its row"));
-        }
-        report.unique_entries += 1;
-        Ok(true)
+    txn.visit(PhysicalTable::Unique, all, false, |_, _| {
+        Err(corrupt("unexpected entry in retired unique key space"))
     })?;
     Ok(report)
 }

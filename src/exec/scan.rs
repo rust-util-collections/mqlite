@@ -7,7 +7,9 @@ use crate::catalog::{Index, Table};
 use crate::plan::{Access, AccessPath, KeyRange, Select};
 use crate::storage::{
     PhysicalTable, RangeCursor, StorageBytes,
-    codec::{KeyBytes, decode_row, decode_row_into, max_fixed_row_len, push_key, read_key},
+    codec::{
+        ColumnMask, KeyBytes, decode_row_masked, decode_row_with_layout, push_col_key, read_col_key,
+    },
 };
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value};
@@ -23,21 +25,21 @@ fn batch_key_limit(budget: usize, max_row_len: usize) -> usize {
 pub(super) fn row_key(table: &Table, row: &[Value]) -> KeyBytes {
     let mut key = KeyBytes::from_slice(&table.id.to_be_bytes());
     for &column in &table.primary.columns {
-        push_key(&mut key, &row[column]);
+        push_col_key(&mut key, &row[column], false);
     }
     key
 }
 
-pub(super) fn index_prefix(index: &Index, row: &[Value]) -> KeyBytes {
+pub(super) fn index_prefix(table: &Table, index: &Index, row: &[Value]) -> KeyBytes {
     let mut key = KeyBytes::from_slice(&index.id.to_be_bytes());
     for &column in &index.columns {
-        push_key(&mut key, &row[column]);
+        push_col_key(&mut key, &row[column], table.columns[column].nullable);
     }
     key
 }
 
-pub(super) fn index_key(index: &Index, row: &[Value], row_id: &[u8]) -> KeyBytes {
-    let mut key = index_prefix(index, row);
+pub(super) fn index_key(table: &Table, index: &Index, row: &[Value], row_id: &[u8]) -> KeyBytes {
+    let mut key = index_prefix(table, index, row);
     key.extend_from_slice(&row_id[8..]);
     key
 }
@@ -53,7 +55,7 @@ fn decode_components(
     row: &mut [Value],
 ) -> Result<()> {
     for &column in columns {
-        let value = read_key(bytes, table.types[column])?;
+        let value = read_col_key(bytes, table.types[column], table.columns[column].nullable)?;
         if row[column] != Value::Null && row[column] != value {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -65,17 +67,42 @@ fn decode_components(
     Ok(())
 }
 
-pub(super) fn decode_index(
+pub(super) fn decode_index_entry(
     table: &Table,
     index: &Index,
-    bytes: &[u8],
-    primary: Option<&[u8]>,
+    key: &[u8],
+    value: &[u8],
 ) -> Result<(Vec<Value>, Vec<u8>)> {
     let mut row = Vec::new();
-    let primary = decode_index_into(table, index, bytes, primary, &mut row)?;
+    let primary = decode_index_entry_into(table, index, key, value, &mut row)?;
     let mut row_id = table.id.to_be_bytes().to_vec();
     row_id.extend_from_slice(primary);
     Ok((row, row_id))
+}
+
+fn decode_index_entry_into<'a>(
+    table: &Table,
+    index: &Index,
+    key: &'a [u8],
+    value: &'a [u8],
+    row: &mut Vec<Value>,
+) -> Result<&'a [u8]> {
+    let primary = if index.unique && !value.is_empty() {
+        Some(value)
+    } else {
+        if !index.unique && !value.is_empty() {
+            return Err(Error::new(ErrorKind::Corrupt, "index payload is not empty"));
+        }
+        None
+    };
+    let pk = decode_index_into(table, index, key, primary, row)?;
+    if index.unique && primary.is_none() && !super::mutate::has_null(row, &index.columns) {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "non-null unique index entry missing primary payload",
+        ));
+    }
+    Ok(pk)
 }
 
 fn decode_index_into<'a>(
@@ -127,7 +154,7 @@ pub(super) fn get_row(
     stats.row_gets += 1;
     txn.with_value(PhysicalTable::Rows, key, |value| {
         value
-            .map(|bytes| decode_row(bytes, &table.types))
+            .map(|bytes| decode_row_with_layout(bytes, &table.layout))
             .transpose()
     })
 }
@@ -196,7 +223,7 @@ impl SourceScan {
                 if txn.is_read_only()
                     && !access.covered
                     && matches!(access.path, AccessPath::IndexRange(_))
-                    && let Some(max_row_len) = max_fixed_row_len(&table.types)
+                    && let Some(max_row_len) = table.layout.max_fixed_row_len()
                 {
                     State::BatchedIndex {
                         range: cursor,
@@ -225,7 +252,7 @@ impl SourceScan {
     ) -> Result<Option<Vec<Value>>> {
         let mut row = Vec::new();
         Ok(self
-            .next_into(txn, table, access, budget, stats, &mut row)?
+            .next_into(txn, table, access, ColumnMask::ALL, budget, stats, &mut row)?
             .then_some(row))
     }
 
@@ -240,6 +267,7 @@ impl SourceScan {
         txn: &TxnView,
         select: &Select,
         access: &Access,
+        mask: ColumnMask,
         params: Params<'_>,
         stats: &mut StatementStats,
         remaining: Option<usize>,
@@ -302,7 +330,12 @@ impl SourceScan {
                 let Some(bytes) = pending.pop_front().unwrap() else {
                     return Err(missing_row());
                 };
-                decode_row_into(bytes.as_slice(), &table.types, row)?;
+                super::budget(bytes.as_slice().len(), limit)?;
+                let trusted = bytes.is_validated_for(table.id);
+                decode_row_masked(bytes.as_slice(), &table.layout, mask, trusted, row)?;
+                if !trusted {
+                    bytes.mark_validated_for(table.id);
+                }
                 super::budget(super::row_size(row)?, limit)?;
                 if access.exact_predicate
                     || access.index_residual
@@ -318,8 +351,8 @@ impl SourceScan {
                 debug_assert!(matches!(self.state, State::Empty));
                 return Ok(false);
             };
-            while let Some(accepted) = range.next(txn.native()?, limit, |key, _| {
-                filtered_index_row(txn, select, access, params, key, stats, row)
+            while let Some(accepted) = range.next(txn.native()?, limit, |key, value| {
+                filtered_index_row(txn, select, access, mask, params, key, value, stats, row)
             })? {
                 if accepted {
                     super::budget(super::row_size(row)?, limit)?;
@@ -327,7 +360,7 @@ impl SourceScan {
                 }
             }
         } else {
-            while self.next_into(txn, table, access, limit, stats, row)? {
+            while self.next_into(txn, table, access, mask, limit, stats, row)? {
                 super::budget(super::row_size(row)?, limit)?;
                 if access.exact_predicate || super::query::matches_predicate(select, row, params)? {
                     return Ok(true);
@@ -337,11 +370,13 @@ impl SourceScan {
         Ok(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn next_into(
         &mut self,
         txn: &TxnView,
         table: &Table,
         access: &Access,
+        mask: ColumnMask,
         budget: usize,
         stats: &mut StatementStats,
         row: &mut Vec<Value>,
@@ -353,16 +388,18 @@ impl SourceScan {
                     unreachable!()
                 };
                 match &access.path {
-                    AccessPath::PrimaryPoint => get_row_into(txn, table, &key, row, stats),
+                    AccessPath::PrimaryPoint => {
+                        get_row_into(txn, table, &key, mask, budget, row, stats)
+                    }
                     AccessPath::UniquePoint(index) => {
                         stats.unique_gets += 1;
-                        txn.with_value(PhysicalTable::Unique, &key, |value| {
+                        txn.with_value(PhysicalTable::Indexes, &key, |value| {
                             let Some(primary) = value else {
                                 return Ok(false);
                             };
                             let pk = decode_index_into(table, index, &key, Some(primary), row)?;
                             if !access.covered {
-                                fetch_primary(txn, table, pk, row, stats)?;
+                                fetch_primary(txn, table, pk, mask, budget, row, stats)?;
                             }
                             Ok(true)
                         })
@@ -422,23 +459,31 @@ impl SourceScan {
                 let Some(bytes) = pending.pop_front().unwrap() else {
                     return Err(missing_row());
                 };
-                decode_row_into(bytes.as_slice(), &table.types, row)?;
+                super::budget(bytes.as_slice().len(), budget)?;
+                let trusted = bytes.is_validated_for(table.id);
+                decode_row_masked(bytes.as_slice(), &table.layout, mask, trusted, row)?;
+                if !trusted {
+                    bytes.mark_validated_for(table.id);
+                }
                 Ok(true)
             }
             State::Range(range) => {
                 let item = match &access.path {
                     AccessPath::RowRange => range.next(txn.native()?, budget, |_, bytes| {
                         stats.row_visits += 1;
-                        decode_row_into(bytes, &table.types, row)
+                        super::budget(bytes.len(), budget)?;
+                        decode_row_masked(bytes, &table.layout, mask, false, row)
                     }),
-                    AccessPath::IndexRange(index) => range.next(txn.native()?, budget, |key, _| {
-                        stats.index_visits += 1;
-                        let pk = decode_index_into(table, index, key, None, row)?;
-                        if !access.covered {
-                            fetch_primary(txn, table, pk, row, stats)?;
-                        }
-                        Ok(())
-                    }),
+                    AccessPath::IndexRange(index) => {
+                        range.next(txn.native()?, budget, |key, value| {
+                            stats.index_visits += 1;
+                            let pk = decode_index_entry_into(table, index, key, value, row)?;
+                            if !access.covered {
+                                fetch_primary(txn, table, pk, mask, budget, row, stats)?;
+                            }
+                            Ok(())
+                        })
+                    }
                     _ => {
                         return Err(Error::new(
                             ErrorKind::InvalidState,
@@ -472,9 +517,9 @@ fn refill_batched_index(
     let byte_cap = (budget / 4).max(1);
     let mut batch_bytes = 0usize;
     while keys.len() < cap {
-        let step = range.next(txn.native()?, budget, |key, _| {
+        let step = range.next(txn.native()?, budget, |key, value| {
             stats.index_visits += 1;
-            let pk = decode_index_into(table, index, key, None, scratch)?;
+            let pk = decode_index_entry_into(table, index, key, value, scratch)?;
             if let Some((select, params)) = filter {
                 super::budget(super::row_size(scratch)?, budget)?;
                 if !super::query::matches_predicate(select, scratch, params)? {
@@ -527,13 +572,16 @@ fn get_row_into(
     txn: &TxnView,
     table: &Table,
     key: &[u8],
+    mask: ColumnMask,
+    budget: usize,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
 ) -> Result<bool> {
     stats.row_gets += 1;
     txn.with_value(PhysicalTable::Rows, key, |value| {
         if let Some(value) = value {
-            decode_row_into(value, &table.types, row)?;
+            super::budget(value.len(), budget)?;
+            decode_row_masked(value, &table.layout, mask, false, row)?;
             Ok(true)
         } else {
             Ok(false)
@@ -545,12 +593,14 @@ fn fetch_primary(
     txn: &TxnView,
     table: &Table,
     primary: &[u8],
+    mask: ColumnMask,
+    budget: usize,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
 ) -> Result<()> {
     let mut row_id = KeyBytes::from_slice(&table.id.to_be_bytes());
     row_id.extend_from_slice(primary);
-    if !get_row_into(txn, table, &row_id, row, stats)? {
+    if !get_row_into(txn, table, &row_id, mask, budget, row, stats)? {
         return Err(missing_row());
     }
     Ok(())
@@ -558,12 +608,15 @@ fn fetch_primary(
 
 /// Evaluate the entire residual on columns present in the index key. Only a
 /// qualifying candidate needs its base row for projection or sorting.
+#[allow(clippy::too_many_arguments)]
 fn filtered_index_row(
     txn: &TxnView,
     select: &Select,
     access: &Access,
+    mask: ColumnMask,
     params: Params<'_>,
     key: &[u8],
+    value: &[u8],
     stats: &mut StatementStats,
     row: &mut Vec<Value>,
 ) -> Result<bool> {
@@ -571,15 +624,16 @@ fn filtered_index_row(
         unreachable!()
     };
     let table = &select.sources[0].table;
+    let limit = txn.statement_limit();
     stats.index_visits += 1;
     // Clear non-index fields from any prior base row before charging index scratch.
     row.fill(Value::Null);
-    let primary = decode_index_into(table, index, key, None, row)?;
-    super::budget(super::row_size(row)?, txn.statement_limit())?;
+    let primary = decode_index_entry_into(table, index, key, value, row)?;
+    super::budget(super::row_size(row)?, limit)?;
     if !super::query::matches_predicate(select, row, params)? {
         return Ok(false);
     }
-    fetch_primary(txn, table, primary, row, stats)?;
+    fetch_primary(txn, table, primary, mask, limit, row, stats)?;
     Ok(true)
 }
 
@@ -600,6 +654,7 @@ pub(super) fn visit_range(
     txn: &TxnView,
     select: &Select,
     access: &Access,
+    mask: ColumnMask,
     params: Params<'_>,
     stats: &mut StatementStats,
     physical_limit: Option<usize>,
@@ -608,6 +663,7 @@ pub(super) fn visit_range(
 ) -> Result<()> {
     use std::ops::Bound;
     let table = &select.sources[0].table;
+    let limit = txn.statement_limit();
     let range = access.range(table, &[], params)?;
     let KeyRange::Range { lower, upper } = range else {
         if matches!(range, KeyRange::Empty) {
@@ -625,7 +681,8 @@ pub(super) fn visit_range(
             stats.row_scans += 1;
             txn.visit(PhysicalTable::Rows, bounds, access.reverse, |_, value| {
                 stats.row_visits += 1;
-                decode_row_into(value, &table.types, &mut row)?;
+                super::budget(value.len(), limit)?;
+                decode_row_masked(value, &table.layout, mask, false, &mut row)?;
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))
             })
         }
@@ -633,7 +690,7 @@ pub(super) fn visit_range(
             stats.index_scans += 1;
             if !access.covered
                 && txn.is_read_only()
-                && let Some(max_row_len) = max_fixed_row_len(&table.types)
+                && let Some(max_row_len) = table.layout.max_fixed_row_len()
             {
                 let mut cursor = RangeCursor::new(
                     txn.native()?,
@@ -648,7 +705,6 @@ pub(super) fn visit_range(
                 let mut exhausted = false;
                 let mut remaining = qualifying_limit;
                 let mut batch_size = 4usize;
-                let limit = txn.statement_limit();
                 let budget_cap = batch_key_limit(limit, max_row_len);
                 loop {
                     if pending.is_empty() {
@@ -691,7 +747,12 @@ pub(super) fn visit_range(
                     let Some(bytes) = pending.pop_front().unwrap() else {
                         return Err(missing_row());
                     };
-                    decode_row_into(bytes.as_slice(), &table.types, &mut row)?;
+                    super::budget(bytes.as_slice().len(), limit)?;
+                    let trusted = bytes.is_validated_for(table.id);
+                    decode_row_masked(bytes.as_slice(), &table.layout, mask, trusted, &mut row)?;
+                    if !trusted {
+                        bytes.mark_validated_for(table.id);
+                    }
                     match visit(&row)? {
                         VisitStep::Skip => {}
                         VisitStep::Accepted => {
@@ -707,19 +768,26 @@ pub(super) fn visit_range(
                 }
             }
             if access.index_residual && txn.is_read_only() {
-                return txn.visit(PhysicalTable::Indexes, bounds, access.reverse, |key, _| {
-                    if filtered_index_row(txn, select, access, params, key, stats, &mut row)? {
-                        Ok(!matches!(visit(&row)?, VisitStep::Stop))
-                    } else {
-                        Ok(true)
-                    }
-                });
+                return txn.visit(
+                    PhysicalTable::Indexes,
+                    bounds,
+                    access.reverse,
+                    |key, value| {
+                        if filtered_index_row(
+                            txn, select, access, mask, params, key, value, stats, &mut row,
+                        )? {
+                            Ok(!matches!(visit(&row)?, VisitStep::Stop))
+                        } else {
+                            Ok(true)
+                        }
+                    },
+                );
             }
-            let read = |key: &[u8], _: &[u8]| {
+            let read = |key: &[u8], value: &[u8]| {
                 stats.index_visits += 1;
-                let primary = decode_index_into(table, index, key, None, &mut row)?;
+                let primary = decode_index_entry_into(table, index, key, value, &mut row)?;
                 if !access.covered {
-                    fetch_primary(txn, table, primary, &mut row, stats)?;
+                    fetch_primary(txn, table, primary, mask, limit, &mut row, stats)?;
                 }
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))
             };

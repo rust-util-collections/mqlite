@@ -13,7 +13,7 @@ fn physical_format_rejection_preserves_metadata_and_existing_rows() -> crate::Re
     fn replace_meta(path: &std::path::Path, key: &[u8], expected: &[u8], replacement: &[u8]) {
         let options = mmdb::DbOptions::default()
             .with_create_if_missing(false)
-            .with_prefix_len(1);
+            .with_adopt_manifest_geometry(true);
         let native = mmdb::DB::open(options, path).unwrap();
         let mut physical = vec![layout::PhysicalTable::Meta as u8];
         physical.extend_from_slice(key);

@@ -753,7 +753,7 @@ mod tests {
         let writer = connection.active.as_mut().unwrap();
         let table = CatalogView::new(writer).table("t")?;
         let mut key = table.id.to_be_bytes().to_vec();
-        codec::push_key(&mut key, &Value::Integer(1));
+        codec::push_col_key(&mut key, &Value::Integer(1), false);
         let mut row = writer.get(PhysicalTable::Rows, &key)?.unwrap();
         row.pop();
         writer.put(PhysicalTable::Rows, &key, &row)?;

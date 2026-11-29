@@ -3,7 +3,7 @@
 use super::Order;
 use crate::catalog::{Index, Table};
 use crate::expr::{Binary, Expr, ExprKind, Is};
-use crate::storage::codec::{KeyBytes, prefix_successor, push_key, push_key_ref};
+use crate::storage::codec::{KeyBytes, prefix_successor, push_col_key, push_col_key_ref};
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
 #[derive(Debug, Clone)]
@@ -44,8 +44,8 @@ pub(crate) enum KeyRange {
     Empty,
     Point(KeyBytes),
     Range {
-        lower: Vec<u8>,
-        upper: Option<Vec<u8>>,
+        lower: KeyBytes,
+        upper: Option<KeyBytes>,
     },
 }
 
@@ -314,6 +314,15 @@ pub(super) fn choose(
 }
 
 impl Access {
+    pub(crate) fn for_each_bound_column(&self, visit: &mut impl FnMut(usize)) {
+        for eq in &self.equality {
+            eq.value.for_each_column(visit);
+        }
+        for interval in &self.intervals {
+            interval.value.for_each_column(visit);
+        }
+    }
+
     pub(crate) fn is_full_table_scan(&self) -> bool {
         matches!(self.path, AccessPath::RowRange)
             && self.equality.is_empty()
@@ -409,7 +418,8 @@ impl Access {
                     ValueRef::from(&temporary)
                 }
             };
-            if value == ValueRef::Null && !eq.allow_null {
+            let nullable = table.columns[*column].nullable;
+            if value == ValueRef::Null && (!eq.allow_null || !nullable) {
                 return Ok(None);
             }
             let converted = match value.assign(table.types[*column]) {
@@ -417,7 +427,7 @@ impl Access {
                 Err(error) if error.kind() == ErrorKind::NumericOverflow => return Ok(None),
                 Err(error) => return Err(error),
             };
-            push_key_ref(&mut prefix, converted);
+            push_col_key_ref(&mut prefix, converted, nullable);
         }
         Ok(Some(prefix))
     }
@@ -441,10 +451,11 @@ impl Access {
             AccessPath::IndexRange(index) => (index.id, self.equality.len()),
             _ => unreachable!("point access handled above"),
         };
-        let mut prefix = id.to_be_bytes().to_vec();
+        let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
         for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
             let value = eq.value.eval(outer, params, &[])?;
-            if value == Value::Null && !eq.allow_null {
+            let nullable = table.columns[*column].nullable;
+            if value == Value::Null && (!eq.allow_null || !nullable) {
                 return Ok(KeyRange::Empty);
             }
             let value = match value.assign(table.types[*column]) {
@@ -454,11 +465,12 @@ impl Access {
                 }
                 Err(error) => return Err(error),
             };
-            push_key(&mut prefix, &value);
+            push_col_key(&mut prefix, &value, nullable);
         }
         let mut lower = prefix.clone();
         let mut upper = prefix_successor(&prefix);
         if let Some(next) = self.columns.get(eq_len) {
+            let next_nullable = table.columns[*next].nullable;
             for interval in &self.intervals {
                 let value = interval.value.eval(outer, params, &[])?;
                 if value == Value::Null {
@@ -472,7 +484,7 @@ impl Access {
                     Err(error) => return Err(error),
                 };
                 let mut bound = prefix.clone();
-                push_key(&mut bound, &value);
+                push_col_key(&mut bound, &value, next_nullable);
                 match interval.op {
                     Binary::Ge => {
                         if bound > lower {

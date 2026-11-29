@@ -208,7 +208,7 @@ pub(super) fn create_table(
         .map(|expr| binder.predicate(expr))
         .collect::<Result<Vec<Expr>>>()?;
     let types = columns.iter().map(|col| col.ty).collect();
-    Ok(BoundStatement::CreateTable(Table {
+    let mut table = Table {
         id: 0,
         name,
         columns,
@@ -217,7 +217,10 @@ pub(super) fn create_table(
         checks,
         foreign_keys,
         types,
-    }))
+        layout: Default::default(),
+    };
+    table.refresh_layout();
+    Ok(BoundStatement::CreateTable(table))
 }
 
 fn set_primary(target: &mut Option<KeySpec>, value: KeySpec) -> Result<()> {

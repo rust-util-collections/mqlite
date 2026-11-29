@@ -101,6 +101,7 @@ pub(crate) enum PhysicalPlan {
     Select {
         statement: Select,
         access: Vec<Access>,
+        source_masks: Box<[crate::storage::codec::ColumnMask]>,
         sort: bool,
         stream_aggregate: bool,
         hash_joins: Vec<Option<HashJoinSpec>>,
@@ -313,9 +314,46 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
             } else {
                 None
             };
+            let mut source_masks =
+                vec![crate::storage::codec::ColumnMask::EMPTY; statement.sources.len()];
+            {
+                let mut mark_global = |col: usize| {
+                    if let Some((idx, src)) =
+                        statement.sources.iter().enumerate().find(|(_, s)| {
+                            col >= s.offset && col < s.offset + s.table.columns.len()
+                        })
+                    {
+                        source_masks[idx].add(col - src.offset);
+                    }
+                };
+                for expr in &covered_inputs {
+                    expr.for_each_column(&mut mark_global);
+                }
+                for src in &statement.sources {
+                    if let Some(on) = &src.on {
+                        on.for_each_column(&mut mark_global);
+                    }
+                }
+                for acc in &access {
+                    acc.for_each_bound_column(&mut mark_global);
+                }
+                for spec in hash_joins.iter().flatten() {
+                    for &outer in &spec.outer_cols {
+                        mark_global(outer);
+                    }
+                }
+            }
+            for (depth, hj) in hash_joins.iter().enumerate() {
+                if let Some(spec) = hj {
+                    for &inner in &spec.inner_cols {
+                        source_masks[depth].add(inner);
+                    }
+                }
+            }
             PhysicalPlan::Select {
                 statement,
                 access,
+                source_masks: source_masks.into_boxed_slice(),
                 sort,
                 stream_aggregate,
                 hash_joins,

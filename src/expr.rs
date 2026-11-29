@@ -104,6 +104,20 @@ impl Expr {
         }
     }
 
+    pub(crate) fn for_each_column(&self, visit: &mut impl FnMut(usize)) {
+        match &self.kind {
+            ExprKind::Column(index) => visit(*index),
+            ExprKind::Unary(_, child) | ExprKind::Is(_, _, child) | ExprKind::Cast(child, _) => {
+                child.for_each_column(visit);
+            }
+            ExprKind::Binary(_, left, right) => {
+                left.for_each_column(visit);
+                right.for_each_column(visit);
+            }
+            ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Aggregate(_) => {}
+        }
+    }
+
     /// Inspect existing values in place for COUNT(expr) and IS NULL. Computed
     /// expressions still run so that their errors and NULL propagation survive.
     pub(crate) fn eval_is_null(

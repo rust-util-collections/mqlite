@@ -50,9 +50,17 @@ pub(crate) struct Table {
     pub(crate) checks: Vec<Expr>,
     pub(crate) foreign_keys: Vec<ForeignKey>,
     pub(crate) types: Vec<SqlType>,
+    #[serde(skip)]
+    pub(crate) layout: crate::storage::codec::RowLayout,
 }
 
 impl Table {
+    pub(crate) fn refresh_layout(&mut self) {
+        self.layout = crate::storage::codec::RowLayout::new(
+            self.columns.iter().map(|col| (col.ty, col.nullable)),
+        );
+    }
+
     pub(crate) fn column(&self, name: &str) -> Result<usize> {
         self.columns
             .iter()
@@ -101,12 +109,13 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
         return Err(corrupt("invalid catalog descriptor size"));
     }
     // The logical format owns these serialized types; changing their layout requires a migration.
-    let (table, remainder) = postcard::take_from_bytes::<Table>(bytes)
+    let (mut table, remainder) = postcard::take_from_bytes::<Table>(bytes)
         .map_err(|_| corrupt("malformed catalog descriptor"))?;
     if !remainder.is_empty() {
         return Err(corrupt("trailing bytes in catalog descriptor"));
     }
     validate_table(&table)?;
+    table.refresh_layout();
     Ok(table)
 }
 
@@ -345,9 +354,8 @@ pub(crate) fn drop_table(txn: &mut TxnView, table: &Table) -> Result<()> {
             PhysicalTable::Catalog,
             &encode_name(INDEX_NAME, &index.name),
         )?;
-        // Primary entries live in the rows key space; secondary query and uniqueness entries are separate.
+        // Primary entries live in the rows key space; secondary query and uniqueness entries share Indexes.
         delete_prefix(txn, PhysicalTable::Indexes, &index.id.to_be_bytes())?;
-        delete_prefix(txn, PhysicalTable::Unique, &index.id.to_be_bytes())?;
     }
     delete_prefix(txn, PhysicalTable::Rows, &table.id.to_be_bytes())?;
     txn.delete(

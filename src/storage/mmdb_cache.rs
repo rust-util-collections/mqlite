@@ -377,8 +377,8 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RangeStorageKey {
     index_epoch: u64,
-    lower: Vec<u8>,
-    upper: Vec<u8>,
+    lower: super::codec::KeyBytes,
+    upper: super::codec::KeyBytes,
     reverse: bool,
     count: usize,
 }
@@ -404,14 +404,17 @@ impl RangeKey {
     }
 }
 
-/// Compact immutable secondary-index keys. Valid physical index payloads are
-/// empty. Repeated bytes common to the native range are stored just once.
+/// Compact immutable secondary-index entries. Non-empty payloads (unique-index
+/// primary keys) set bit 15 on the suffix length header so empty payloads pay
+/// zero extra framing bytes.
 #[derive(Default)]
 pub(super) struct PackedRange {
     prefix: Vec<u8>,
     bytes: Vec<u8>,
     max_suffix: usize,
 }
+
+const PACKED_HAS_VALUE_BIT: u16 = 0x8000;
 
 impl PackedRange {
     pub(super) fn new(prefix: &[u8]) -> Self {
@@ -422,41 +425,66 @@ impl PackedRange {
     }
 
     pub(super) fn push(&mut self, key: &[u8], value: &[u8]) -> bool {
-        if !value.is_empty() {
-            return false;
-        }
         let Some(suffix) = key.strip_prefix(self.prefix.as_slice()) else {
             return false;
         };
-        let size = 2usize.saturating_add(suffix.len());
+        if suffix.len() >= usize::from(PACKED_HAS_VALUE_BIT) {
+            return false;
+        }
+        let Ok(val_len) = u16::try_from(value.len()) else {
+            return false;
+        };
+        let extra = if value.is_empty() {
+            2usize.saturating_add(suffix.len())
+        } else {
+            4usize
+                .saturating_add(suffix.len())
+                .saturating_add(value.len())
+        };
         if self
             .prefix
             .len()
             .saturating_add(self.bytes.len())
-            .saturating_add(size)
+            .saturating_add(extra)
             > MAX_RANGE_BYTES
         {
             return false;
         }
-        let Ok(key_len) = u16::try_from(suffix.len()) else {
-            return false;
-        };
-        self.bytes.extend_from_slice(&key_len.to_le_bytes());
+        let mut header = suffix.len() as u16;
+        if !value.is_empty() {
+            header |= PACKED_HAS_VALUE_BIT;
+        }
+        self.bytes.extend_from_slice(&header.to_le_bytes());
+        if !value.is_empty() {
+            self.bytes.extend_from_slice(&val_len.to_le_bytes());
+        }
         self.bytes.extend_from_slice(suffix);
+        self.bytes.extend_from_slice(value);
         self.max_suffix = self.max_suffix.max(suffix.len());
         true
     }
 
-    fn suffixes(&self) -> impl Iterator<Item = &[u8]> {
+    fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         let mut input = self.bytes.as_slice();
         std::iter::from_fn(move || {
             if input.is_empty() {
                 return None;
             }
-            let key_len = u16::from_le_bytes(input[..2].try_into().unwrap()) as usize;
-            let key = &input[2..2 + key_len];
-            input = &input[2 + key_len..];
-            Some(key)
+            let raw_header = u16::from_le_bytes(input[..2].try_into().unwrap());
+            let key_len = usize::from(raw_header & !PACKED_HAS_VALUE_BIT);
+            let has_val = (raw_header & PACKED_HAS_VALUE_BIT) != 0;
+            let (val_len, body_start) = if has_val {
+                (
+                    usize::from(u16::from_le_bytes(input[2..4].try_into().unwrap())),
+                    4,
+                )
+            } else {
+                (0, 2)
+            };
+            let suffix = &input[body_start..body_start + key_len];
+            let val = &input[body_start + key_len..body_start + key_len + val_len];
+            input = &input[body_start + key_len + val_len..];
+            Some((suffix, val))
         })
     }
 
@@ -465,8 +493,8 @@ impl PackedRange {
         mut visit: impl FnMut(&[u8], &[u8]) -> crate::Result<bool>,
     ) -> crate::Result<()> {
         if self.prefix.is_empty() {
-            for suffix in self.suffixes() {
-                if !visit(suffix, b"")? {
+            for (suffix, val) in self.entries() {
+                if !visit(suffix, val)? {
                     break;
                 }
             }
@@ -482,10 +510,10 @@ impl PackedRange {
             heap.as_mut_slice()
         };
         key[..self.prefix.len()].copy_from_slice(&self.prefix);
-        for suffix in self.suffixes() {
+        for (suffix, val) in self.entries() {
             let len = self.prefix.len() + suffix.len();
             key[self.prefix.len()..len].copy_from_slice(suffix);
-            if !visit(&key[..len], b"")? {
+            if !visit(&key[..len], val)? {
                 break;
             }
         }
@@ -648,8 +676,8 @@ impl ReadCache {
     pub(super) fn range_key(
         &self,
         epoch: u64,
-        lower: Vec<u8>,
-        upper: Vec<u8>,
+        lower: super::codec::KeyBytes,
+        upper: super::codec::KeyBytes,
         reverse: bool,
         count: usize,
     ) -> Option<RangeKey> {
@@ -746,6 +774,7 @@ impl ReadCache {
                     self.points.remove(key);
                 }
                 Some(b) if b == PhysicalTable::Indexes as u8 => {
+                    self.points.remove(key);
                     if let Some(stripe) = index_stripe_from_native_key(key) {
                         let word = stripe / 64;
                         let bit = 1u64 << (stripe % 64);
@@ -834,21 +863,25 @@ mod tests {
     fn packed_ranges_keep_exact_owned_bytes_and_reject_oversize_atomically() {
         let mut range = PackedRange::new(b"pre");
         assert!(range.push(b"prea", b""));
-        assert!(range.push(b"pre\0\xff", b""));
+        assert!(range.push(b"pre\0\xff", b"pk1"));
         assert!(!range.push(b"other", b""));
-        assert!(!range.push(b"preb", b"invalid index payload"));
         let mut big = b"pre".to_vec();
         big.resize(MAX_RANGE_BYTES + 4, 0);
         assert!(!range.push(&big, b""));
         let mut items = Vec::new();
         range
             .visit(|key, value| {
-                assert!(value.is_empty());
-                items.push(key.to_vec());
+                items.push((key.to_vec(), value.to_vec()));
                 Ok(true)
             })
             .unwrap();
-        assert_eq!(items, vec![b"prea".to_vec(), b"pre\0\xff".to_vec()]);
+        assert_eq!(
+            items,
+            vec![
+                (b"prea".to_vec(), Vec::new()),
+                (b"pre\0\xff".to_vec(), b"pk1".to_vec()),
+            ]
+        );
         let mut count = 0;
         range
             .visit(|_, _| {
@@ -873,11 +906,23 @@ mod tests {
     fn prefix_capture_keeps_the_table_byte_out_of_raw_keys() {
         let cache = ReadCache::new(1024 * 1024);
         let exact = cache
-            .range_key(0, vec![3, 1, 255], vec![3, 2], false, 2)
+            .range_key(
+                0,
+                super::super::codec::KeyBytes::from_slice(&[3, 1, 255]),
+                super::super::codec::KeyBytes::from_slice(&[3, 2]),
+                false,
+                2,
+            )
             .unwrap();
         assert_eq!(exact.raw_prefix(), &[1, 255]);
         let partial = cache
-            .range_key(0, vec![3, 7, 1], vec![3, 7, 9], true, 2)
+            .range_key(
+                0,
+                super::super::codec::KeyBytes::from_slice(&[3, 7, 1]),
+                super::super::codec::KeyBytes::from_slice(&[3, 7, 9]),
+                true,
+                2,
+            )
             .unwrap();
         assert_eq!(partial.raw_prefix(), &[7]);
     }
@@ -889,10 +934,10 @@ mod tests {
         cache.observe_point(0, b"\x02b", b"same");
         assert_eq!(cache.point(0, b"\x02a").unwrap().as_slice(), b"old");
 
-        let mut idx_lo = vec![PhysicalTable::Indexes as u8];
+        let mut idx_lo = super::super::codec::KeyBytes::from_slice(&[PhysicalTable::Indexes as u8]);
         idx_lo.extend_from_slice(&7u64.to_be_bytes());
         idx_lo.push(1);
-        let mut idx_hi = vec![PhysicalTable::Indexes as u8];
+        let mut idx_hi = super::super::codec::KeyBytes::from_slice(&[PhysicalTable::Indexes as u8]);
         idx_hi.extend_from_slice(&7u64.to_be_bytes());
         idx_hi.push(9);
         let range0 = cache

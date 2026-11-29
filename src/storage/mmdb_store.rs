@@ -43,28 +43,35 @@ fn key(table: PhysicalTable, suffix: &[u8]) -> Key {
     result
 }
 
+fn key_bytes(table: PhysicalTable, suffix: &[u8]) -> super::codec::KeyBytes {
+    let mut result = super::codec::KeyBytes::with_capacity(1 + suffix.len());
+    result.push(table as u8);
+    result.extend_from_slice(suffix);
+    result
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Interval {
-    lower: Key,
-    upper: Key,
+    lower: super::codec::KeyBytes,
+    upper: super::codec::KeyBytes,
 }
 
 impl Interval {
     fn new(table: PhysicalTable, bounds: (Bound<&[u8]>, Bound<&[u8]>)) -> Self {
         let lower = match bounds.0 {
-            Bound::Unbounded => vec![table as u8],
-            Bound::Included(value) => key(table, value),
+            Bound::Unbounded => super::codec::KeyBytes::from_slice(&[table as u8]),
+            Bound::Included(value) => key_bytes(table, value),
             Bound::Excluded(value) => {
-                let mut result = key(table, value);
+                let mut result = key_bytes(table, value);
                 result.push(0);
                 result
             }
         };
         let upper = match bounds.1 {
-            Bound::Unbounded => vec![table as u8 + 1],
-            Bound::Excluded(value) => key(table, value),
+            Bound::Unbounded => super::codec::KeyBytes::from_slice(&[table as u8 + 1]),
+            Bound::Excluded(value) => key_bytes(table, value),
             Bound::Included(value) => {
-                let mut result = key(table, value);
+                let mut result = key_bytes(table, value);
                 result.push(0);
                 result
             }
@@ -116,7 +123,11 @@ impl Published {
     ) -> Result<Option<PinnedBytes>> {
         let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
         native_key.extend_from_slice(suffix);
-        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+        let cacheable = matches!(
+            table,
+            PhysicalTable::Rows | PhysicalTable::Indexes | PhysicalTable::Unique
+        );
+        let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
         let (cached, admit) = if cacheable {
             self.cache.probe_point(self.epoch, &native_key)
         } else {
@@ -129,7 +140,7 @@ impl Published {
             let options = self
                 .snapshot
                 .read_options()
-                .with_fill_cache(false)
+                .with_fill_cache(fill_block_cache)
                 .with_fill_index_cache(true);
             return self
                 .db
@@ -147,7 +158,7 @@ impl Published {
         let options = self
             .snapshot
             .read_options()
-            .with_fill_cache(!cacheable)
+            .with_fill_cache(fill_block_cache)
             .with_fill_index_cache(true);
         let value = self
             .db
@@ -1416,7 +1427,9 @@ impl Store {
             .max(16 * 1024 * 1024);
         native.max_background_compactions =
             thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-        native.prefix_len = 1;
+        // 1-byte `PhysicalTable` + 8-byte big-endian `table_id` / `index_id` lets
+        // SST prefix Bloom filters prune unrelated tables and indexes on scans.
+        native.prefix_len = 9;
         // The native layout study favors larger data/index blocks and more
         // frequent restart keys for this mixed row/index storage layout.
         native.block_size = 8192;
@@ -1840,7 +1853,11 @@ impl StorageTxn {
                 .point(&native_key, txn.lease.core.limit)?;
         }
         let published = self.published();
-        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+        let cacheable = matches!(
+            table,
+            PhysicalTable::Rows | PhysicalTable::Indexes | PhysicalTable::Unique
+        );
+        let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
         if cacheable
             && published
                 .cache
@@ -1853,7 +1870,7 @@ impl StorageTxn {
         let options = published
             .snapshot
             .read_options()
-            .with_fill_cache(!cacheable)
+            .with_fill_cache(fill_block_cache)
             .with_fill_index_cache(true);
         published
             .db
@@ -1881,7 +1898,11 @@ impl StorageTxn {
                 .point(&native_key, txn.lease.core.limit)?;
         }
         let published = self.published();
-        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+        let cacheable = matches!(
+            table,
+            PhysicalTable::Rows | PhysicalTable::Indexes | PhysicalTable::Unique
+        );
+        let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
         let (cached, admit) = if cacheable {
             published.cache.probe_point(published.epoch, &native_key)
         } else {
@@ -1893,7 +1914,7 @@ impl StorageTxn {
         let options = published
             .snapshot
             .read_options()
-            .with_fill_cache(!cacheable)
+            .with_fill_cache(fill_block_cache)
             .with_fill_index_cache(true);
         published
             .db
@@ -1970,9 +1991,10 @@ impl StorageTxn {
                 }
                 return Ok(());
             }
-            let mut local = overlay
-                .changes
-                .range(interval.lower.clone()..interval.upper.clone());
+            let mut local = overlay.changes.range::<[u8], _>((
+                Bound::Included(interval.lower.as_slice()),
+                Bound::Excluded(interval.upper.as_slice()),
+            ));
             let mut staged = if reverse {
                 local.next_back()
             } else {
@@ -2139,8 +2161,8 @@ impl RangeCursor {
     pub(crate) fn new(
         txn: &StorageTxn,
         table: PhysicalTable,
-        lower: Vec<u8>,
-        upper: Option<Vec<u8>>,
+        lower: super::codec::KeyBytes,
+        upper: Option<super::codec::KeyBytes>,
         reverse: bool,
     ) -> Result<Self> {
         let interval = Interval::new(
@@ -2376,8 +2398,8 @@ mod tests {
         dependencies.point(b"point", usize::MAX)?;
         dependencies.range(
             &Interval {
-                lower: b"range-a".to_vec(),
-                upper: b"range-c".to_vec(),
+                lower: crate::storage::codec::KeyBytes::from_slice(b"range-a"),
+                upper: crate::storage::codec::KeyBytes::from_slice(b"range-c"),
             },
             usize::MAX,
         )?;
@@ -2734,7 +2756,13 @@ mod tests {
         // earlier key (k1), overwrite the already-yielded key (k3), and insert a
         // later key (k7). Remaining yields must be strictly monotonic (> k3).
         let w_fwd = store.begin_write()?;
-        let mut fwd = RangeCursor::new(&w_fwd, PhysicalTable::Rows, b"k0".to_vec(), None, false)?;
+        let mut fwd = RangeCursor::new(
+            &w_fwd,
+            PhysicalTable::Rows,
+            crate::storage::codec::KeyBytes::from_slice(b"k0"),
+            None,
+            false,
+        )?;
         let first = fwd
             .next(&w_fwd, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
             .unwrap();
@@ -2760,7 +2788,13 @@ mod tests {
         // Reverse: step once on the 0-edit fast path (yields k9), then mutate k9,
         // k99 (after k9), and k7 (before k9). Remaining yields must stay strictly < k9.
         let w_rev = store.begin_write()?;
-        let mut rev = RangeCursor::new(&w_rev, PhysicalTable::Rows, b"k0".to_vec(), None, true)?;
+        let mut rev = RangeCursor::new(
+            &w_rev,
+            PhysicalTable::Rows,
+            crate::storage::codec::KeyBytes::from_slice(b"k0"),
+            None,
+            true,
+        )?;
         let first_rev = rev
             .next(&w_rev, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
             .unwrap();

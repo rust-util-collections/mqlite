@@ -67,6 +67,7 @@ pub(crate) fn query(
         PhysicalPlan::Select {
             statement,
             access,
+            source_masks,
             sort,
             stream_aggregate,
             hash_joins,
@@ -97,6 +98,7 @@ pub(crate) fn query(
                 let rows = query::materialize(
                     statement,
                     access,
+                    source_masks,
                     hash_joins,
                     txn,
                     params,
@@ -125,7 +127,14 @@ pub(crate) fn query(
                 }
                 let mut stats = StatementStats::default();
                 let row = query::single_point(
-                    statement, &access[0], txn, params, offset, limit, &mut stats,
+                    statement,
+                    &access[0],
+                    source_masks[0],
+                    txn,
+                    params,
+                    offset,
+                    limit,
+                    &mut stats,
                 )?;
                 Cursor {
                     state: CursorState::Single(row),
@@ -135,7 +144,14 @@ pub(crate) fn query(
             } else if statement.sources.len() == 1 {
                 let mut stats = StatementStats::default();
                 if let Some(rows) = query::short_range(
-                    statement, &access[0], txn, params, offset, limit, &mut stats,
+                    statement,
+                    &access[0],
+                    source_masks[0],
+                    txn,
+                    params,
+                    offset,
+                    limit,
+                    &mut stats,
                 )? {
                     Cursor {
                         state: CursorState::Flat {
@@ -211,17 +227,16 @@ fn encoded_point(
                 ),
                 txn.statement_limit(),
             )?;
-            let fields = if bytes.is_validated_for(table.id) {
-                crate::storage::codec::project_fields(bytes.as_slice(), &table.types, projection)?
-            } else {
-                let fields = crate::storage::codec::project_fields(
-                    bytes.as_slice(),
-                    &table.types,
-                    projection,
-                )?;
+            let trusted = bytes.is_validated_for(table.id);
+            let fields = crate::storage::codec::project_fields_with_layout(
+                bytes.as_slice(),
+                &table.layout,
+                trusted,
+                projection,
+            )?;
+            if !trusted {
                 bytes.mark_validated_for(table.id);
-                fields
-            };
+            }
             Ok((bytes, fields))
         })
         .transpose()?;
