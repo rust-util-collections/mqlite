@@ -421,6 +421,25 @@ impl Overlay {
     }
 }
 
+// Apply the native per-entry format limits before the writer enters a commit
+// group. The physical table prefix is part of the MMDB user key.
+fn check_edit_size(suffix_len: usize, value_len: usize) -> Result<()> {
+    let key_len = suffix_len.saturating_add(1);
+    if key_len > mmdb::MAX_USER_KEY_SIZE {
+        return Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "physical key exceeds the MMDB key limit",
+        ));
+    }
+    if key_len.saturating_add(value_len) > mmdb::MAX_WRITE_ENTRY_SIZE {
+        return Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "physical row or index entry exceeds the MMDB write limit",
+        ));
+    }
+    Ok(())
+}
+
 fn reserve(used: usize, additional: usize, limit: usize) -> Result<()> {
     if used.checked_add(additional).is_none_or(|size| size > limit) {
         Err(Error::new(
@@ -1576,6 +1595,7 @@ impl StorageTxn {
                 "MMDB read-only transaction",
             ));
         };
+        check_edit_size(suffix.len(), value.map_or(0, <[u8]>::len))?;
         txn.overlay
             .borrow_mut()
             .put(key(table, suffix), value, txn.lease.core.limit)
@@ -1961,6 +1981,25 @@ impl RangeCursor {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn native_edit_limits_include_the_table_prefix_and_allow_exact_fits() -> Result<()> {
+        let suffix = mmdb::MAX_USER_KEY_SIZE - 1;
+        let value = mmdb::MAX_WRITE_ENTRY_SIZE - mmdb::MAX_USER_KEY_SIZE;
+        check_edit_size(suffix, 0)?;
+        check_edit_size(suffix, value)?;
+        for (suffix_len, value_len) in [
+            (suffix + 1, 0),
+            (suffix, value + 1),
+            (usize::MAX, 0),
+            (0, usize::MAX),
+        ] {
+            let error = check_edit_size(suffix_len, value_len).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+            assert!(!error.requires_reopen());
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_small_writer_probes_only_its_dependencies_and_edits() -> Result<()> {

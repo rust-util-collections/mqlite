@@ -162,3 +162,24 @@ fn grouped_output_keeps_key_and_totals_under_a_small_budget() -> Result<()> {
     assert_eq!(row.get(0), Some(ValueRef::BigInt(64)));
     Ok(())
 }
+
+#[test]
+fn oversized_index_key_leaves_the_database_available_for_a_later_write() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE docs(id BIGINT PRIMARY KEY, label TEXT)", &[])?;
+    connection.execute("CREATE INDEX labels ON docs(label)", &[])?;
+    let insert = connection.prepare("INSERT INTO docs VALUES($1,$2)")?;
+    // The value fits a row. Its secondary index key also needs the object
+    // identifier, type framing and primary-key suffix.
+    let large = "x".repeat(mmdb::MAX_USER_KEY_SIZE);
+    let error = connection
+        .execute(&insert, &[ValueRef::BigInt(1), ValueRef::Text(&large)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    connection.execute(&insert, &[ValueRef::BigInt(2), ValueRef::Text("ok")])?;
+    let report = db.check_integrity()?;
+    assert_eq!((report.rows, report.index_entries), (1, 1));
+    Ok(())
+}
