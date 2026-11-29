@@ -14,6 +14,25 @@ use crate::storage::{FastBuildHasher, codec::ColumnMask};
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
+fn clone_params_bounded(params: Params<'_>, cap: usize) -> Result<Vec<Value>> {
+    let total = params.iter().try_fold(0usize, |acc, param| {
+        let payload = match *param {
+            ValueRef::Text(text) => text.len(),
+            ValueRef::Bytea(bytes) => bytes.len(),
+            _ => 0,
+        };
+        acc.checked_add(size_of::<Value>().saturating_add(payload))
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))
+    })?;
+    budget(total, cap)?;
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(params.len())
+        .map_err(|error| Error::caused_by(ErrorKind::ResourceLimit, error))?;
+    owned.extend(params.iter().copied().map(Value::from));
+    Ok(owned)
+}
+
 pub(super) struct QueryStream {
     plan: Arc<PhysicalPlan>,
     params: Vec<Value>,
@@ -31,8 +50,7 @@ impl QueryStream {
         limit: Option<usize>,
         cap: usize,
     ) -> Result<Self> {
-        let owned: Vec<Value> = params.iter().copied().map(Value::from).collect();
-        budget(row_size(&owned)?, cap)?;
+        let owned = clone_params_bounded(params, cap)?;
         Ok(Self {
             plan,
             params: owned,
@@ -141,8 +159,7 @@ impl StreamAggCursor {
         limit: Option<usize>,
         cap: usize,
     ) -> Result<Self> {
-        let owned: Vec<Value> = params.iter().copied().map(Value::from).collect();
-        budget(row_size(&owned)?, cap)?;
+        let owned = clone_params_bounded(params, cap)?;
         Ok(Self {
             plan,
             params: owned,
@@ -338,10 +355,10 @@ pub(super) fn single_point(
     )? {
         return Ok(None);
     }
+    budget(row_size(&row)?, txn.statement_limit())?;
     if !access.exact_predicate && !matches_predicate(select, &row, params)? {
         return Ok(None);
     }
-    budget(row_size(&row)?, txn.statement_limit())?;
     for term in &select.order {
         let _ = term.expr.eval(&row, params, &[])?;
     }
@@ -1346,6 +1363,14 @@ pub(super) fn short_range(
         physical_limit,
         qualifying_limit,
         |row| {
+            if fixed_covered {
+                if !checked_fixed {
+                    budget(row.len().saturating_mul(size_of::<Value>()), row_limit)?;
+                    checked_fixed = true;
+                }
+            } else {
+                budget(row_size(row)?, row_limit)?;
+            }
             if !(access.exact_predicate || (access.index_residual && txn.is_read_only()))
                 && !matches_predicate(select, row, params)?
             {
@@ -1354,14 +1379,6 @@ pub(super) fn short_range(
             if offset > 0 {
                 offset -= 1;
                 return Ok(VisitStep::Accepted);
-            }
-            if fixed_covered {
-                if !checked_fixed {
-                    budget(row.len().saturating_mul(size_of::<Value>()), row_limit)?;
-                    checked_fixed = true;
-                }
-            } else {
-                budget(row_size(row)?, row_limit)?;
             }
             if let Some(cols) = &direct_cols {
                 for &col in cols {

@@ -194,19 +194,12 @@ impl LocalWriterStats {
         }
         match result {
             Ok(()) if commit => self.committed_writes += 1,
-            Ok(()) => self.rolled_back_writes += 1,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::RolledBack | ErrorKind::SerializationFailure
-                ) =>
-            {
-                self.rolled_back_writes += 1;
-            }
             Err(error) if error.kind() == ErrorKind::CommitUnknown => {
                 self.unknown_commits += 1;
             }
-            Err(_) => {}
+            Ok(()) | Err(_) => {
+                self.rolled_back_writes += 1;
+            }
         }
     }
 
@@ -452,19 +445,12 @@ impl Permit {
                 }
                 match result {
                     Ok(()) if commit => state.stats.committed_writes += 1,
-                    Ok(()) => state.stats.rolled_back_writes += 1,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::RolledBack | ErrorKind::SerializationFailure
-                        ) =>
-                    {
-                        state.stats.rolled_back_writes += 1;
-                    }
                     Err(error) if error.kind() == ErrorKind::CommitUnknown => {
                         state.stats.unknown_commits += 1
                     }
-                    Err(_) => {}
+                    Ok(()) | Err(_) => {
+                        state.stats.rolled_back_writes += 1;
+                    }
                 }
                 state.writers.remove(ticket);
                 state.stats.record_hold(granted.elapsed(), *ddl);

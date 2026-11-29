@@ -2,7 +2,7 @@
 
 use std::ops::Bound;
 
-use super::scan::{SourceScan, get_row, index_key, index_prefix, row_key};
+use super::scan::{SourceScan, get_row_bounded, index_key, index_prefix, row_key};
 use super::{StatementStats, budget, row_size};
 use crate::catalog::{self, Index, Table};
 use crate::expr::Expr;
@@ -251,7 +251,8 @@ fn insert_rows(
                 row[index] = default.eval(&[], &[], &[])?.assign(column.ty)?;
             }
         }
-        budget(row_size(&row)?, limit)?;
+        let row_bytes = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
+        budget(row_bytes.saturating_add(result.returned_bytes), limit)?;
         validate_row(table, &row)?;
         let primary = row_key(table, &row);
         let mut violation = None;
@@ -299,7 +300,12 @@ fn insert_rows(
             &encode_row_with_layout(&row, &table.layout)?,
         )?;
         result.stats.row_writes += 1;
-        result.record(&insert.returning, &row, params, limit)?;
+        result.record(
+            &insert.returning,
+            &row,
+            params,
+            limit.saturating_sub(row_bytes),
+        )?;
     }
     Ok(())
 }
@@ -528,9 +534,14 @@ fn modify_rows(
         if can_raw_patch_point(table, statement, access, assignments) {
             return modify_fixed_point_in_place(txn, table, assignments, &key, params, result);
         }
-        let Some(row) = get_row(txn, table, &key, &mut result.stats)? else {
+        let limit = txn.statement_limit();
+        let Some(row) = get_row_bounded(txn, table, &key, limit, &mut result.stats)? else {
             return Ok(());
         };
+        budget(
+            row_size(&row)?.saturating_add(size_of::<Vec<Value>>()),
+            limit,
+        )?;
         if !access.exact_predicate
             && let Some(predicate) = &statement.predicate
             && predicate.eval_truth(&row, params, &[])? != Some(true)
@@ -558,16 +569,21 @@ fn modify_rows(
     let limit = txn.statement_limit();
     let mut targets = Vec::new();
     let mut bytes = 0usize;
-    while let Some(row) = scan.next(txn, table, access, limit, &mut result.stats)? {
+    while let Some(row) = scan.next(
+        txn,
+        table,
+        access,
+        limit.saturating_sub(bytes),
+        &mut result.stats,
+    )? {
+        let row_charge = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
+        budget(bytes.saturating_add(row_charge), limit)?;
         if let Some(predicate) = &statement.predicate
             && predicate.eval_truth(&row, params, &[])? != Some(true)
         {
             continue;
         }
-        bytes = bytes
-            .saturating_add(row_size(&row)?)
-            .saturating_add(size_of::<Vec<Value>>());
-        budget(bytes, limit)?;
+        bytes = bytes.saturating_add(row_charge);
         targets.push(row);
     }
     drop(scan);

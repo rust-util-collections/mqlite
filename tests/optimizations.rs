@@ -1133,5 +1133,48 @@ fn codex_review_regressions_hold() -> mqlite::Result<()> {
     drop(cc);
     db_cat.close()?;
 
+    // 5. In-place fixed-column primary-point UPDATE across >= 9 nullable columns
+    // (2-byte NULL bitmap) toggles NULL <-> non-NULL accurately.
+    let db_nulls =
+        Database::create_new(&dir.path().join("null_patch"), DatabaseOptions::default())?;
+    let mut nc = db_nulls.connect()?;
+    nc.execute(
+        "CREATE TABLE wide_nulls (
+            id INTEGER PRIMARY KEY,
+            c0 BOOLEAN, c1 INTEGER, c2 BIGINT, c3 BOOLEAN, c4 INTEGER,
+            c5 BIGINT, c6 BOOLEAN, c7 INTEGER, c8 BIGINT, c9 INTEGER,
+            note TEXT
+        )",
+        &[],
+    )?;
+    nc.execute(
+        "INSERT INTO wide_nulls VALUES (1, TRUE, 10, 100, NULL, NULL, 500, FALSE, NULL, 800, NULL, 'keep')",
+        &[],
+    )?;
+    nc.execute(
+        "UPDATE wide_nulls SET c0 = NULL, c3 = FALSE, c7 = 77, c8 = NULL, c9 = 99 WHERE id = 1",
+        &[],
+    )?;
+    assert_eq!(
+        nc.query_optional(
+            "SELECT c0, c1, c3, c7, c8, c9, note FROM wide_nulls WHERE id = 1",
+            &[],
+        )?
+        .unwrap()
+        .values(),
+        &[
+            Value::Null,
+            Value::Integer(10),
+            Value::Boolean(false),
+            Value::Integer(77),
+            Value::Null,
+            Value::Integer(99),
+            Value::Text("keep".into()),
+        ]
+    );
+    assert_eq!(db_nulls.check_integrity()?.rows, 1);
+    drop(nc);
+    db_nulls.close()?;
+
     Ok(())
 }

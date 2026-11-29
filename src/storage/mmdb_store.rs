@@ -1758,7 +1758,13 @@ impl Store {
             Self::verify_meta(&ro.arc_snapshot())?;
         }
         registration.verify(path)?;
-        let db = DB::open(native, path).map_err(storage_error)?;
+        let db = DB::open(native, path).map_err(|error| {
+            if error.kind() == mmdb::ErrorKind::InvalidArgument {
+                Error::caused_by(ErrorKind::Corrupt, error)
+            } else {
+                storage_error(error)
+            }
+        })?;
         registration.verify(path)?;
         Self::start(db, options, registration, core, published)
     }

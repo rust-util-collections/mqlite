@@ -168,6 +168,24 @@ pub(super) fn get_row(
     })
 }
 
+pub(super) fn get_row_bounded(
+    txn: &TxnView,
+    table: &Table,
+    key: &[u8],
+    budget: usize,
+    stats: &mut StatementStats,
+) -> Result<Option<Vec<Value>>> {
+    stats.row_gets += 1;
+    txn.with_value(PhysicalTable::Rows, key, |value| {
+        value
+            .map(|bytes| {
+                super::budget(bytes.len(), budget)?;
+                decode_row_with_layout(bytes, &table.layout)
+            })
+            .transpose()
+    })
+}
+
 pub(super) struct SourceScan {
     state: State,
 }
@@ -414,8 +432,11 @@ impl SourceScan {
                             let Some(primary) = value else {
                                 return Ok(false);
                             };
+                            super::budget(key.len().saturating_add(primary.len()), budget)?;
                             let pk = decode_index_into(table, index, &key, Some(primary), row)?;
-                            if !access.covered {
+                            if access.covered {
+                                super::budget(super::row_size(row)?, budget)?;
+                            } else {
                                 fetch_primary(txn, table, pk, mask, budget, row, stats)?;
                             }
                             Ok(true)
@@ -494,8 +515,11 @@ impl SourceScan {
                     AccessPath::IndexRange(index) => {
                         range.next(txn.native()?, budget, |key, value| {
                             stats.index_visits += 1;
+                            super::budget(key.len().saturating_add(value.len()), budget)?;
                             let pk = decode_index_entry_into(table, index, key, value, row)?;
-                            if !access.covered {
+                            if access.covered {
+                                super::budget(super::row_size(row)?, budget)?;
+                            } else {
                                 fetch_primary(txn, table, pk, mask, budget, row, stats)?;
                             }
                             Ok(())
@@ -536,6 +560,7 @@ fn refill_batched_index(
     while keys.len() < cap {
         let step = range.next(txn.native()?, budget, |key, value| {
             stats.index_visits += 1;
+            super::budget(key.len().saturating_add(value.len()), budget)?;
             let pk = decode_index_entry_into(table, index, key, value, scratch)?;
             if let Some((select, params)) = filter {
                 super::budget(super::row_size(scratch)?, budget)?;
@@ -643,6 +668,7 @@ fn filtered_index_row(
     let table = &select.sources[0].table;
     let limit = txn.statement_limit();
     stats.index_visits += 1;
+    super::budget(key.len().saturating_add(value.len()), limit)?;
     // Clear non-index fields from any prior base row before charging index scratch.
     row.fill(Value::Null);
     let primary = decode_index_entry_into(table, index, key, value, row)?;
@@ -802,8 +828,11 @@ pub(super) fn visit_range(
             }
             let read = |key: &[u8], value: &[u8]| {
                 stats.index_visits += 1;
+                super::budget(key.len().saturating_add(value.len()), limit)?;
                 let primary = decode_index_entry_into(table, index, key, value, &mut row)?;
-                if !access.covered {
+                if access.covered {
+                    super::budget(super::row_size(&row)?, limit)?;
+                } else {
                     fetch_primary(txn, table, primary, mask, limit, &mut row, stats)?;
                 }
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))

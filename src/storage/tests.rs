@@ -507,3 +507,83 @@ fn corrupt_null_unique_payload_and_nul_text_bytes_fail_closed() -> crate::Result
     }
     Ok(())
 }
+
+#[test]
+fn legacy_v1_and_mismatched_manifest_geometry_fail_cleanly_without_mutating_files()
+-> crate::Result<()> {
+    use crate::{Database, DatabaseOptions, ErrorKind};
+
+    fn snapshot_dir(path: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                files.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+        }
+        files
+    }
+
+    fn write_custom_mmdb(path: &std::path::Path, prefix_len: usize, format_version: u32) {
+        let opts = mmdb::DbOptions::default()
+            .with_create_if_missing(true)
+            .with_error_if_exists(true)
+            .with_prefix_len(prefix_len);
+        let native = mmdb::DB::open(opts, path).unwrap();
+        let mut batch = mmdb::WriteBatch::new();
+        for (name, val) in [
+            (layout::MARKER_KEY, layout::MARKER),
+            (layout::FORMAT_KEY, &format_version.to_be_bytes()),
+            (layout::FEATURES_KEY, &0_u64.to_be_bytes()),
+            (layout::NEXT_OBJECT_ID, &1_u64.to_be_bytes()),
+            (layout::CATALOG_VERSION, &0_u64.to_be_bytes()),
+        ] {
+            let mut k = vec![layout::PhysicalTable::Meta as u8];
+            k.extend_from_slice(name);
+            batch.put(&k, val);
+        }
+        batch.put(
+            &[layout::PhysicalTable::Rows as u8, 0, 0, 0, 1],
+            b"unflushed",
+        );
+        native
+            .write_with_options(
+                &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                batch,
+            )
+            .unwrap();
+        native.close().unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Legacy v1 directory (`prefix_len = 1`, `FORMAT_VERSION = 1`) must return
+    // `UnsupportedFormat` from read-only preflight without touching any file.
+    let v1_path = dir.path().join("legacy-v1");
+    write_custom_mmdb(&v1_path, 1, 1);
+    let before_v1 = snapshot_dir(&v1_path);
+    assert_eq!(
+        Database::open(&v1_path, DatabaseOptions::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnsupportedFormat
+    );
+    assert_eq!(snapshot_dir(&v1_path), before_v1);
+
+    // 2. Directory claiming `FORMAT_VERSION = 2` whose MANIFEST has `prefix_len = 1`
+    // must report `Corrupt` (not `InvalidArgument`) when writable open rejects geometry.
+    let bad_geom_path = dir.path().join("bad-geom-v2");
+    write_custom_mmdb(&bad_geom_path, 1, layout::FORMAT_VERSION);
+    let before_geom = snapshot_dir(&bad_geom_path);
+    assert_eq!(
+        Database::open(&bad_geom_path, DatabaseOptions::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(snapshot_dir(&bad_geom_path), before_geom);
+    Ok(())
+}
