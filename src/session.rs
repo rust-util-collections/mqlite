@@ -740,6 +740,32 @@ mod tests {
     }
 
     #[test]
+    fn point_query_checks_unselected_fields_before_lending_a_cursor() -> Result<()> {
+        use crate::Value;
+        use crate::storage::{PhysicalTable, codec};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Database::create_new(&path, Default::default())?;
+        let mut connection = db.connect()?;
+        connection.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)", &[])?;
+        connection.execute("INSERT INTO t VALUES (1, 'note')", &[])?;
+        connection.execute("BEGIN", &[])?;
+        let writer = connection.active.as_mut().unwrap();
+        let table = CatalogView::new(writer).table("t")?;
+        let mut key = table.id.to_be_bytes().to_vec();
+        codec::push_key(&mut key, &Value::Integer(1));
+        let mut row = writer.get(PhysicalTable::Rows, &key)?.unwrap();
+        row.pop();
+        writer.put(PhysicalTable::Rows, &key, &row)?;
+        connection.execute("COMMIT", &[])?;
+        let mut reader = connection.transaction(Mode::ReadOnly)?;
+        let result = reader.query("SELECT id FROM t WHERE id = 1", &[]).err();
+        assert_eq!(result.map(|error| error.kind()), Some(ErrorKind::Corrupt));
+        assert_eq!(reader.commit().unwrap_err().kind(), ErrorKind::RolledBack);
+        Ok(())
+    }
+
+    #[test]
     fn prepared_statement_identity_is_connection_specific() {
         let connection = ConnectionIdentity::default();
         let owner = connection.clone();

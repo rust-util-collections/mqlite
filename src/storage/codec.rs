@@ -217,55 +217,6 @@ pub(crate) fn decode_row_into(
     Ok(())
 }
 
-/// Validate the complete encoded row and decode up to four projected columns
-/// directly as borrowed [`ValueRef`]s in a single pass, validating every text
-/// field's UTF-8 exactly once.
-pub(crate) fn project_inline<'a>(
-    bytes: &'a [u8],
-    types: &[SqlType],
-    mut projection: &[(usize, usize)],
-) -> Result<([ValueRef<'a>; 4], usize)> {
-    let out_len = projection.len();
-    debug_assert!(out_len <= 4);
-    let mut values = [ValueRef::Null; 4];
-    let mut input = bytes;
-    if take(&mut input, 4)? != ROW_VERSION.to_be_bytes() {
-        return Err(corrupt());
-    }
-    let bitmap = take(&mut input, types.len().div_ceil(8))?;
-    for (column, ty) in types.iter().enumerate() {
-        let value = if bitmap[column / 8] & (1 << (column % 8)) != 0 {
-            ValueRef::Null
-        } else {
-            match ty {
-                SqlType::Boolean => ValueRef::Boolean(read_bool(&mut input)?),
-                SqlType::Integer => {
-                    ValueRef::Integer(i32::from_be_bytes(take(&mut input, 4)?.try_into().unwrap()))
-                }
-                SqlType::BigInt => {
-                    ValueRef::BigInt(i64::from_be_bytes(take(&mut input, 8)?.try_into().unwrap()))
-                }
-                SqlType::Text => {
-                    let raw = read_bytes(&mut input)?;
-                    ValueRef::Text(std::str::from_utf8(raw).map_err(|_| corrupt())?)
-                }
-                SqlType::Bytea => ValueRef::Bytea(read_bytes(&mut input)?),
-            }
-        };
-        while let Some((&(source, slot), rest)) = projection.split_first() {
-            if source != column {
-                break;
-            }
-            values[slot] = value;
-            projection = rest;
-        }
-    }
-    if !input.is_empty() || !projection.is_empty() {
-        return Err(corrupt());
-    }
-    Ok((values, out_len))
-}
-
 /// Validate the complete encoded row and describe each projected field without
 /// copying its variable-length payload. Column positions are fixed by binding.
 pub(crate) fn project_fields(
@@ -449,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn project_inline_validates_unprojected_utf8_and_handles_duplicates() {
+    fn projected_fields_validate_unselected_text_and_handle_duplicates() {
         let types = [
             SqlType::Integer,
             SqlType::Text,
@@ -464,8 +415,10 @@ mod tests {
         ];
         let encoded = encode_row(&row).unwrap();
         // Duplicate projection of column 1 into slots 0 and 2, plus column 2 into slot 1.
-        let (values, len) = project_inline(&encoded, &types, &[(1, 0), (1, 2), (2, 1)]).unwrap();
-        assert_eq!(len, 3);
+        let fields = project_fields(&encoded, &types, &[(1, 0), (1, 2), (2, 1)]).unwrap();
+        let row = crate::RowRef::from_encoded(&encoded, &fields);
+        let values = row.values().collect::<Vec<_>>();
+        assert_eq!(values.len(), 3);
         assert_eq!(values[0], ValueRef::Text("hello"));
         assert_eq!(values[1], ValueRef::BigInt(9001));
         assert_eq!(values[2], ValueRef::Text("hello"));
@@ -477,6 +430,6 @@ mod tests {
             .position(|w| w == b"world")
             .expect("payload contains world");
         corrupt_bytes[pos] = 0xff;
-        assert!(project_inline(&corrupt_bytes, &types, &[(0, 0)]).is_err());
+        assert!(project_fields(&corrupt_bytes, &types, &[(0, 0)]).is_err());
     }
 }

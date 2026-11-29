@@ -115,7 +115,6 @@ pub(crate) fn query(
                     && let Some(fields) = point_projection
                 {
                     return encoded_point(
-                        &plan,
                         &statement.sources[0].table,
                         &access[0],
                         fields,
@@ -183,7 +182,6 @@ pub(crate) fn query(
 }
 
 fn encoded_point(
-    plan: &Arc<PhysicalPlan>,
     table: &crate::catalog::Table,
     access: &crate::plan::Access,
     projection: &[(usize, usize)],
@@ -203,27 +201,6 @@ fn encoded_point(
     } else {
         None
     };
-    if projection.len() <= 4 {
-        if let Some(bytes) = &bytes {
-            budget(
-                bytes.as_slice().len().saturating_add(
-                    projection
-                        .len()
-                        .saturating_mul(size_of::<crate::ValueRef<'_>>()),
-                ),
-                txn.statement_limit(),
-            )?;
-        }
-        return Ok(Cursor {
-            state: CursorState::EncodedInline {
-                value: bytes,
-                plan: Arc::clone(plan),
-                emitted: false,
-            },
-            current: Vec::new(),
-            stats,
-        });
-    }
     let value = bytes
         .map(|bytes| {
             budget(
@@ -256,11 +233,6 @@ pub(crate) struct Cursor {
 }
 
 enum CursorState {
-    EncodedInline {
-        value: Option<crate::storage::StorageBytes>,
-        plan: Arc<PhysicalPlan>,
-        emitted: bool,
-    },
     Encoded {
         value: Option<(crate::storage::StorageBytes, crate::types::Fields)>,
         emitted: bool,
@@ -291,39 +263,7 @@ impl Cursor {
         txn: Option<&TxnView>,
         last_stats: &mut StatementStats,
     ) -> Result<Option<RowRef<'_>>> {
-        if let CursorState::EncodedInline { value, emitted, .. } = &mut self.state {
-            if !*emitted && value.is_some() {
-                *emitted = true;
-                *last_stats = self.stats;
-                let CursorState::EncodedInline {
-                    value: Some(bytes),
-                    plan,
-                    ..
-                } = &self.state
-                else {
-                    unreachable!()
-                };
-                let PhysicalPlan::Select {
-                    statement,
-                    point_projection: Some(projection),
-                    ..
-                } = plan.as_ref()
-                else {
-                    unreachable!()
-                };
-                let (values, len) = crate::storage::codec::project_inline(
-                    bytes.as_slice(),
-                    &statement.sources[0].table.types,
-                    projection,
-                )?;
-                return Ok(Some(RowRef::from_inline(values, len)));
-            }
-            *last_stats = self.stats;
-            self.finish();
-            return Ok(None);
-        }
         let result = match &mut self.state {
-            CursorState::EncodedInline { .. } => unreachable!(),
             CursorState::Encoded { value, emitted } => {
                 if !*emitted && value.is_some() {
                     *emitted = true;
