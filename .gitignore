@@ -26,3 +26,8 @@ rustc-ice-*.txt
 # Python benchmark tooling
 __pycache__/
 *.pyc
+
+# Local measurements and captured recovery images
+/benchmarks/results/
+/docs/research/results/
+/docs/research/m3-vm-recovery/results/

@@ -8,7 +8,7 @@ Use the [system design](../design.md) for the public SQL contract and the guides
 | When does a writer acquire its view? What can the caller infer from a commit error? | [Transactions, admission and savepoints](transactions.md) |
 | Which keys does a query visit? When can a scan stop at `LIMIT`? | [Planning and execution](query-engine.md) |
 | How does a database become durable, and how is a backup or import published? | [File lifecycle and recovery](lifecycle.md) |
-| What counts as a release performance pass? | [Workloads, scoring and thresholds](performance-acceptance.md) |
+| How do we compare throughput and p99 with SQLite and Turso? | [Representative workloads, parity and round reports](performance-acceptance.md) |
 
 ## Implementation milestones
 
@@ -19,4 +19,4 @@ Use the [system design](../design.md) for the public SQL contract and the guides
 | M2 · Application workflows | Indexes, constraints, joins, aggregation, savepoints, bounded execution and verified restore | [Functional acceptance matrix](../research/functional-completion.md#acceptance-matrix) |
 | M3 · Release verification | Fault and recovery evidence, format fixtures, platform resource reports and two independent SQL performance comparisons | [Verification matrix and open work](../research/release-verification.md) |
 
-The [test guide](../../tests/README.md) gives reproduction commands. See the [storage decision](../decisions/0001-storage-engine.md) and the [research index](../research/README.md) for the implementation rationale and measured results.
+The [test guide](../../tests/README.md) gives reproduction commands. See the [storage decision](../decisions/0001-storage-engine.md) and the [research index](../research/README.md) for the implementation rationale and verified results.

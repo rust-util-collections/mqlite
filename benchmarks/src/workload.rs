@@ -66,17 +66,6 @@ pub enum Family {
     TransferMix,
 }
 
-impl Family {
-    pub const ALL: [Self; 6] = [
-        Self::Point,
-        Self::Range,
-        Self::SingleWrite,
-        Self::BatchWrite,
-        Self::ReadHeavy,
-        Self::TransferMix,
-    ];
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Workset {
@@ -119,22 +108,6 @@ pub struct Manifest {
     pub scenarios: Vec<Scenario>,
     pub purpose: String,
     pub storage_engine: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<CalibrationEvidence>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CalibrationEvidence {
-    pub template_sha256: String,
-    pub throughput_manifest_sha256: String,
-    pub throughput_samples_sha256: String,
-    pub latency_samples_sha256: String,
-    pub registered_config_sha256: String,
-    pub environment_sha256: String,
-    pub platform_fingerprint: String,
-    pub accepted_latency_manifests: Vec<String>,
-    pub source_revision: String,
-    pub latency_attempts: usize,
 }
 
 fn default_trial_timeout() -> u64 {
@@ -150,32 +123,18 @@ fn default_spin_window() -> u64 {
 }
 
 impl Manifest {
-    pub fn validate_release(&self) -> std::result::Result<(), String> {
-        if self.rounds < 2 || self.scenarios.len() != 60 {
-            return Err("release requires the complete 60-scenario paired matrix".into());
-        }
-        for family in Family::ALL {
-            for connections in [1, 2, 4, 8, 16] {
-                for workset in [Workset::Resident, Workset::Large] {
-                    if !self.scenarios.iter().any(|s| {
-                        s.family == family && s.connections == connections && s.workset == workset
-                    }) {
-                        return Err("release scenario is missing".into());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.rounds != 1 || self.scenarios.len() != 1 || self.purpose != "resource_round" {
+            return Err(
+                "expected a resource_round manifest with exactly one round and one scenario".into(),
+            );
+        }
         if self.storage_engine != "mmdb" {
             return Err("manifest requires storage_engine=mmdb".into());
         }
         if !(2..=i32::MAX as usize).contains(&self.rows)
             || !(2..=self.rows).contains(&self.hot_rows)
             || self.cache_bytes == 0
-            || self.rounds == 0
             || self.request_timeout_ms == 0
             || self.native_wait_ms == 0
             || self.native_wait_ms > self.request_timeout_ms
@@ -191,24 +150,20 @@ impl Manifest {
         {
             return Err("invalid manifest parameters".into());
         }
-        let mut keys = std::collections::HashSet::new();
-        if self.scenarios.is_empty()
-            || self.scenarios.iter().any(|s| {
-                s.connections == 0
-                    || s.connections > 256
-                    || s.minimum_requests == 0
-                    || !s.offered_rate.is_finite()
-                    || s.offered_rate <= 0.0
-                    || (self.purpose == "release"
-                        && s.minimum_requests as f64
-                            > (s.offered_rate * self.measure_seconds).ceil())
-                    || (s.offered_rate * self.measure_seconds.max(self.warmup_seconds)
-                        / s.connections as f64)
-                        >= (1_u64 << 47) as f64
-                    || !keys.insert((s.family, s.connections, s.workset))
-            })
+        let scenario = &self.scenarios[0];
+        // Request ledger IDs reserve 15 bits for the worker and 47 for its ordinal.
+        if scenario.connections == 0
+            || scenario.connections > 1 << 15
+            || scenario.minimum_requests == 0
+            || !scenario.offered_rate.is_finite()
+            || scenario.offered_rate <= 0.0
+            || scenario.minimum_requests as f64
+                > (scenario.offered_rate * self.measure_seconds).ceil()
+            || (scenario.offered_rate * self.measure_seconds.max(self.warmup_seconds)
+                / scenario.connections as f64)
+                >= (1_u64 << 47) as f64
         {
-            return Err("invalid or duplicate scenarios".into());
+            return Err("invalid benchmark scenario".into());
         }
         Ok(())
     }
@@ -540,6 +495,38 @@ impl Latencies {
     }
 }
 
+// Only rejected or omitted ordinals need an audit trail. Per-worker RNG order
+// includes these requests, so replay must generate their keys before skipping.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum NoCommit {
+    Failed,
+    Omitted,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct NoCommitSpan {
+    start: u64,
+    end: u64,
+    reason: NoCommit,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerExceptions {
+    worker: usize,
+    warmup: Vec<NoCommitSpan>,
+    measured: Vec<NoCommitSpan>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LateCompletion {
+    worker: usize,
+    ordinal: u64,
+    attempts: u64,
+    elapsed_ns: u64,
+    phase_offset_ns: u64,
+}
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Counts {
     pub requests: u64,
@@ -550,6 +537,8 @@ pub struct Counts {
     pub failed: u64,
     pub capacity_failures: u64,
     pub late: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    slowest_late: Option<LateCompletion>,
     pub unknown: u64,
     pub omitted: u64,
     pub delta: i64,
@@ -558,6 +547,8 @@ pub struct Counts {
     pub latency_histogram: Vec<[u64; 2]>,
     #[serde(skip)]
     live_latency: Latencies,
+    #[serde(skip)]
+    no_commit: Vec<NoCommitSpan>,
 }
 
 impl Counts {
@@ -570,6 +561,9 @@ impl Counts {
         self.failed += other.failed;
         self.capacity_failures += other.capacity_failures;
         self.late += other.late;
+        if let Some(sample) = other.slowest_late {
+            self.retain_slowest_late(sample);
+        }
         self.unknown += other.unknown;
         self.omitted += other.omitted;
         self.delta += other.delta;
@@ -579,11 +573,37 @@ impl Counts {
         self.live_latency.merge(other.live_latency);
     }
 
-    fn error(&mut self, error: Failure) {
+    fn retain_slowest_late(&mut self, sample: LateCompletion) {
+        if self.slowest_late.as_ref().is_none_or(|old| {
+            sample.elapsed_ns > old.elapsed_ns
+                || (sample.elapsed_ns == old.elapsed_ns
+                    && (sample.worker, sample.ordinal) < (old.worker, old.ordinal))
+        }) {
+            self.slowest_late = Some(sample);
+        }
+    }
+
+    fn record_noncommit(&mut self, ordinal: u64, reason: NoCommit) {
+        if let Some(last) = self.no_commit.last_mut()
+            && last.end == ordinal
+            && last.reason == reason
+        {
+            last.end += 1;
+        } else {
+            self.no_commit.push(NoCommitSpan {
+                start: ordinal,
+                end: ordinal + 1,
+                reason,
+            });
+        }
+    }
+
+    fn error(&mut self, error: Failure, ordinal: u64) {
         if error.uncertain {
             self.unknown += 1;
         } else {
             self.failed += 1;
+            self.record_noncommit(ordinal, NoCommit::Failed);
             if error.retryable {
                 self.capacity_failures += 1;
             }
@@ -601,15 +621,6 @@ impl Counts {
             && self.omitted == 0
             && self.unknown == 0
     }
-
-    /// Calibration may reduce offered load only for known capacity failures,
-    /// never for wrong results, unclassified errors or uncertain commits.
-    pub fn capacity_only(&self) -> bool {
-        self.unknown == 0
-            && self.failed == self.capacity_failures
-            && self.requests == self.successes + self.failed + self.omitted
-            && self.late <= self.successes
-    }
 }
 
 struct Phase {
@@ -617,6 +628,26 @@ struct Phase {
     end: Instant,
     mode: Measurement,
     warmup: bool,
+}
+
+impl Phase {
+    fn late_completion(
+        &self,
+        arrival: Instant,
+        deadline: Instant,
+        checked_at: Instant,
+        worker: usize,
+        ordinal: u64,
+        retries: u32,
+    ) -> Option<LateCompletion> {
+        (checked_at > deadline).then(|| LateCompletion {
+            worker,
+            ordinal,
+            attempts: u64::from(retries) + 1,
+            elapsed_ns: (checked_at - arrival).as_nanos() as u64,
+            phase_offset_ns: (checked_at - self.start).as_nanos() as u64,
+        })
+    }
 }
 
 struct WorkerResult {
@@ -675,11 +706,13 @@ fn run_phase(
         };
         let deadline = arrival + timeout;
         let ledger = ((id as i64) << 48) | ((phase.warmup as i64) << 47) | ordinal as i64;
+        let request_ordinal = ordinal;
         ordinal += 1;
         counts.requests += 1;
         let operation = Operation::generate(scenario.family, &mut rng, active_rows, ledger);
         if Instant::now() >= deadline {
             counts.omitted += 1;
+            counts.record_noncommit(request_ordinal, NoCommit::Omitted);
             continue;
         }
         let mut retries = 0;
@@ -691,13 +724,22 @@ fn run_phase(
                     counts.confirmed_rows += effect.rows;
                     counts.delta += effect.delta;
                     counts.ledger += effect.ledger;
-                    if Instant::now() > deadline {
-                        counts.late += 1;
-                    }
+                    let checked_at = Instant::now();
                     if phase.mode == Measurement::Latency && !phase.warmup {
                         counts
                             .live_latency
                             .record(arrival.elapsed().as_nanos().max(1) as u64);
+                    }
+                    if let Some(sample) = phase.late_completion(
+                        arrival,
+                        deadline,
+                        checked_at,
+                        id,
+                        request_ordinal,
+                        retries,
+                    ) {
+                        counts.late += 1;
+                        counts.retain_slowest_late(sample);
                     }
                     break;
                 }
@@ -716,7 +758,7 @@ fn run_phase(
                     let delay = Duration::from_micros(25 + retry_rng.next() % cap);
                     thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
                     if Instant::now() >= deadline {
-                        counts.error(error);
+                        counts.error(error, request_ordinal);
                         break;
                     }
                     counts.retries += 1;
@@ -724,7 +766,7 @@ fn run_phase(
                 }
                 Err(error) => {
                     let uncertain = error.uncertain;
-                    counts.error(error);
+                    counts.error(error, request_ordinal);
                     if uncertain {
                         if phase.mode == Measurement::Latency {
                             let remaining = arrival_count
@@ -866,6 +908,12 @@ fn peak_rss_kib() -> Option<u64> {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Sample {
     pub wall_ns: u64,
+    /// CPU time across all trial process threads, from worker release through the last Measured event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cpu_ns: Option<u64>,
+    /// Monotonic wall time over the CPU sampling interval, including the scheduled start delay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_cpu_wall_ns: Option<u64>,
     pub peak_rss_kib: Option<u64>,
     pub resident_memory: Option<ResidentMemory>,
     pub writer_metrics: Option<WriterMetrics>,
@@ -881,6 +929,10 @@ pub struct Sample {
     pub forced_compaction_ns: Option<u64>,
     pub maintenance_after_drain: crate::adapter::MaintenanceStats,
     pub workers: Vec<[u64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub noncommits: Vec<WorkerExceptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_error: Option<String>,
     pub oracle_sha256: Option<String>,
     pub verified: bool,
 }
@@ -891,6 +943,18 @@ pub struct ResidentMemory {
     pub shared_clean_kib: u64,
     pub private_clean_kib: u64,
     pub private_dirty_kib: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpu_sample() -> Option<(Duration, Instant)> {
+    use rustix::time::{ClockId, clock_gettime};
+    let cpu = Duration::try_from(clock_gettime(ClockId::ProcessCPUTime)).ok()?;
+    Some((cpu, Instant::now()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_cpu_sample() -> Option<(Duration, Instant)> {
+    None
 }
 
 fn resident_memory() -> Option<ResidentMemory> {
@@ -922,7 +986,9 @@ pub fn measure(
         warmup,
         counts,
         wall_ns,
+        process_cpu_window,
         workers,
+        noncommits,
         writer_metrics,
         worker_disconnect_ns,
         live_peak,
@@ -1015,6 +1081,7 @@ pub fn measure(
         let before = database.writer_stats();
         let start = Instant::now() + Duration::from_millis(20);
         let end = start + Duration::from_secs_f64(manifest.measure_seconds);
+        let cpu_start = process_cpu_sample();
         for control in &controls {
             control
                 .send(Phase {
@@ -1032,6 +1099,14 @@ pub fn measure(
             drop(finish_controls);
             return Err(error);
         }
+        let process_cpu_window = cpu_start.zip(process_cpu_sample()).and_then(
+            |((start_cpu, start_wall), (end_cpu, end_wall))| {
+                Some((
+                    u64::try_from(end_cpu.checked_sub(start_cpu)?.as_nanos()).ok()?,
+                    u64::try_from(end_wall.checked_duration_since(start_wall)?.as_nanos()).ok()?,
+                ))
+            },
+        );
         let live_peak = peak_rss_kib();
         let live_memory = resident_memory();
         let disconnect_started = Instant::now();
@@ -1043,15 +1118,23 @@ pub fn measure(
         let mut warm = Counts::default();
         let mut measured = Counts::default();
         let mut workers = Vec::new();
+        let mut noncommits = Vec::new();
         let mut finished = start;
         let mut disconnected = start;
-        for handle in handles {
-            let result = handle
+        for (worker, handle) in handles.into_iter().enumerate() {
+            let mut result = handle
                 .join()
                 .map_err(|_| Failure::invalid("worker panicked"))??;
             finished = finished.max(result.finished);
             disconnected = disconnected.max(result.disconnected);
             workers.push([result.warmup.requests, result.measured.requests]);
+            if !result.warmup.no_commit.is_empty() || !result.measured.no_commit.is_empty() {
+                noncommits.push(WorkerExceptions {
+                    worker,
+                    warmup: std::mem::take(&mut result.warmup.no_commit),
+                    measured: std::mem::take(&mut result.measured.no_commit),
+                });
+            }
             warm.merge(result.warmup);
             measured.merge(result.measured);
         }
@@ -1064,7 +1147,9 @@ pub fn measure(
             warm,
             measured,
             finished.saturating_duration_since(start).as_nanos() as u64,
+            process_cpu_window,
             workers,
+            noncommits,
             writer_metrics,
             disconnected
                 .saturating_duration_since(disconnect_started)
@@ -1089,22 +1174,37 @@ pub fn measure(
         .then(|| forced.elapsed().as_nanos() as u64);
     let maintenance_after_drain = database.maintenance_stats()?;
 
-    let verified_counts = warmup.valid() && counts.valid();
-    let (summary, oracle_sha256) = if verified_counts {
-        verify(database, manifest, scenario, round_seed, &workers)?
-    } else {
-        ((0, 0, 0), None)
-    };
+    // Timeliness and final-state correctness are independent: a late, successful
+    // write still committed, while a known rejection/omission must leave no effect.
     let expected_sum =
         (manifest.rows as i64) * i64::from(INITIAL_VALUE) + warmup.delta + counts.delta;
     let expected_ledger = warmup.ledger + counts.ledger;
-    let verified = verified_counts
-        && oracle_sha256.is_some()
-        && summary.0 == manifest.rows as i64
-        && summary.1 == expected_sum
-        && summary.2 == expected_ledger as i64;
+    let (summary, oracle_sha256, oracle_error) = if warmup.unknown == 0 && counts.unknown == 0 {
+        match verify(
+            database,
+            manifest,
+            scenario,
+            round_seed,
+            &workers,
+            &noncommits,
+        ) {
+            Ok((summary, digest)) => {
+                let error = (summary
+                    != (manifest.rows as i64, expected_sum, expected_ledger as i64))
+                    .then(|| "oracle result disagrees with acknowledged effect totals".to_string());
+                (summary, digest, error)
+            }
+            Err(error) => ((0, 0, 0), None, Some(error.message)),
+        }
+    } else {
+        ((0, 0, 0), None, None)
+    };
+    let verified = oracle_sha256.is_some() && oracle_error.is_none();
+    let (process_cpu_ns, process_cpu_wall_ns) = process_cpu_window.unzip();
     Ok(Sample {
         wall_ns,
+        process_cpu_ns,
+        process_cpu_wall_ns,
         peak_rss_kib,
         resident_memory,
         writer_metrics,
@@ -1120,6 +1220,8 @@ pub fn measure(
         forced_compaction_ns,
         maintenance_after_drain,
         workers,
+        noncommits,
+        oracle_error,
         oracle_sha256,
         verified,
     })
@@ -1151,6 +1253,26 @@ fn replay(
     })
 }
 
+fn acknowledged<'a, T: 'a>(
+    requests: impl Iterator<Item = T> + 'a,
+    mut spans: &'a [NoCommitSpan],
+) -> impl Iterator<Item = T> + 'a {
+    (0u64..)
+        .zip(requests)
+        .filter_map(move |(ordinal, request)| {
+            while let Some((span, rest)) = spans.split_first() {
+                if ordinal < span.start {
+                    break;
+                }
+                if ordinal < span.end {
+                    return None;
+                }
+                spans = rest;
+            }
+            Some(request)
+        })
+}
+
 /// Reconstruct all acknowledged changes without charging an oracle table to
 /// the timed request path. Verify exact rows, moved index values and ledger IDs.
 fn verify(
@@ -1159,16 +1281,23 @@ fn verify(
     scenario: &Scenario,
     round_seed: u64,
     workers: &[[u64; 2]],
+    noncommits: &[WorkerExceptions],
 ) -> Result<((i64, i64, i64), Option<String>)> {
     use sha2::{Digest, Sha256};
     let mut expected = vec![(0_i64, 0_i64); manifest.rows];
     let operations = || {
         workers.iter().enumerate().flat_map(|(worker, counts)| {
             // Ledger keys order the measured phase before warmup within each worker.
+            let exceptions = noncommits.iter().find(|e| e.worker == worker);
             [(false, counts[1]), (true, counts[0])]
                 .into_iter()
                 .flat_map(move |(warmup, count)| {
-                    replay(manifest, scenario, round_seed, worker, warmup, count)
+                    let spans = exceptions
+                        .map_or(&[][..], |e| if warmup { &e.warmup } else { &e.measured });
+                    acknowledged(
+                        replay(manifest, scenario, round_seed, worker, warmup, count),
+                        spans,
+                    )
                 })
         })
     };
@@ -1289,6 +1418,182 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_completion_uses_the_acknowledgment_clock_and_includes_retries() {
+        let start = Instant::now();
+        let phase = Phase {
+            start,
+            end: start + Duration::from_secs(2),
+            mode: Measurement::Latency,
+            warmup: false,
+        };
+        let arrival = start + Duration::from_millis(50);
+        let deadline = arrival + Duration::from_secs(2);
+        assert!(
+            phase
+                .late_completion(arrival, deadline, deadline, 3, 7, 2)
+                .is_none()
+        );
+        let checked_at = deadline + Duration::from_nanos(1);
+        assert_eq!(
+            phase.late_completion(arrival, deadline, checked_at, 3, 7, 2),
+            Some(LateCompletion {
+                worker: 3,
+                ordinal: 7,
+                attempts: 3,
+                elapsed_ns: 2_000_000_001,
+                phase_offset_ns: 2_050_000_001,
+            })
+        );
+    }
+
+    #[test]
+    fn slowest_late_survives_worker_merge_and_json_round_trip() {
+        fn worker_counts(worker: usize, ordinal: u64, elapsed_ns: u64) -> Counts {
+            Counts {
+                late: 1,
+                slowest_late: Some(LateCompletion {
+                    worker,
+                    ordinal,
+                    attempts: 1,
+                    elapsed_ns,
+                    phase_offset_ns: elapsed_ns + 100,
+                }),
+                ..Default::default()
+            }
+        }
+        let samples = [(0, 0, 8), (3, 0, 12), (1, 1, 12), (1, 0, 12)];
+        for reverse in [false, true] {
+            let mut order = samples;
+            if reverse {
+                order.reverse();
+            }
+            let mut phase = Counts::default();
+            for (worker, ordinal, elapsed) in order {
+                phase.merge(worker_counts(worker, ordinal, elapsed));
+            }
+            assert_eq!(phase.late, 4);
+            assert_eq!(phase.slowest_late, worker_counts(1, 0, 12).slowest_late);
+            let mut json = serde_json::to_value(&phase).unwrap();
+            let decoded: Counts = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(decoded.slowest_late, phase.slowest_late);
+            json.as_object_mut().unwrap().remove("slowest_late");
+            let legacy: Counts = serde_json::from_value(json).unwrap();
+            assert_eq!(legacy.late, 4);
+            assert!(
+                serde_json::to_value(legacy)
+                    .unwrap()
+                    .get("slowest_late")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn exception_spans_coalesce_and_preserve_rng_ordinals() {
+        let mut counts = Counts::default();
+        for (ordinal, kind) in [
+            (1, NoCommit::Omitted),
+            (2, NoCommit::Omitted),
+            (3, NoCommit::Failed),
+            (5, NoCommit::Failed),
+        ] {
+            counts.record_noncommit(ordinal, kind);
+        }
+        let runs: Vec<_> = counts
+            .no_commit
+            .iter()
+            .map(|s| (s.start, s.end, s.reason))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                (1, 3, NoCommit::Omitted),
+                (3, 4, NoCommit::Failed),
+                (5, 6, NoCommit::Failed)
+            ]
+        );
+        let mut rng = Rng(1234);
+        let all = (0..8).map(|_| rng.next()).collect::<Vec<_>>();
+        let mut rng = Rng(1234);
+        let remaining =
+            acknowledged((0..8).map(|_| rng.next()), &counts.no_commit).collect::<Vec<_>>();
+        assert_eq!(remaining, [all[0], all[4], all[6], all[7]]);
+    }
+
+    #[test]
+    fn post_state_exposes_mutation_of_a_reported_capacity_rejection() -> Result<()> {
+        let mut manifest = crate::resource_manifest(1024 * 1024, 2);
+        manifest.rows = 16;
+        manifest.hot_rows = 16;
+        let scenario = Scenario {
+            family: Family::SingleWrite,
+            connections: 2,
+            workset: Workset::Resident,
+            offered_rate: 8.0,
+            minimum_requests: 1,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::create(
+            crate::adapter::Engine::Mqlite,
+            &root.path().join("db"),
+            manifest.cache_bytes,
+            2,
+            Duration::from_millis(20),
+            true,
+        )?;
+        seed(&db, manifest.rows, manifest.seed)?;
+        let workers = [[0, 4], [0, 4]];
+        let except = vec![WorkerExceptions {
+            worker: 1,
+            warmup: vec![],
+            measured: vec![
+                NoCommitSpan {
+                    start: 0,
+                    end: 1,
+                    reason: NoCommit::Omitted,
+                },
+                NoCommitSpan {
+                    start: 2,
+                    end: 3,
+                    reason: NoCommit::Failed,
+                },
+            ],
+        }];
+        db.worker(|worker| {
+            for id in 0..2 {
+                for (ordinal, op) in replay(&manifest, &scenario, 237, id, false, 4).enumerate() {
+                    if id == 0 || ordinal == 1 || ordinal == 3 {
+                        op.run(
+                            worker,
+                            manifest.rows,
+                            manifest.seed,
+                            Instant::now() + Duration::from_secs(2),
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let (summary, hash) = verify(&db, &manifest, &scenario, 237, &workers, &except)?;
+        assert_eq!(summary, (16, 16 * i64::from(INITIAL_VALUE) + 6, 0));
+        assert!(hash.is_some());
+        db.worker(|worker| {
+            let op = replay(&manifest, &scenario, 237, 1, false, 4)
+                .nth(2)
+                .unwrap();
+            op.run(
+                worker,
+                manifest.rows,
+                manifest.seed,
+                Instant::now() + Duration::from_secs(2),
+            )?;
+            Ok(())
+        })?;
+        assert!(verify(&db, &manifest, &scenario, 237, &workers, &except).is_err());
+        db.close()
+    }
+
+    #[test]
     fn phase_failure_is_reported_instead_of_waiting_for_other_workers() {
         let (send, receive) = mpsc::channel();
         send.send(Event::Failed("worker panicked".into())).unwrap();
@@ -1336,26 +1641,5 @@ mod tests {
                 [2_000_000, 1]
             ]
         );
-    }
-
-    #[test]
-    fn capacity_classification_never_hides_wrong_results_or_unknown_commits() {
-        let mut counts = Counts {
-            requests: 3,
-            successes: 2,
-            omitted: 1,
-            ..Default::default()
-        };
-        assert!(counts.capacity_only());
-        assert!(!counts.valid());
-        counts.omitted = 0;
-        counts.failed = 1;
-        assert!(!counts.capacity_only());
-        counts.capacity_failures = 1;
-        assert!(counts.capacity_only());
-        counts.failed = 0;
-        counts.capacity_failures = 0;
-        counts.unknown = 1;
-        assert!(!counts.capacity_only());
     }
 }

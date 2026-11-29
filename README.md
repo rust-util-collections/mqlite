@@ -6,7 +6,7 @@ Each database is a directory managed by the published MMDB 6.0.5 crate. Readers 
 
 ## Use from Rust
 
-From a Rust application, add the local checkout with `cargo add --path /path/to/mqlite`. This example takes a fresh database path. Use `Database::open` on subsequent runs. Both methods accept `DatabaseOptions` for cache size, memory limits and writer admission.
+From a Rust application, add the local checkout with `cargo add --path /path/to/mqlite`. This example takes a fresh database path. Use `Database::open` on subsequent runs. Both methods accept `DatabaseOptions` for cache size, memory limits and writer admission. Plan for at least 1 GiB of memory per database. The default cache budget is 1 GiB and grows on demand.
 
 ```rust
 use mqlite::{Database, Mode, ValueRef};

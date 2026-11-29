@@ -1,6 +1,6 @@
 # Simulated power-loss recovery
 
-Use a dedicated guest and a volatile block-device model to exercise lost acknowledgments, explicit rollbacks and recovery on two independent copies of each cut image. [M3 results](../m3-acceptance.md)
+Use a dedicated guest and a volatile block-device model to exercise lost acknowledgments, explicit rollbacks and recovery on two independent copies of each cut image. [Verified outcomes and limitations](../release-verification.md#recovery-and-consistency-evidence)
 
 ## Audit the records
 
