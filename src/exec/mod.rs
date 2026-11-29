@@ -211,8 +211,17 @@ fn encoded_point(
                 ),
                 txn.statement_limit(),
             )?;
-            let fields =
-                crate::storage::codec::project_fields(bytes.as_slice(), &table.types, projection)?;
+            let fields = if bytes.is_validated_for(table.id) {
+                crate::storage::codec::project_fields(bytes.as_slice(), &table.types, projection)?
+            } else {
+                let fields = crate::storage::codec::project_fields(
+                    bytes.as_slice(),
+                    &table.types,
+                    projection,
+                )?;
+                bytes.mark_validated_for(table.id);
+                fields
+            };
             Ok((bytes, fields))
         })
         .transpose()?;

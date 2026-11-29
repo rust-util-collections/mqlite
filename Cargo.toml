@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/rust-util-collections/mqlite"
 
 [dependencies]
-mmdb = "=6.0.5"
+mmdb = { git = "https://github.com/rust-util-collections/mmdb.git", branch = "perf/cold-read-and-multicore-scaling" }
 arc-swap = "1"
 sqlparser = "=0.62.0"
 serde = { version = "1", features = ["derive"] }

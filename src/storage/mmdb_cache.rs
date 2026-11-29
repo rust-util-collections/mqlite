@@ -1,4 +1,4 @@
-//! Small, bounded read-through caches shared by MMDB snapshots.
+//! Bounded, cache-line-padded read-through caches shared by MMDB snapshots.
 
 use std::{
     borrow::Borrow,
@@ -10,17 +10,26 @@ use std::{
     },
 };
 
-const SHARDS: usize = 32;
-const SEEN: usize = 8192;
+use super::PhysicalTable;
+
+const MIN_SHARDS: usize = 16;
+const MAX_SHARDS: usize = 256;
+const INDEX_EPOCH_STRIPES: usize = 256;
 const MAX_RANGE_ITEMS: usize = 64;
 pub(super) const MAX_RANGE_BYTES: usize = 16 * 1024;
 
-/// Seeded non-cryptographic 64-bit hasher for internal read-through cache keys.
+/// Seeded non-cryptographic 64-bit hasher for internal engine hash tables.
 #[derive(Clone, Copy)]
-struct FastBuildHasher(u64);
+pub(crate) struct FastBuildHasher(u64);
+
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        Self::seeded()
+    }
+}
 
 impl FastBuildHasher {
-    fn seeded() -> Self {
+    pub(crate) fn seeded() -> Self {
         Self(RandomState::new().hash_one(0x517c_c1b7_2722_0a95u64))
     }
 }
@@ -34,7 +43,7 @@ impl BuildHasher for FastBuildHasher {
     }
 }
 
-struct FastHasher(u64);
+pub(crate) struct FastHasher(u64);
 
 impl Hasher for FastHasher {
     #[inline]
@@ -57,11 +66,62 @@ impl Hasher for FastHasher {
     }
 
     #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
     fn finish(&self) -> u64 {
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
+    }
+}
+
+/// Shared point-cache payload carrying an optional table-validation stamp so
+/// repeated projected point reads on warm rows skip redundant full-row checks.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedValue(Arc<CachedInner>);
+
+#[derive(Debug)]
+struct CachedInner {
+    bytes: Box<[u8]>,
+    validated_table: AtomicU64,
+}
+
+impl CachedValue {
+    pub(crate) fn new(bytes: &[u8]) -> Self {
+        Self(Arc::new(CachedInner {
+            bytes: Box::from(bytes),
+            validated_table: AtomicU64::new(0),
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.0.bytes
+    }
+
+    #[inline]
+    pub(crate) fn validated_table(&self) -> u64 {
+        self.0.validated_table.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_validated_table(&self, table_id: u64) {
+        if table_id != 0 && self.0.validated_table.load(Ordering::Relaxed) != table_id {
+            self.0.validated_table.store(table_id, Ordering::Release);
+        }
+    }
+}
+
+impl std::ops::Deref for CachedValue {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 
@@ -78,6 +138,9 @@ struct Shard<K, V> {
     hand: usize,
     bytes: usize,
 }
+
+#[repr(align(128))]
+struct PaddedShard<K, V>(RwLock<Shard<K, V>>);
 
 impl<K: Hash + Eq, V> Shard<K, V> {
     fn new(hash: FastBuildHasher) -> Self {
@@ -140,19 +203,37 @@ impl<K: Hash + Eq, V> Shard<K, V> {
     }
 }
 
+fn shard_count_for_budget(budget: usize) -> usize {
+    (budget / (16 * 1024))
+        .max(1)
+        .next_power_of_two()
+        .clamp(MIN_SHARDS, MAX_SHARDS)
+}
+
 struct Cache<K, V> {
     hash: FastBuildHasher,
-    shards: [RwLock<Shard<K, V>>; SHARDS],
+    shards: Box<[PaddedShard<K, V>]>,
+    shard_mask: usize,
     shard_limit: usize,
 }
 
 impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     fn new(budget: usize) -> Self {
+        let count = shard_count_for_budget(budget);
+        Self::with_shards(budget, count)
+    }
+
+    fn with_shards(budget: usize, count: usize) -> Self {
+        debug_assert!(count.is_power_of_two());
         let hash = FastBuildHasher::seeded();
+        let shards = (0..count)
+            .map(|_| PaddedShard(RwLock::new(Shard::new(hash))))
+            .collect();
         Self {
             hash,
-            shards: std::array::from_fn(|_| RwLock::new(Shard::new(hash))),
-            shard_limit: budget / SHARDS,
+            shards,
+            shard_mask: count - 1,
+            shard_limit: budget / count,
         }
     }
 
@@ -163,7 +244,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
 
     #[inline]
     fn shard_by_hash(&self, hash: u64) -> &RwLock<Shard<K, V>> {
-        &self.shards[(hash as usize) & (SHARDS - 1)]
+        &self.shards[((hash >> 32) as usize) & self.shard_mask].0
     }
 
     fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q, valid: impl FnOnce() -> bool) -> Option<V>
@@ -188,11 +269,42 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         }
         let &idx = shard.index.get(key)?;
         let slot = &shard.slots[idx];
-        // Check-before-store avoids dirtying the cache line on repeated hot reads.
         if !slot.referenced.load(Ordering::Relaxed) {
             slot.referenced.store(true, Ordering::Relaxed);
         }
         Some(slot.value.clone())
+    }
+
+    /// Probe `key` under a single read lock, returning `Ok(value)` on hit or
+    /// `Err(has_free_room)` on miss so callers can admit immediately while the
+    /// shard has spare budget and engage 2-hit filtering only under eviction.
+    fn probe_hashed<Q: Hash + Eq + ?Sized>(
+        &self,
+        key: &Q,
+        hash: u64,
+        min_charge: usize,
+        valid: impl FnOnce() -> bool,
+    ) -> Result<V, bool>
+    where
+        K: Borrow<Q>,
+    {
+        let Ok(shard) = self.shard_by_hash(hash).read() else {
+            return Err(false);
+        };
+        if !valid() {
+            return Err(false);
+        }
+        if let Some(&idx) = shard.index.get(key) {
+            let slot = &shard.slots[idx];
+            if !slot.referenced.load(Ordering::Relaxed) {
+                slot.referenced.store(true, Ordering::Relaxed);
+            }
+            return Ok(slot.value.clone());
+        }
+        let free = self.shard_limit > 0
+            && min_charge <= self.shard_limit / 2
+            && shard.bytes.saturating_add(min_charge) <= self.shard_limit;
+        Err(free)
     }
 
     fn insert(&self, key: K, value: V, charge: usize, valid: impl FnOnce() -> bool) -> bool {
@@ -243,8 +355,6 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         K: Borrow<Q>,
     {
         let hash = self.hash_key(key);
-        // A poisoned optional cache cannot be used again. Its contents cannot
-        // become visible through get(), so it need not fault the database.
         if let Ok(mut shard) = self.shard_by_hash(hash).write() {
             shard.remove_key(key);
         }
@@ -255,6 +365,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             .iter()
             .map(|shard| {
                 shard
+                    .0
                     .read()
                     .unwrap_or_else(|error| error.into_inner())
                     .bytes as u64
@@ -264,30 +375,32 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
+struct RangeStorageKey {
+    index_epoch: u64,
+    lower: Vec<u8>,
+    upper: Vec<u8>,
+    reverse: bool,
+    count: usize,
+}
+
+#[derive(Clone)]
 pub(super) struct RangeKey {
-    pub(super) epoch: u64,
-    pub(super) lower: Vec<u8>,
-    pub(super) upper: Vec<u8>,
-    pub(super) reverse: bool,
-    pub(super) count: usize,
+    reader_epoch: u64,
+    storage: RangeStorageKey,
 }
 
 impl RangeKey {
     pub(super) fn raw_prefix(&self) -> &[u8] {
-        let length = if super::codec::prefix_successor(&self.lower).as_deref()
-            == Some(self.upper.as_slice())
-        {
-            self.lower.len()
+        let lower = &self.storage.lower;
+        let upper = &self.storage.upper;
+        let length = if super::codec::prefix_successor(lower).as_deref() == Some(upper.as_slice()) {
+            lower.len()
         } else {
-            self.lower
-                .iter()
-                .zip(&self.upper)
-                .take_while(|(a, b)| a == b)
-                .count()
+            lower.iter().zip(upper).take_while(|(a, b)| a == b).count()
         };
         // The native interval includes the physical table byte; the visitor
         // and encoded index key do not. Every in-range key shares this prefix.
-        self.lower.get(1..length).unwrap_or_default()
+        lower.get(1..length).unwrap_or_default()
     }
 }
 
@@ -382,7 +495,7 @@ impl PackedRange {
 
 #[inline]
 fn hint_tag(hash: u64) -> u16 {
-    ((hash >> 32) as u16) | 1
+    ((hash >> 16) as u16) | 1
 }
 
 #[inline]
@@ -394,46 +507,77 @@ fn hint_contains(bucket: u64, tag: u16) -> bool {
         || ((bucket >> 48) & 0xffff) == t
 }
 
+/// Record `tag` in a 4-way 16-bit atomic bucket and return `true` if `tag` was
+/// already present.
 #[inline]
-fn hint_insert(bucket: &AtomicU64, tag: u16) {
+fn seen_observe(bucket: &AtomicU64, tag: u16) -> bool {
     let mut current = bucket.load(Ordering::Relaxed);
     loop {
         if hint_contains(current, tag) {
-            return;
+            return true;
         }
         let next = (current << 16) | u64::from(tag);
         match bucket.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return,
+            Ok(_) => return false,
             Err(actual) => current = actual,
         }
     }
 }
 
+#[inline]
+fn index_stripe_from_native_key(native_key: &[u8]) -> Option<usize> {
+    if native_key.len() < 9 || native_key[0] != PhysicalTable::Indexes as u8 {
+        return None;
+    }
+    let id = u64::from_be_bytes(native_key[1..9].try_into().unwrap());
+    let mixed = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    Some((((mixed >> 32) ^ mixed) as usize) & (INDEX_EPOCH_STRIPES - 1))
+}
+
 pub(super) struct ReadCache {
     epoch: AtomicU64,
-    points: Cache<Arc<[u8]>, Arc<[u8]>>,
+    index_epochs: Box<[AtomicU64; INDEX_EPOCH_STRIPES]>,
+    points: Cache<Arc<[u8]>, CachedValue>,
     seen: Box<[AtomicU64]>,
-    /// 4-way 16-bit tag buckets packed per `AtomicU64` to eliminate 1-way
-    /// birthday-collision thrashing without increasing metadata memory.
-    point_hints: Box<[AtomicU64]>,
-    ranges: Cache<Arc<RangeKey>, Arc<PackedRange>>,
+    seen_mask: usize,
+    ranges: Cache<Arc<RangeStorageKey>, Arc<PackedRange>>,
     seen_ranges: Box<[AtomicU64]>,
+    seen_ranges_mask: usize,
 }
 
 impl ReadCache {
     pub(super) fn new(budget: usize) -> Self {
-        let point_budget = budget / 8;
-        let hint_entries = (point_budget / 64).clamp(64, 32768);
+        let point_budget = budget / 2;
+        let range_budget = (budget / 16).min(128 * 1024 * 1024);
+        let seen_len = (point_budget / 256)
+            .max(1)
+            .next_power_of_two()
+            .clamp(512, 65536);
+        let seen_ranges_len = (range_budget / 256)
+            .max(1)
+            .next_power_of_two()
+            .clamp(256, 8192);
+        let meta_bytes =
+            (seen_len + seen_ranges_len + INDEX_EPOCH_STRIPES) * size_of::<AtomicU64>();
+        let index_epochs: Vec<AtomicU64> = (0..INDEX_EPOCH_STRIPES)
+            .map(|_| AtomicU64::new(0))
+            .collect();
         Self {
             epoch: AtomicU64::new(0),
-            points: Cache::new(point_budget.saturating_sub(hint_entries * size_of::<AtomicU64>())),
-            seen: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
-            point_hints: (0..hint_entries).map(|_| AtomicU64::new(0)).collect(),
-            ranges: Cache::new(budget / 8),
-            seen_ranges: (0..SEEN).map(|_| AtomicU64::new(0)).collect(),
+            index_epochs: index_epochs
+                .into_boxed_slice()
+                .try_into()
+                .expect("fixed stripe count"),
+            points: Cache::new(point_budget.saturating_sub(meta_bytes)),
+            seen: (0..seen_len).map(|_| AtomicU64::new(0)).collect(),
+            seen_mask: seen_len - 1,
+            ranges: Cache::new(range_budget),
+            seen_ranges: (0..seen_ranges_len).map(|_| AtomicU64::new(0)).collect(),
+            seen_ranges_mask: seen_ranges_len - 1,
         }
     }
 
+    #[inline]
     pub(super) fn current(&self, epoch: u64) -> bool {
         self.epoch.load(Ordering::Acquire) == epoch
     }
@@ -443,75 +587,60 @@ impl ReadCache {
             .charged_bytes()
             .saturating_add(self.ranges.charged_bytes())
             .saturating_add(
-                ((self.seen.len() + self.seen_ranges.len() + self.point_hints.len())
+                ((self.seen.len() + self.seen_ranges.len() + INDEX_EPOCH_STRIPES)
                     * size_of::<AtomicU64>()) as u64,
             )
     }
 
-    /// A hint only avoids likely absent shard lookups. Collisions, stale
-    /// hints and eviction may cause a miss, never a returned value: the
-    /// actual entry and snapshot epoch still need an exact locked match.
-    pub(super) fn probe_point(&self, epoch: u64, key: &[u8]) -> (Option<Arc<[u8]>>, bool) {
+    pub(super) fn probe_point(&self, epoch: u64, key: &[u8]) -> (Option<CachedValue>, bool) {
         if !self.current(epoch) {
             return (None, false);
         }
         let hash = self.points.hash_key(key);
-        let tag = hint_tag(hash);
-        let hint_bucket = &self.point_hints[(hash as usize) % self.point_hints.len()];
-        if hint_contains(hint_bucket.load(Ordering::Relaxed), tag)
-            && let Some(value) = self.points.get_hashed(key, hash, || self.current(epoch))
+        let min_charge = key.len().saturating_add(96);
+        match self
+            .points
+            .probe_hashed(key, hash, min_charge, || self.current(epoch))
         {
-            return (Some(value), false);
+            Ok(value) => (Some(value), false),
+            Err(true) => (None, self.current(epoch)),
+            Err(false) => {
+                if !self.current(epoch) {
+                    return (None, false);
+                }
+                let bucket = &self.seen[(hash as usize) & self.seen_mask];
+                let repeated = seen_observe(bucket, hint_tag(hash));
+                (None, repeated && self.current(epoch))
+            }
         }
-        let fingerprint = hash | 1;
-        let seen = &self.seen[((fingerprint >> 1) as usize) & (SEEN - 1)];
-        (
-            None,
-            self.current(epoch) && seen.swap(fingerprint, Ordering::Relaxed) == fingerprint,
-        )
     }
 
     #[cfg(test)]
-    fn point(&self, epoch: u64, key: &[u8]) -> Option<Arc<[u8]>> {
+    fn point(&self, epoch: u64, key: &[u8]) -> Option<CachedValue> {
         if !self.current(epoch) {
             return None;
         }
         self.points.get(key, || self.current(epoch))
     }
 
-    #[cfg(test)]
-    fn admit_point(&self, epoch: u64, key: &[u8]) -> bool {
-        if !self.current(epoch) {
-            return false;
-        }
-        // Admit a key after a repeated observation. One-pass large scans and
-        // mostly distinct random reads need not displace the resident set.
-        let hash = self.points.hash_key(key) | 1;
-        let seen = &self.seen[((hash >> 1) as usize) & (SEEN - 1)];
-        seen.swap(hash, Ordering::Relaxed) == hash
-    }
-
-    pub(super) fn insert_point(&self, epoch: u64, key: &[u8], data: &[u8]) {
+    pub(super) fn insert_point(&self, epoch: u64, key: &[u8], data: &[u8]) -> Option<CachedValue> {
         let charge = key.len().saturating_add(data.len()).saturating_add(96);
         if !self.current(epoch) || charge > self.points.shard_limit / 2 {
-            return;
+            return None;
         }
         let hash = self.points.hash_key(key);
-        if self
-            .points
-            .insert_hashed(Arc::from(key), hash, Arc::from(data), charge, || {
+        let cached = CachedValue::new(data);
+        self.points
+            .insert_hashed(Arc::from(key), hash, cached.clone(), charge, || {
                 self.current(epoch)
             })
-        {
-            let tag = hint_tag(hash);
-            let bucket = &self.point_hints[(hash as usize) % self.point_hints.len()];
-            hint_insert(bucket, tag);
-        }
+            .then_some(cached)
     }
 
     #[cfg(test)]
     fn observe_point(&self, epoch: u64, key: &[u8], data: &[u8]) {
-        if self.admit_point(epoch, key) {
+        let (hit, admit) = self.probe_point(epoch, key);
+        if hit.is_none() && admit {
             self.insert_point(epoch, key, data);
         }
     }
@@ -524,29 +653,65 @@ impl ReadCache {
         reverse: bool,
         count: usize,
     ) -> Option<RangeKey> {
-        (self.current(epoch)
-            && (1..=MAX_RANGE_ITEMS).contains(&count)
-            && lower.len().saturating_add(upper.len()) <= MAX_RANGE_BYTES / 2)
-            .then_some(RangeKey {
-                epoch,
+        if !self.current(epoch)
+            || !(1..=MAX_RANGE_ITEMS).contains(&count)
+            || lower.len().saturating_add(upper.len()) > MAX_RANGE_BYTES / 2
+        {
+            return None;
+        }
+        // When `lower` and `upper` stay inside a single 8-byte `index_id`, key
+        // the cached range by that index stripe's generation so writes to other
+        // tables or non-indexed columns preserve warm index ranges.
+        let index_epoch = if lower.len() >= 9
+            && upper.len() >= 9
+            && lower[..9] == upper[..9]
+            && let Some(stripe) = index_stripe_from_native_key(&lower)
+        {
+            self.index_epochs[stripe].load(Ordering::Acquire)
+        } else if lower.len() == 9
+            && super::codec::prefix_successor(&lower).as_deref() == Some(upper.as_slice())
+            && let Some(stripe) = index_stripe_from_native_key(&lower)
+        {
+            self.index_epochs[stripe].load(Ordering::Acquire)
+        } else {
+            epoch
+        };
+        Some(RangeKey {
+            reader_epoch: epoch,
+            storage: RangeStorageKey {
+                index_epoch,
                 lower,
                 upper,
                 reverse,
                 count,
-            })
+            },
+        })
     }
 
     pub(super) fn range(&self, key: &RangeKey) -> Option<Arc<PackedRange>> {
-        self.ranges.get(key, || self.current(key.epoch))
+        if !self.current(key.reader_epoch) {
+            return None;
+        }
+        self.ranges
+            .get(&key.storage, || self.current(key.reader_epoch))
     }
 
     pub(super) fn observe_range(&self, key: &RangeKey) -> bool {
-        if !self.current(key.epoch) || self.ranges.shard_limit == 0 {
+        if !self.current(key.reader_epoch) || self.ranges.shard_limit == 0 {
             return false;
         }
-        let hash = self.ranges.hash_key(key) | 1;
-        let seen = &self.seen_ranges[((hash >> 1) as usize) & (SEEN - 1)];
-        seen.swap(hash, Ordering::Relaxed) == hash
+        let hash = self.ranges.hash_key(&key.storage);
+        match self
+            .ranges
+            .probe_hashed(&key.storage, hash, 256, || self.current(key.reader_epoch))
+        {
+            Ok(_) => false,
+            Err(true) => self.current(key.reader_epoch),
+            Err(false) => {
+                let bucket = &self.seen_ranges[(hash as usize) & self.seen_ranges_mask];
+                seen_observe(bucket, hint_tag(hash)) && self.current(key.reader_epoch)
+            }
+        }
     }
 
     pub(super) fn insert_range(&self, key: RangeKey, mut items: PackedRange) {
@@ -555,26 +720,43 @@ impl ReadCache {
         let charge = 128usize
             .saturating_add(items.prefix.capacity())
             .saturating_add(items.bytes.capacity())
-            .saturating_add(key.lower.len())
-            .saturating_add(key.upper.len());
+            .saturating_add(key.storage.lower.len())
+            .saturating_add(key.storage.upper.len());
         if charge > MAX_RANGE_BYTES {
             return;
         }
-        let epoch = key.epoch;
+        let reader_epoch = key.reader_epoch;
         self.ranges
-            .insert(Arc::new(key), Arc::new(items), charge, || {
-                self.current(epoch)
+            .insert(Arc::new(key.storage), Arc::new(items), charge, || {
+                self.current(reader_epoch)
             });
     }
 
-    /// Called by the sole commit coordinator before it publishes the new root.
-    /// Old-root reads may finish with their old bytes, but can no longer insert
-    /// or acquire current entries. Invalidate all changed point keys before any
-    /// new-root reader can see the cache. Range keys include their exact epoch.
+    /// Called by the commit coordinator before publishing the new root.
+    /// Old-root reads may finish with their pinned snapshots, but can no longer
+    /// insert or acquire current entries. Point keys in `Rows`/`Unique` are
+    /// evicted directly, while mutated `Indexes` stripes advance their
+    /// `index_epochs` counter without invalidating unrelated index ranges.
     pub(super) fn publish<'a>(&self, epoch: u64, changed_keys: impl Iterator<Item = &'a [u8]>) {
         self.epoch.store(epoch, Ordering::Release);
+        let mut bumped = [0u64; INDEX_EPOCH_STRIPES / 64];
         for key in changed_keys {
-            self.points.remove(key);
+            match key.first().copied() {
+                Some(b) if b == PhysicalTable::Rows as u8 || b == PhysicalTable::Unique as u8 => {
+                    self.points.remove(key);
+                }
+                Some(b) if b == PhysicalTable::Indexes as u8 => {
+                    if let Some(stripe) = index_stripe_from_native_key(key) {
+                        let word = stripe / 64;
+                        let bit = 1u64 << (stripe % 64);
+                        if (bumped[word] & bit) == 0 {
+                            bumped[word] |= bit;
+                            self.index_epochs[stripe].fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -584,51 +766,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn point_hints_never_grant_stale_or_colliding_values() {
+    fn point_cache_admits_into_spare_space_and_rejects_stale_epochs() {
         let cache = ReadCache::new(1024 * 1024);
-        cache.insert_point(0, b"alpha", b"old");
-        assert_eq!(&*cache.probe_point(0, b"alpha").0.unwrap(), b"old");
-        // An absent key can have a positive hint. Only an exact map entry
-        // can produce bytes, regardless of the tag value.
-        let hash = cache.points.hash_key(b"absent".as_slice());
-        let bucket = &cache.point_hints[(hash as usize) % cache.point_hints.len()];
-        hint_insert(bucket, hint_tag(hash));
-        assert!(cache.probe_point(0, b"absent").0.is_none());
-        cache.publish(1, std::iter::once(b"alpha".as_slice()));
-        assert!(cache.probe_point(0, b"alpha").0.is_none());
-        assert!(cache.probe_point(1, b"alpha").0.is_none());
-        cache.insert_point(0, b"alpha", b"stale");
-        assert!(cache.probe_point(1, b"alpha").0.is_none());
-        cache.insert_point(1, b"alpha", b"new");
-        assert_eq!(&*cache.probe_point(1, b"alpha").0.unwrap(), b"new");
+        assert!(cache.probe_point(0, b"\x02alpha").1);
+        cache.insert_point(0, b"\x02alpha", b"old");
+        assert_eq!(
+            cache.probe_point(0, b"\x02alpha").0.unwrap().as_slice(),
+            b"old"
+        );
+        assert!(cache.probe_point(0, b"\x02absent").0.is_none());
+
+        cache.publish(1, std::iter::once(b"\x02alpha".as_slice()));
+        assert!(cache.probe_point(0, b"\x02alpha").0.is_none());
+        assert!(cache.probe_point(1, b"\x02alpha").0.is_none());
+        assert!(cache.insert_point(0, b"\x02alpha", b"stale").is_none());
+        assert!(cache.probe_point(1, b"\x02alpha").0.is_none());
+        cache.insert_point(1, b"\x02alpha", b"new");
+        assert_eq!(
+            cache.probe_point(1, b"\x02alpha").0.unwrap().as_slice(),
+            b"new"
+        );
     }
 
     #[test]
-    fn four_way_hint_bucket_retains_four_tags() {
+    fn four_way_seen_bucket_retains_four_tags() {
         let bucket = AtomicU64::new(0);
         for tag in [0x0003u16, 0x1115, 0x2227, 0x3339] {
-            hint_insert(&bucket, tag);
+            assert!(!seen_observe(&bucket, tag));
         }
-        let packed = bucket.load(Ordering::Relaxed);
         for tag in [0x0003u16, 0x1115, 0x2227, 0x3339] {
-            assert!(hint_contains(packed, tag));
-        }
-        // Re-inserting an existing tag must not shift out the other 3 tags.
-        hint_insert(&bucket, 0x0003);
-        let packed = bucket.load(Ordering::Relaxed);
-        for tag in [0x0003u16, 0x1115, 0x2227, 0x3339] {
-            assert!(hint_contains(packed, tag));
+            assert!(seen_observe(&bucket, tag));
         }
     }
 
     #[test]
     fn clock_eviction_keeps_recently_referenced_entries_over_cold_ones() {
-        let cache = Cache::<Arc<[u8]>, Arc<[u8]>>::new(SHARDS * 300);
-        // Pick keys that land in shard 0.
+        let shards = 16usize;
+        let cache = Cache::<Arc<[u8]>, CachedValue>::with_shards(shards * 300, shards);
         let mut keys = Vec::new();
-        for n in 0u32..10_000 {
+        for n in 0u32..100_000 {
             let k: Arc<[u8]> = Arc::from(n.to_be_bytes().as_slice());
-            if (cache.hash_key(k.as_ref()) as usize) & (SHARDS - 1) == 0 {
+            if ((cache.hash_key(k.as_ref()) >> 32) as usize) & (shards - 1) == 0 {
                 keys.push(k);
                 if keys.len() == 4 {
                     break;
@@ -636,21 +814,17 @@ mod tests {
             }
         }
         assert_eq!(keys.len(), 4);
-        // Insert 3 entries of charge 100 (filling shard_limit = 300).
         for k in &keys[..3] {
-            assert!(cache.insert(k.clone(), Arc::from(b"v".as_slice()), 100, || true));
+            assert!(cache.insert(k.clone(), CachedValue::new(b"v"), 100, || true));
         }
-        // Clear referenced bits via one clock sweep simulation by clearing them directly,
-        // then re-read keys[0] so only keys[0] is marked referenced.
         {
-            let shard = cache.shards[0].read().unwrap();
+            let shard = cache.shards[0].0.read().unwrap();
             for slot in &shard.slots {
                 slot.referenced.store(false, Ordering::Relaxed);
             }
         }
         assert!(cache.get(keys[0].as_ref(), || true).is_some());
-        // Inserting keys[3] must evict an unreferenced entry (keys[1]), keeping keys[0].
-        assert!(cache.insert(keys[3].clone(), Arc::from(b"v".as_slice()), 100, || true));
+        assert!(cache.insert(keys[3].clone(), CachedValue::new(b"v"), 100, || true));
         assert!(cache.get(keys[0].as_ref(), || true).is_some());
         assert!(cache.get(keys[3].as_ref(), || true).is_some());
         assert!(cache.get(keys[1].as_ref(), || true).is_none());
@@ -709,32 +883,43 @@ mod tests {
     }
 
     #[test]
-    fn commit_preserves_unchanged_points_but_never_reuses_stale_rows_or_ranges() {
+    fn commit_preserves_unchanged_points_and_untouched_indexes_while_invalidating_mutations() {
         let cache = ReadCache::new(1024 * 1024);
-        for _ in 0..2 {
-            cache.observe_point(0, b"a", b"old");
-        }
-        for _ in 0..2 {
-            cache.observe_point(0, b"b", b"same");
-        }
-        assert_eq!(&*cache.point(0, b"a").unwrap(), b"old");
-        let range = cache.range_key(0, vec![1], vec![2], false, 1).unwrap();
-        let mut items = PackedRange::default();
-        assert!(items.push(&[1], b""));
-        cache.insert_range(range.clone(), items);
-        assert!(cache.range(&range).is_some());
-        cache.publish(1, std::iter::once(b"a".as_slice()));
-        assert!(cache.point(0, b"b").is_none());
-        assert!(cache.point(1, b"a").is_none());
-        assert_eq!(&*cache.point(1, b"b").unwrap(), b"same");
-        assert!(cache.range(&range).is_none());
-        cache.observe_point(0, b"a", b"stale");
-        cache.observe_point(0, b"a", b"stale");
-        assert!(cache.point(1, b"a").is_none());
-        for _ in 0..2 {
-            cache.observe_point(1, b"a", b"new");
-        }
-        assert_eq!(&*cache.point(1, b"a").unwrap(), b"new");
+        cache.observe_point(0, b"\x02a", b"old");
+        cache.observe_point(0, b"\x02b", b"same");
+        assert_eq!(cache.point(0, b"\x02a").unwrap().as_slice(), b"old");
+
+        let mut idx_lo = vec![PhysicalTable::Indexes as u8];
+        idx_lo.extend_from_slice(&7u64.to_be_bytes());
+        idx_lo.push(1);
+        let mut idx_hi = vec![PhysicalTable::Indexes as u8];
+        idx_hi.extend_from_slice(&7u64.to_be_bytes());
+        idx_hi.push(9);
+        let range0 = cache
+            .range_key(0, idx_lo.clone(), idx_hi.clone(), false, 1)
+            .unwrap();
+        let mut items = PackedRange::new(range0.raw_prefix());
+        assert!(items.push(&idx_lo[1..], b""));
+        cache.insert_range(range0.clone(), items);
+        assert!(cache.range(&range0).is_some());
+
+        // Commit 1 mutates only Rows("\x02a"): old reader epoch 0 cannot read
+        // newer cache entries, while epoch 1 keeps untouched Rows("\x02b") AND
+        // untouched index 7's cached range!
+        cache.publish(1, std::iter::once(b"\x02a".as_slice()));
+        assert!(cache.point(0, b"\x02b").is_none());
+        assert!(cache.range(&range0).is_none());
+        assert!(cache.point(1, b"\x02a").is_none());
+        assert_eq!(cache.point(1, b"\x02b").unwrap().as_slice(), b"same");
+        let range1 = cache
+            .range_key(1, idx_lo.clone(), idx_hi.clone(), false, 1)
+            .unwrap();
+        assert!(cache.range(&range1).is_some());
+
+        // Commit 2 mutates index 7: epoch 2 must miss the invalidated index range.
+        cache.publish(2, std::iter::once(idx_lo.as_slice()));
+        let range2 = cache.range_key(2, idx_lo, idx_hi, false, 1).unwrap();
+        assert!(cache.range(&range2).is_none());
     }
 
     #[test]
@@ -748,8 +933,8 @@ mod tests {
             let old = &cache;
             let inserting = scope.spawn(move || {
                 old.points.insert(
-                    Arc::from(b"changed".as_slice()),
-                    Arc::from(b"stale".as_slice()),
+                    Arc::from(b"\x02changed".as_slice()),
+                    CachedValue::new(b"stale"),
                     128,
                     || {
                         let valid = old.current(0);
@@ -761,7 +946,7 @@ mod tests {
             });
             waiting.recv_timeout(Duration::from_secs(2)).unwrap();
             let publisher =
-                scope.spawn(|| cache.publish(1, std::iter::once(b"changed".as_slice())));
+                scope.spawn(|| cache.publish(1, std::iter::once(b"\x02changed".as_slice())));
             let deadline = Instant::now() + Duration::from_secs(2);
             while cache.current(0) && Instant::now() < deadline {
                 std::thread::yield_now();
@@ -772,19 +957,21 @@ mod tests {
             publisher.join().unwrap();
             assert!(advanced);
         });
-        assert!(cache.point(1, b"changed").is_none());
+        assert!(cache.point(1, b"\x02changed").is_none());
     }
 
     #[test]
     fn cache_charges_remain_bounded_under_churn() {
         let cache = ReadCache::new(1024 * 1024);
         for n in 0..20_000u32 {
-            let key = n.to_be_bytes();
+            let mut key = [0u8; 5];
+            key[0] = PhysicalTable::Rows as u8;
+            key[1..].copy_from_slice(&n.to_be_bytes());
             cache.observe_point(0, &key, &[1; 256]);
             cache.observe_point(0, &key, &[1; 256]);
         }
         for shard in &cache.points.shards {
-            let shard = shard.read().unwrap();
+            let shard = shard.0.read().unwrap();
             assert!(shard.bytes <= cache.points.shard_limit);
             assert_eq!(shard.index.len(), shard.slots.len());
             assert_eq!(

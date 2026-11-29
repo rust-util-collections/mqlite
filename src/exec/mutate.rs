@@ -178,7 +178,7 @@ fn unique_error(index: &Index) -> Error {
 }
 
 fn exists(txn: &TxnView, table: PhysicalTable, key: &[u8]) -> Result<bool> {
-    txn.with_value(table, key, |value| Ok(value.is_some()))
+    txn.exists(table, key)
 }
 
 /// Rebuild the physical indexes from a typed logical row during offline import.

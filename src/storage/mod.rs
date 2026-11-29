@@ -10,6 +10,7 @@ pub(crate) use layout::{
 mod mmdb_cache;
 mod mmdb_store;
 
+pub(crate) use mmdb_cache::FastBuildHasher;
 pub(crate) use mmdb_store::{PinnedBytes as StorageBytes, RangeCursor, StorageTxn, Store};
 
 /// Memory and connection defaults for a database.

@@ -11,13 +11,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 
 use arc_swap::ArcSwapOption;
 use mmdb::{ArcSnapshot, DB, DBIterator, DbOptions, DurabilityMode, WriteBatch, WriteOptions};
 
-use super::mmdb_cache::{PackedRange, ReadCache};
+use super::mmdb_cache::{CachedValue, PackedRange, ReadCache};
 use super::{DatabaseOptions, PhysicalTable, backup, layout};
 use crate::{Error, ErrorKind, Result};
 
@@ -84,14 +84,26 @@ pub(crate) struct Published {
 
 pub(crate) enum PinnedBytes {
     Native(mmdb::PinnedSlice),
-    Cached(Arc<[u8]>),
+    Cached(CachedValue),
 }
 
 impl PinnedBytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Native(value) => value.as_ref(),
-            Self::Cached(value) => value.as_ref(),
+            Self::Cached(value) => value.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_validated_for(&self, table_id: u64) -> bool {
+        table_id != 0 && matches!(self, Self::Cached(value) if value.validated_table() == table_id)
+    }
+
+    #[inline]
+    pub(crate) fn mark_validated_for(&self, table_id: u64) {
+        if let Self::Cached(value) = self {
+            value.mark_validated_table(table_id);
         }
     }
 }
@@ -108,23 +120,39 @@ impl Published {
         let (cached, admit) = if cacheable {
             self.cache.probe_point(self.epoch, &native_key)
         } else {
-            (None, true)
+            (None, false)
         };
         if let Some(bytes) = cached {
             return Ok(Some(PinnedBytes::Cached(bytes)));
         }
-        let options = self.snapshot.read_options().with_fill_cache(true);
+        if cacheable && admit {
+            let options = self
+                .snapshot
+                .read_options()
+                .with_fill_cache(false)
+                .with_fill_index_cache(true);
+            return self
+                .db
+                .with_value(&options, &native_key, |value| {
+                    value.map(|bytes| {
+                        let cached = self
+                            .cache
+                            .insert_point(self.epoch, &native_key, bytes)
+                            .unwrap_or_else(|| CachedValue::new(bytes));
+                        PinnedBytes::Cached(cached)
+                    })
+                })
+                .map_err(storage_error);
+        }
+        let options = self
+            .snapshot
+            .read_options()
+            .with_fill_cache(!cacheable)
+            .with_fill_index_cache(true);
         let value = self
             .db
             .get_pinned_with_options(&options, &native_key)
             .map_err(storage_error)?;
-        if cacheable
-            && admit
-            && let Some(bytes) = &value
-        {
-            self.cache
-                .insert_point(self.epoch, &native_key, bytes.as_ref());
-        }
         Ok(value.map(PinnedBytes::Native))
     }
 
@@ -161,28 +189,44 @@ impl Published {
                 .iter()
                 .map(super::codec::KeyBytes::as_slice)
                 .collect();
-            let options = self.snapshot.read_options().with_fill_cache(true);
-            let fetched = self
-                .db
-                .get_many_pinned_with_options(&options, &miss_refs)
+            let options = self
+                .snapshot
+                .read_options()
+                .with_fill_cache(!cacheable)
+                .with_fill_index_cache(true);
+            let mut fetched: [Option<mmdb::PinnedSlice>; 32] = std::array::from_fn(|_| None);
+            self.db
+                .get_many_pinned_into(&options, &miss_refs, &mut fetched[..miss_refs.len()])
                 .map_err(storage_error)?;
-            for ((slot, admit), (nk, value)) in
-                miss_slots.into_iter().zip(native_keys.iter().zip(fetched))
-            {
-                if cacheable
-                    && admit
-                    && let Some(bytes) = &value
-                {
-                    self.cache.insert_point(self.epoch, nk, bytes.as_ref());
-                }
-                results[slot] = value.map(PinnedBytes::Native);
+            for ((slot, admit), (nk, slot_val)) in miss_slots.into_iter().zip(
+                native_keys
+                    .iter()
+                    .zip(fetched[..miss_refs.len()].iter_mut()),
+            ) {
+                let value = slot_val.take();
+                results[slot] = match value {
+                    Some(pin) if cacheable && admit => {
+                        if let Some(cached) = self.cache.insert_point(self.epoch, nk, pin.as_ref())
+                        {
+                            Some(PinnedBytes::Cached(cached))
+                        } else {
+                            Some(PinnedBytes::Native(pin))
+                        }
+                    }
+                    Some(pin) => Some(PinnedBytes::Native(pin)),
+                    None => None,
+                };
             }
         }
         Ok(results)
     }
 
     fn iter_range(&self, interval: &Interval, fill_cache: bool) -> Result<DBIterator> {
-        let options = self.snapshot.read_options().with_fill_cache(fill_cache);
+        let options = self
+            .snapshot
+            .read_options()
+            .with_fill_cache(fill_cache)
+            .with_fill_index_cache(true);
         if super::codec::prefix_successor(&interval.lower).as_deref()
             == Some(interval.upper.as_slice())
         {
@@ -195,22 +239,34 @@ impl Published {
     }
 }
 
+#[inline]
+fn is_schema_version_key(key: &[u8]) -> bool {
+    key.first().copied() == Some(PhysicalTable::Meta as u8) && &key[1..] == layout::CATALOG_VERSION
+}
+
 struct History {
     epoch: u64,
     /// Sorted, unique physical keys packed contiguously to eliminate per-key heap allocations.
     data: Vec<u8>,
     /// Exclusive end offset of each key in `data`.
     offsets: Vec<usize>,
+    schema_changed: bool,
     bytes: usize,
 }
 
 impl History {
-    fn from_sorted_keys(epoch: u64, keys: BTreeSet<Key>) -> Self {
-        let total_bytes: usize = keys.iter().map(Vec::len).sum();
+    fn from_sorted_keys_iter<'a>(
+        epoch: u64,
+        total_bytes: usize,
+        count: usize,
+        keys: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Self {
         let mut data = Vec::with_capacity(total_bytes);
-        let mut offsets = Vec::with_capacity(keys.len());
+        let mut offsets = Vec::with_capacity(count);
+        let mut schema_changed = false;
         for key in keys {
-            data.extend_from_slice(&key);
+            schema_changed |= is_schema_version_key(key);
+            data.extend_from_slice(key);
             offsets.push(data.len());
         }
         let bytes = data
@@ -220,8 +276,15 @@ impl History {
             epoch,
             data,
             offsets,
+            schema_changed,
             bytes,
         }
+    }
+
+    fn from_sorted_keys(epoch: u64, keys: BTreeSet<Key>) -> Self {
+        let total_bytes: usize = keys.iter().map(Vec::len).sum();
+        let count = keys.len();
+        Self::from_sorted_keys_iter(epoch, total_bytes, count, keys.iter().map(Vec::as_slice))
     }
 
     #[inline]
@@ -272,9 +335,10 @@ const MAX_DEPENDENCY_INTERVALS: usize = 64;
 
 #[derive(Default)]
 struct Dependencies {
-    points: HashSet<Key>,
+    points: HashSet<Key, super::FastBuildHasher>,
     /// Sorted, disjoint, non-adjacent half-open intervals `[lower, upper)`.
     intervals: Vec<Interval>,
+    depends_on_schema: bool,
     bytes: usize,
 }
 
@@ -394,30 +458,51 @@ impl Dependencies {
 struct Overlay {
     changes: Edits,
     edits_per_table: [usize; 5],
+    key_bytes: usize,
+    value_bytes: usize,
     bytes: usize,
 }
 
 impl Overlay {
     fn put(&mut self, key: Key, value: Option<&[u8]>, limit: usize) -> Result<()> {
-        let charge = key
-            .len()
-            .saturating_add(value.map_or(0, |v| v.len()))
-            .saturating_add(80);
-        let old_charge = self.changes.get(&key).map_or(0, |old| {
-            key.len()
-                .saturating_add(old.as_ref().map_or(0, Vec::len))
-                .saturating_add(80)
-        });
+        let key_len = key.len();
+        let new_val_len = value.map_or(0, <[u8]>::len);
+        let charge = key_len.saturating_add(new_val_len).saturating_add(80);
+        let (existed, old_val_len, old_charge) =
+            self.changes.get(&key).map_or((false, 0, 0), |old| {
+                let old_len = old.as_ref().map_or(0, Vec::len);
+                (
+                    true,
+                    old_len,
+                    key_len.saturating_add(old_len).saturating_add(80),
+                )
+            });
         reserve(self.bytes.saturating_sub(old_charge), charge, limit)?;
         let table_idx = key.first().copied().map(usize::from);
-        if self.changes.insert(key, value.map(Vec::from)).is_none()
-            && let Some(idx) = table_idx
-            && idx < self.edits_per_table.len()
-        {
-            self.edits_per_table[idx] += 1;
+        if self.changes.insert(key, value.map(Vec::from)).is_none() {
+            self.key_bytes = self.key_bytes.saturating_add(key_len);
+            if let Some(idx) = table_idx
+                && idx < self.edits_per_table.len()
+            {
+                self.edits_per_table[idx] += 1;
+            }
         }
+        debug_assert_eq!(existed, old_charge != 0);
+        self.value_bytes = self
+            .value_bytes
+            .saturating_sub(old_val_len)
+            .saturating_add(new_val_len);
         self.bytes = self.bytes - old_charge + charge;
         Ok(())
+    }
+
+    fn batch_byte_estimate(&self) -> usize {
+        // Each WriteBatch op encodes a 1B tag + 4B key len + key + optional (4B val len + val).
+        self.changes
+            .len()
+            .saturating_mul(9)
+            .saturating_add(self.key_bytes)
+            .saturating_add(self.value_bytes)
     }
 }
 
@@ -451,11 +536,27 @@ fn reserve(used: usize, additional: usize, limit: usize) -> Result<()> {
     }
 }
 
+enum FollowerOutcome {
+    Done(Result<()>),
+    BecomeLeader(Box<Request>),
+}
+
+#[cfg(test)]
+impl FollowerOutcome {
+    fn into_done(self) -> Result<()> {
+        match self {
+            Self::Done(result) => result,
+            Self::BecomeLeader(_) => panic!("expected terminal follower outcome"),
+        }
+    }
+}
+
 struct Request {
     epoch: u64,
+    lease_epoch: Option<u64>,
     dependencies: Dependencies,
     overlay: Overlay,
-    reply: Option<mpsc::SyncSender<Result<()>>>,
+    reply: Option<mpsc::SyncSender<FollowerOutcome>>,
 }
 
 impl Request {
@@ -486,29 +587,38 @@ impl Request {
     }
 
     fn conflicts_history(&self, history: &History) -> bool {
-        self.conflicts(
-            history.len(),
-            history.iter(),
-            |key| history.contains(key),
-            |interval| history.has_key_in_interval(interval),
-        )
+        (self.dependencies.depends_on_schema && history.schema_changed)
+            || self.conflicts(
+                history.len(),
+                history.iter(),
+                |key| history.contains(key),
+                |interval| history.has_key_in_interval(interval),
+            )
     }
 
+    fn conflicts_written_in_group(&self, written: &BTreeSet<Key>, schema_changed: bool) -> bool {
+        (self.dependencies.depends_on_schema && schema_changed)
+            || self.conflicts(
+                written.len(),
+                written.iter().map(Vec::as_slice),
+                |key| written.contains(key),
+                |interval| {
+                    written
+                        .range::<[u8], _>((
+                            Bound::Included(interval.lower.as_slice()),
+                            Bound::Excluded(interval.upper.as_slice()),
+                        ))
+                        .next()
+                        .is_some()
+                },
+            )
+    }
+
+    #[cfg(test)]
     fn conflicts_written(&self, written: &BTreeSet<Key>) -> bool {
-        self.conflicts(
-            written.len(),
-            written.iter().map(Vec::as_slice),
-            |key| written.contains(key),
-            |interval| {
-                written
-                    .range::<[u8], _>((
-                        Bound::Included(interval.lower.as_slice()),
-                        Bound::Excluded(interval.upper.as_slice()),
-                    ))
-                    .next()
-                    .is_some()
-            },
-        )
+        let schema_changed = self.dependencies.depends_on_schema
+            && written.contains(&key(PhysicalTable::Meta, layout::CATALOG_VERSION));
+        self.conflicts_written_in_group(written, schema_changed)
     }
 }
 
@@ -525,6 +635,17 @@ struct CommitState {
 }
 
 impl CommitState {
+    fn release_writer(&mut self, epoch: Option<u64>) {
+        if let Some(epoch) = epoch
+            && let Some(count) = self.writers.get_mut(&epoch)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.writers.remove(&epoch);
+            }
+        }
+    }
+
     fn trim(&mut self, limit: usize) {
         let oldest = self.writers.keys().next().copied().unwrap_or(self.epoch);
         while self
@@ -545,6 +666,7 @@ struct Core {
     state: Mutex<CommitState>,
     changed: Condvar,
     faulted: Arc<AtomicBool>,
+    panicked: AtomicBool,
     cache: Arc<ReadCache>,
     limit: usize,
     history_limit: usize,
@@ -600,14 +722,14 @@ impl Core {
         let lease = WriterLease {
             core: self.clone(),
             epoch: published.epoch,
+            released: false,
         };
-        let mut dependencies = Dependencies::default();
         // Every writer depends on the schema generation, including writes with
         // a cached prepared plan that perform no catalog B-tree accesses.
-        dependencies.point(
-            &key(PhysicalTable::Meta, layout::CATALOG_VERSION),
-            self.limit,
-        )?;
+        let dependencies = Dependencies {
+            depends_on_schema: true,
+            ..Dependencies::default()
+        };
         Ok(WriteTxn {
             lease,
             published,
@@ -617,49 +739,93 @@ impl Core {
     }
 
     fn commit_txn(&self, epoch: u64, dependencies: Dependencies, overlay: Overlay) -> Result<()> {
-        {
-            let mut state = self.lock_state()?;
+        let (leader_request, drain_pending) = {
+            let mut state = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => {
+                    self.faulted.store(true, Ordering::Release);
+                    let mut guard = poisoned.into_inner();
+                    guard.release_writer(Some(epoch));
+                    guard.trim(self.history_limit);
+                    return Err(Error::new(
+                        ErrorKind::Storage,
+                        "MMDB commit state was poisoned",
+                    ));
+                }
+            };
             if state.closing || self.faulted.load(Ordering::Acquire) {
+                state.release_writer(Some(epoch));
+                state.trim(self.history_limit);
                 return Err(Error::new(
                     ErrorKind::Storage,
                     "MMDB commit coordinator cannot accept writes",
                 ));
             }
-            if !state.committing
-                && state.pending.is_empty()
-                && state.writers.len() == 1
-                && state.writers.values().next() == Some(&1)
-            {
-                // No other active writer can benefit from grouping. Use the
-                // same validation, WAL sync and publication path on the caller
-                // without a channel allocation or worker round trip.
+            if !state.committing {
                 state.committing = true;
+                (
+                    Request {
+                        epoch,
+                        lease_epoch: Some(epoch),
+                        dependencies,
+                        overlay,
+                        reply: None,
+                    },
+                    false,
+                )
             } else {
                 let (reply, receive) = mpsc::sync_channel(1);
                 state.pending.push_back(Request {
                     epoch,
+                    lease_epoch: Some(epoch),
                     dependencies,
                     overlay,
                     reply: Some(reply),
                 });
-                self.changed.notify_one();
                 drop(state);
-                return receive.recv().map_err(|_| {
-                    Error::new(ErrorKind::CommitUnknown, "MMDB commit worker disappeared")
-                })?;
+                match receive.recv() {
+                    Ok(FollowerOutcome::Done(result)) => return result,
+                    Ok(FollowerOutcome::BecomeLeader(mut promoted)) => {
+                        promoted.reply = None;
+                        (*promoted, true)
+                    }
+                    Err(_) => {
+                        return Err(Error::new(
+                            ErrorKind::CommitUnknown,
+                            "MMDB commit worker disappeared",
+                        ));
+                    }
+                }
+            }
+        };
+        self.lead_commit(leader_request, drain_pending)
+    }
+
+    fn lead_commit(&self, leader_request: Request, drain_pending: bool) -> Result<()> {
+        let mut group = smallvec::SmallVec::<[Request; 8]>::new();
+        group.push(leader_request);
+        if drain_pending {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut bytes = group[0].overlay.bytes;
+            while let Some(next) = state.pending.front() {
+                if group.len() >= 64 || bytes.saturating_add(next.overlay.bytes) > 8 * 1024 * 1024 {
+                    break;
+                }
+                bytes = bytes.saturating_add(next.overlay.bytes);
+                group.push(state.pending.pop_front().unwrap());
             }
         }
-        let mut direct = [Request {
-            epoch,
-            dependencies,
-            overlay,
-            reply: None,
-        }];
+        let mut released_commit = false;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.commit_slice(&mut direct)
+            self.commit_slice(&mut group, &mut released_commit)
         })) {
             Ok(result) => {
-                self.release_commit();
+                if !released_commit {
+                    self.handoff_or_release_commit(&mut group);
+                }
                 result.unwrap_or_else(|| {
                     Err(Error::new(
                         ErrorKind::CommitUnknown,
@@ -668,7 +834,7 @@ impl Core {
                 })
             }
             Err(_) => {
-                self.fail_pending();
+                self.fail_group_and_pending(&mut group);
                 Err(Error::new(
                     ErrorKind::CommitUnknown,
                     "MMDB commit worker disappeared",
@@ -677,82 +843,134 @@ impl Core {
         }
     }
 
-    fn release_commit(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        debug_assert!(state.committing);
-        state.committing = false;
-        self.changed.notify_all();
-    }
-
-    fn fail_pending(&self) {
-        self.faulted.store(true, Ordering::Release);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.committing = false;
-        for request in state.pending.drain(..) {
-            if let Some(reply) = request.reply {
-                let _ = reply.send(Err(Error::new(
+    fn handoff_or_release_commit(&self, group: &mut [Request]) {
+        loop {
+            let faulted = self.faulted.load(Ordering::Acquire);
+            let mut drained_faulted = Vec::new();
+            let promoted = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for req in group.iter_mut() {
+                    state.release_writer(req.lease_epoch.take());
+                }
+                if faulted {
+                    while let Some(mut req) = state.pending.pop_front() {
+                        state.release_writer(req.lease_epoch.take());
+                        if let Some(reply) = req.reply.take() {
+                            drained_faulted.push(reply);
+                        }
+                    }
+                    state.trim(self.history_limit);
+                    state.committing = false;
+                    self.changed.notify_all();
+                    None
+                } else {
+                    state.trim(self.history_limit);
+                    let mut next_leader = None;
+                    while let Some(mut req) = state.pending.pop_front() {
+                        if let Some(reply) = req.reply.take() {
+                            next_leader = Some((reply, req));
+                            break;
+                        }
+                        state.release_writer(req.lease_epoch.take());
+                    }
+                    if next_leader.is_none() {
+                        state.committing = false;
+                        self.changed.notify_all();
+                    }
+                    next_leader
+                }
+            };
+            for reply in drained_faulted {
+                let _ = reply.send(FollowerOutcome::Done(Err(Error::new(
                     ErrorKind::Storage,
                     "MMDB commit coordinator stopped",
-                )));
+                ))));
             }
+            let Some((reply, req)) = promoted else {
+                return;
+            };
+            let lease_fallback = req.lease_epoch;
+            if reply
+                .send(FollowerOutcome::BecomeLeader(Box::new(req)))
+                .is_ok()
+            {
+                return;
+            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.release_writer(lease_fallback);
+            state.trim(self.history_limit);
         }
-        self.changed.notify_all();
     }
 
-    fn run(&self) {
-        loop {
-            let mut group = {
-                let mut state = self.state.lock().unwrap();
-                while state.pending.is_empty() || state.committing {
-                    if state.pending.is_empty() && state.closing && !state.committing {
-                        return;
-                    }
-                    state = self.changed.wait(state).unwrap();
+    fn fail_group_and_pending(&self, group: &mut [Request]) {
+        self.panicked.store(true, Ordering::Release);
+        self.faulted.store(true, Ordering::Release);
+        let mut group_replies = Vec::new();
+        let mut pending_replies = Vec::new();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for request in group.iter_mut() {
+                state.release_writer(request.lease_epoch.take());
+                if let Some(reply) = request.reply.take() {
+                    group_replies.push(reply);
                 }
-                state.committing = true;
-                let mut queued = Vec::new();
-                let mut bytes = 0usize;
-                while let Some(next) = state.pending.front() {
-                    if queued.len() >= 64
-                        || (!queued.is_empty()
-                            && bytes.saturating_add(next.overlay.bytes) > 8 * 1024 * 1024)
-                    {
-                        break;
-                    }
-                    bytes = bytes.saturating_add(next.overlay.bytes);
-                    queued.push(state.pending.pop_front().unwrap());
+            }
+            while let Some(mut request) = state.pending.pop_front() {
+                state.release_writer(request.lease_epoch.take());
+                if let Some(reply) = request.reply.take() {
+                    pending_replies.push(reply);
                 }
-                queued
-            };
-            self.commit_slice(&mut group);
-            self.release_commit();
+            }
+            state.trim(self.history_limit);
+            state.committing = false;
+            self.changed.notify_all();
+        }
+        for reply in group_replies {
+            let _ = reply.send(FollowerOutcome::Done(Err(Error::new(
+                ErrorKind::CommitUnknown,
+                "MMDB commit worker disappeared",
+            ))));
+        }
+        for reply in pending_replies {
+            let _ = reply.send(FollowerOutcome::Done(Err(Error::new(
+                ErrorKind::Storage,
+                "MMDB commit coordinator stopped",
+            ))));
         }
     }
 
     #[cfg(test)]
     fn commit_group(&self, mut group: Vec<Request>) {
-        self.commit_slice(&mut group);
+        let mut released_commit = false;
+        self.commit_slice(&mut group, &mut released_commit);
     }
 
     fn finish_reply(
-        reply: Option<mpsc::SyncSender<Result<()>>>,
+        reply: Option<mpsc::SyncSender<FollowerOutcome>>,
         direct_result: &mut Option<Result<()>>,
         outcome: Result<()>,
     ) {
         if let Some(reply) = reply {
-            let _ = reply.send(outcome);
+            let _ = reply.send(FollowerOutcome::Done(outcome));
         } else {
             *direct_result = Some(outcome);
         }
     }
 
-    fn commit_slice(&self, group: &mut [Request]) -> Option<Result<()>> {
+    fn commit_slice(
+        &self,
+        group: &mut [Request],
+        released_commit: &mut bool,
+    ) -> Option<Result<()>> {
         let mut direct_result = None;
         #[cfg(test)]
         let injected_fault = self.commit_fault.lock().unwrap().take();
@@ -780,20 +998,30 @@ impl Core {
                 return direct_result;
             }
         };
+        let multi = group.len() > 1;
         let mut written = BTreeSet::new();
-        let mut accepted_indices = Vec::with_capacity(group.len());
-        let mut rejected_replies = Vec::new();
+        let mut group_schema_changed = false;
+        let mut accepted_indices = smallvec::SmallVec::<[usize; 8]>::with_capacity(group.len());
+        let mut rejected_replies =
+            smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 4]>::new();
         let mut epoch_exhausted = false;
+        let mut next_epoch = 0u64;
         {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             #[cfg(test)]
             if panic_this_group {
                 panic!("injected commit-worker panic with state lock");
             }
             if state.epoch == u64::MAX {
                 epoch_exhausted = true;
+                for request in group.iter_mut() {
+                    state.release_writer(request.lease_epoch.take());
+                }
+                state.trim(self.history_limit);
             } else {
+                next_epoch = state.epoch + 1;
                 for (index, request) in group.iter_mut().enumerate() {
+                    state.release_writer(request.lease_epoch.take());
                     let conflicting = request.epoch < state.floor
                         || state
                             .history
@@ -801,15 +1029,22 @@ impl Core {
                             .rev()
                             .take_while(|r| r.epoch > request.epoch)
                             .any(|r| request.conflicts_history(r))
-                        || request.conflicts_written(&written);
+                        || (multi
+                            && request.conflicts_written_in_group(&written, group_schema_changed));
                     if conflicting {
                         rejected_replies.push(request.reply.take());
                         continue;
                     }
-                    for key in request.overlay.changes.keys() {
-                        written.insert(key.clone());
+                    if multi {
+                        for key in request.overlay.changes.keys() {
+                            group_schema_changed |= is_schema_version_key(key);
+                            written.insert(key.clone());
+                        }
                     }
                     accepted_indices.push(index);
+                }
+                if accepted_indices.is_empty() {
+                    state.trim(self.history_limit);
                 }
             }
         }
@@ -841,10 +1076,16 @@ impl Core {
         }
         // Assemble the native WriteBatch outside `Core.state` — `state.committing`
         // already serializes commit validation, native write, and publication.
-        let mut batch = WriteBatch::new();
-        let schema_key = key(PhysicalTable::Meta, layout::CATALOG_VERSION);
-        let mut accepted = Vec::with_capacity(accepted_indices.len());
-        for index in accepted_indices {
+        let batch_bytes: usize = accepted_indices
+            .iter()
+            .map(|&index| group[index].overlay.batch_byte_estimate())
+            .sum();
+        let mut batch = WriteBatch::with_capacity(batch_bytes);
+        let mut accepted =
+            smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>::with_capacity(
+                accepted_indices.len(),
+            );
+        for &index in &accepted_indices {
             let request = &mut group[index];
             for (key, value) in &request.overlay.changes {
                 if let Some(value) = value {
@@ -852,7 +1093,7 @@ impl Core {
                 } else {
                     batch.delete(key);
                 }
-                if key == &schema_key {
+                if is_schema_version_key(key) {
                     // The SQL catalog writes this fixed eight-byte metadata key.
                     if let Some(number) = value
                         .as_ref()
@@ -899,8 +1140,8 @@ impl Core {
             return direct_result;
         }
         let options = WriteOptions::default().with_durability(DurabilityMode::WalSync);
-        match self.db.write_with_options(&options, batch) {
-            Ok(()) => {
+        match self.db.write_and_snapshot(&options, batch) {
+            Ok(snapshot) => {
                 #[cfg(test)]
                 if injected_fault == Some(CommitFault::AfterWalSync) {
                     self.faulted.store(true, Ordering::Release);
@@ -916,38 +1157,69 @@ impl Core {
                     }
                     return direct_result;
                 }
-                let snapshot = self.db.arc_snapshot();
-                let mut history = History::from_sorted_keys(0, written);
-                let mut state = self.state.lock().unwrap();
-                state.epoch += 1;
-                let epoch = state.epoch;
-                history.epoch = epoch;
-                self.cache.publish(
-                    epoch,
-                    history.iter().filter(|key| {
-                        matches!(
-                            key.first().copied(),
-                            Some(b)
-                                if b == PhysicalTable::Rows as u8
-                                    || b == PhysicalTable::Unique as u8
-                        )
-                    }),
-                );
-                state.history_bytes += history.bytes;
-                state.history.push_back(history);
-                self.published.store(Some(Arc::new(Published {
-                    epoch,
+                let history = if accepted_indices.len() == 1 {
+                    let only = &group[accepted_indices[0]].overlay;
+                    History::from_sorted_keys_iter(
+                        next_epoch,
+                        only.key_bytes,
+                        only.changes.len(),
+                        only.changes.keys().map(Vec::as_slice),
+                    )
+                } else {
+                    History::from_sorted_keys(next_epoch, written)
+                };
+                self.cache.publish(next_epoch, history.iter());
+                let next_published = Arc::new(Published {
+                    epoch: next_epoch,
                     schema,
                     snapshot,
                     db: self.db.clone(),
                     faulted: self.faulted.clone(),
                     cache: self.cache.clone(),
-                })));
-                state.trim(self.history_limit);
-                drop(state);
+                });
+                let handoff = {
+                    let mut state = self.state.lock().unwrap();
+                    debug_assert_eq!(state.epoch + 1, next_epoch);
+                    state.epoch = next_epoch;
+                    state.history_bytes += history.bytes;
+                    state.history.push_back(history);
+                    self.published.store(Some(next_published));
+                    state.trim(self.history_limit);
+                    if state.committing {
+                        let mut next_leader = None;
+                        while let Some(mut req) = state.pending.pop_front() {
+                            if let Some(reply) = req.reply.take() {
+                                next_leader = Some((reply, req));
+                                break;
+                            }
+                            state.release_writer(req.lease_epoch.take());
+                        }
+                        if next_leader.is_none() {
+                            state.committing = false;
+                            self.changed.notify_all();
+                        }
+                        *released_commit = true;
+                        next_leader
+                    } else {
+                        None
+                    }
+                };
                 // Acknowledge only after durable data and the new read root are published.
                 for reply in accepted {
                     Self::finish_reply(reply, &mut direct_result, Ok(()));
+                }
+                if let Some((reply, req)) = handoff {
+                    let lease_fallback = req.lease_epoch;
+                    if reply
+                        .send(FollowerOutcome::BecomeLeader(Box::new(req)))
+                        .is_err()
+                    {
+                        {
+                            let mut state = self.state.lock().unwrap();
+                            state.release_writer(lease_fallback);
+                        }
+                        self.handoff_or_release_commit(&mut []);
+                    }
                 }
             }
             Err(error) => {
@@ -968,17 +1240,23 @@ impl Core {
 struct WriterLease {
     core: Arc<Core>,
     epoch: u64,
+    released: bool,
+}
+
+impl WriterLease {
+    fn take_for_commit(mut self) -> (Arc<Core>, u64) {
+        self.released = true;
+        (self.core.clone(), self.epoch)
+    }
 }
 
 impl Drop for WriterLease {
     fn drop(&mut self) {
-        let mut state = self.core.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = state.writers.get_mut(&self.epoch) {
-            *count -= 1;
-            if *count == 0 {
-                state.writers.remove(&self.epoch);
-            }
+        if self.released {
+            return;
         }
+        let mut state = self.core.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.release_writer(Some(self.epoch));
         state.trim(self.core.history_limit);
     }
 }
@@ -1048,7 +1326,7 @@ impl Drop for DirectoryRegistration {
 
 struct Opened {
     core: Arc<Core>,
-    worker: Option<JoinHandle<()>>,
+    core_slot: Arc<ArcSwapOption<Core>>,
     stopped: bool,
     registration: Registration,
 }
@@ -1058,23 +1336,31 @@ impl Opened {
         if self.stopped {
             return Ok(());
         }
-        let joined = if let Some(handle) = self.worker.take() {
-            {
-                let mut state = self.core.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.closing = true;
-                self.core.changed.notify_all();
+        {
+            let mut state = self.core.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.closing = true;
+            while state.committing {
+                state = self
+                    .core
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|p| p.into_inner());
             }
-            handle
-                .join()
-                .map_err(|_| Error::new(ErrorKind::Storage, "MMDB commit worker panicked"))
+        }
+        self.core_slot.store(None);
+        self.core.published.store(None);
+        let panicked = if self.core.panicked.load(Ordering::Acquire) {
+            Err(Error::new(
+                ErrorKind::Storage,
+                "MMDB commit coordinator panicked",
+            ))
         } else {
             Ok(())
         };
-        self.core.published.store(None);
         let closed = self.core.db.close().map_err(storage_error);
         self.stopped = true;
-        // Always close the native store, even when the worker already failed.
-        joined.and(closed)
+        // Always close the native store, even when an earlier commit panicked.
+        panicked.and(closed)
     }
 }
 
@@ -1087,6 +1373,7 @@ impl Drop for Opened {
 pub(crate) struct Store {
     path: PathBuf,
     opened: RwLock<Option<Opened>>,
+    core: Arc<ArcSwapOption<Core>>,
     published: Arc<ArcSwapOption<Published>>,
 }
 
@@ -1117,9 +1404,10 @@ impl Store {
         let mut native = DbOptions::default();
         native.create_if_missing = create;
         native.error_if_exists = create;
-        native.write_buffer_size = (options.cache_size / 4).max(1024 * 1024);
+        native.adopt_manifest_geometry = !create;
+        native.write_buffer_size = (options.cache_size / 16).clamp(1024 * 1024, 64 * 1024 * 1024);
         native.max_immutable_memtables = 2;
-        native.block_cache_capacity = (options.cache_size / 2).max(1024 * 1024) as u64;
+        native.block_cache_capacity = (options.cache_size / 4).max(1024 * 1024) as u64;
         native.target_file_size_base = (native.write_buffer_size as u64)
             .saturating_mul(2)
             .max(4 * 1024 * 1024);
@@ -1161,11 +1449,13 @@ impl Store {
         backup::sync_dir(&path)
             .and_then(|_| backup::sync_dir(backup::parent(&path)))
             .map_err(|error| Error::caused_by(ErrorKind::CommitUnknown, error))?;
+        let core = Arc::new(ArcSwapOption::empty());
         let published = Arc::new(ArcSwapOption::empty());
-        let opened = Self::start(db, options, registration, published.clone())?;
+        let opened = Self::start(db, options, registration, core.clone(), published.clone())?;
         Ok(Self {
             path,
             opened: RwLock::new(Some(opened)),
+            core,
             published,
         })
     }
@@ -1173,11 +1463,19 @@ impl Store {
     pub(crate) fn open(path: &Path, options: &DatabaseOptions) -> Result<Self> {
         let path = std::path::absolute(path).map_err(Error::io)?;
         let registration = DirectoryRegistration::reserve(&path)?;
+        let core = Arc::new(ArcSwapOption::empty());
         let published = Arc::new(ArcSwapOption::empty());
-        let opened = Self::reopen(&path, options, registration, published.clone())?;
+        let opened = Self::reopen(
+            &path,
+            options,
+            registration,
+            core.clone(),
+            published.clone(),
+        )?;
         Ok(Self {
             path,
             opened: RwLock::new(Some(opened)),
+            core,
             published,
         })
     }
@@ -1186,6 +1484,7 @@ impl Store {
         path: &Path,
         options: &DatabaseOptions,
         registration: Registration,
+        core: Arc<ArcSwapOption<Core>>,
         published: Arc<ArcSwapOption<Published>>,
     ) -> Result<Opened> {
         registration.verify(path)?;
@@ -1197,13 +1496,14 @@ impl Store {
         }
         let db = DB::open(Self::options(options, false)?, path).map_err(storage_error)?;
         registration.verify(path)?;
-        Self::start(db, options, registration, published)
+        Self::start(db, options, registration, core, published)
     }
 
     fn start(
         db: DB,
         options: &DatabaseOptions,
         registration: Registration,
+        core_slot: Arc<ArcSwapOption<Core>>,
         published: Arc<ArcSwapOption<Published>>,
     ) -> Result<Opened> {
         let db = Arc::new(db);
@@ -1254,9 +1554,10 @@ impl Store {
             state: Mutex::new(CommitState::default()),
             changed: Condvar::new(),
             faulted,
+            panicked: AtomicBool::new(false),
             cache,
             limit: options.mmdb_transaction_memory_limit,
-            history_limit: options.cache_size.saturating_mul(2).max(1024 * 1024),
+            history_limit: (options.cache_size / 16).clamp(1024 * 1024, 64 * 1024 * 1024),
             #[cfg(test)]
             panic_gate: Mutex::new(None),
             #[cfg(test)]
@@ -1264,24 +1565,11 @@ impl Store {
             #[cfg(test)]
             commit_fault: Mutex::new(None),
         });
-        let worker_core = core.clone();
-        let worker = thread::Builder::new()
-            .name("mqlite-mmdb-commit".to_owned())
-            .spawn(move || {
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_core.run()))
-                {
-                    worker_core.fail_pending();
-                    std::panic::resume_unwind(payload);
-                }
-            })
-            .map_err(Error::io)?;
-        // Publish only after the native worker is ready. Public admission is
-        // closed throughout maintenance and until a new handle is returned.
+        core_slot.store(Some(core.clone()));
         published.store(Some(initial));
         Ok(Opened {
             core,
-            worker: Some(worker),
+            core_slot,
             stopped: false,
             registration,
         })
@@ -1386,6 +1674,7 @@ impl Store {
                     db,
                     options,
                     opened.registration.clone(),
+                    self.core.clone(),
                     self.published.clone(),
                 )
             });
@@ -1419,10 +1708,9 @@ impl Store {
     }
 
     pub(crate) fn begin_write(&self) -> Result<StorageTxn> {
-        let guard = self.opened.read().unwrap();
-        Ok(StorageTxn::Write(Box::new(
-            guard.as_ref().ok_or_else(closed)?.core.begin_write()?,
-        )))
+        let guard = self.core.load();
+        let core = guard.as_ref().ok_or_else(closed)?;
+        Ok(StorageTxn::Write(Box::new(core.begin_write()?)))
     }
 }
 
@@ -1525,9 +1813,8 @@ impl StorageTxn {
         if overlay.changes.is_empty() {
             return Ok(());
         }
-        lease
-            .core
-            .commit_txn(lease.epoch, dependencies.into_inner(), overlay)
+        let (core, epoch) = lease.take_for_commit();
+        core.commit_txn(epoch, dependencies.into_inner(), overlay)
     }
 
     pub(crate) fn mark_faulted(&self) {
@@ -1536,6 +1823,42 @@ impl StorageTxn {
 
     pub(crate) fn rollback(self) -> Result<()> {
         Ok(())
+    }
+
+    pub(crate) fn exists(&self, table: PhysicalTable, suffix: &[u8]) -> Result<bool> {
+        let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
+        native_key.extend_from_slice(suffix);
+        if let Self::Write(txn) = self {
+            {
+                let overlay = txn.overlay.borrow();
+                if let Some(value) = overlay.changes.get(native_key.as_slice()) {
+                    return Ok(value.is_some());
+                }
+            }
+            txn.dependencies
+                .borrow_mut()
+                .point(&native_key, txn.lease.core.limit)?;
+        }
+        let published = self.published();
+        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+        if cacheable
+            && published
+                .cache
+                .probe_point(published.epoch, &native_key)
+                .0
+                .is_some()
+        {
+            return Ok(true);
+        }
+        let options = published
+            .snapshot
+            .read_options()
+            .with_fill_cache(!cacheable)
+            .with_fill_index_cache(true);
+        published
+            .db
+            .contains_key_with_options(&options, &native_key)
+            .map_err(storage_error)
     }
 
     pub(crate) fn with_value<T>(
@@ -1547,13 +1870,15 @@ impl StorageTxn {
         let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
         native_key.extend_from_slice(suffix);
         if let Self::Write(txn) = self {
+            {
+                let overlay = txn.overlay.borrow();
+                if let Some(value) = overlay.changes.get(native_key.as_slice()) {
+                    return read(value.as_deref());
+                }
+            }
             txn.dependencies
                 .borrow_mut()
                 .point(&native_key, txn.lease.core.limit)?;
-            let overlay = txn.overlay.borrow();
-            if let Some(value) = overlay.changes.get(native_key.as_slice()) {
-                return read(value.as_deref());
-            }
         }
         let published = self.published();
         let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
@@ -1563,21 +1888,27 @@ impl StorageTxn {
             (None, false)
         };
         if let Some(bytes) = cached {
-            return read(Some(bytes.as_ref()));
+            return read(Some(bytes.as_slice()));
         }
-        let value = published
+        let options = published
+            .snapshot
+            .read_options()
+            .with_fill_cache(!cacheable)
+            .with_fill_index_cache(true);
+        published
             .db
-            .get_pinned_with_options(&published.snapshot.read_options(), &native_key)
-            .map_err(storage_error)?;
-        if cacheable
-            && admit
-            && let Some(bytes) = &value
-        {
-            published
-                .cache
-                .insert_point(published.epoch, &native_key, bytes.as_ref());
-        }
-        read(value.as_deref())
+            .with_value(&options, &native_key, |value| {
+                if cacheable
+                    && admit
+                    && let Some(bytes) = value
+                {
+                    published
+                        .cache
+                        .insert_point(published.epoch, &native_key, bytes);
+                }
+                read(value)
+            })
+            .map_err(storage_error)?
     }
 
     pub(crate) fn put(&self, table: PhysicalTable, suffix: &[u8], value: &[u8]) -> Result<()> {
@@ -1608,7 +1939,8 @@ impl StorageTxn {
         reverse: bool,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        self.visit_with_policy(table, bounds, reverse, true, visit)
+        let fill_cache = !matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+        self.visit_with_policy(table, bounds, reverse, fill_cache, visit)
     }
 
     fn visit_with_policy(
@@ -1821,16 +2153,17 @@ impl RangeCursor {
         let state = if interval.lower >= interval.upper {
             ScanState::Empty
         } else {
+            let fill_cache = !matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
             match txn {
                 StorageTxn::Read(published) => {
-                    ScanState::Read(published.iter_range(&interval, true)?)
+                    ScanState::Read(published.iter_range(&interval, fill_cache)?)
                 }
                 StorageTxn::Write(write_txn) => {
                     write_txn
                         .dependencies
                         .borrow_mut()
                         .range(&interval, write_txn.lease.core.limit)?;
-                    let native = write_txn.published.iter_range(&interval, true)?;
+                    let native = write_txn.published.iter_range(&interval, fill_cache)?;
                     ScanState::Write {
                         interval,
                         native,
@@ -2018,6 +2351,7 @@ mod tests {
         )?;
         let request = Request {
             epoch: 0,
+            lease_epoch: None,
             overlay,
             dependencies,
             reply: None,
@@ -2051,6 +2385,7 @@ mod tests {
         overlay.put(b"write".to_vec(), None, usize::MAX)?;
         let request = Request {
             epoch: 0,
+            lease_epoch: None,
             overlay,
             dependencies,
             reply: None,
@@ -2109,7 +2444,7 @@ mod tests {
         Ok(())
     }
 
-    fn request(txn: StorageTxn) -> (WriterLease, Request, mpsc::Receiver<Result<()>>) {
+    fn request(txn: StorageTxn) -> (WriterLease, Request, mpsc::Receiver<FollowerOutcome>) {
         let StorageTxn::Write(txn) = txn else {
             panic!("expected writer")
         };
@@ -2122,6 +2457,7 @@ mod tests {
         let (reply, receive) = mpsc::sync_channel(1);
         let request = Request {
             epoch: lease.epoch,
+            lease_epoch: None,
             dependencies: dependencies.into_inner(),
             overlay: overlay.into_inner(),
             reply: Some(reply),
@@ -2147,8 +2483,8 @@ mod tests {
             let (lease_a, req_a, reply_a) = request(first);
             let (lease_b, req_b, reply_b) = request(second);
             *core.commit_fault.lock().unwrap() = Some(fault);
-            // The worker is idle. Invoke the exact group validation and native
-            // write path with an explicitly paired, disjoint commit group.
+            // Invoke the exact group validation and native write path with an
+            // explicitly paired, disjoint commit group.
             core.commit_group(vec![req_a, req_b]);
             let expected_error = if fault == CommitFault::BeforeNativeWrite {
                 ErrorKind::Storage
@@ -2160,6 +2496,7 @@ mod tests {
                     reply
                         .recv_timeout(Duration::from_secs(2))
                         .unwrap()
+                        .into_done()
                         .unwrap_err()
                         .kind(),
                     expected_error

@@ -1269,8 +1269,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "mmdb"
 version = "6.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90891e9911e85455d0691a56e8e2678996efeab03c75859f2374f858515206c8"
+source = "git+https://github.com/rust-util-collections/mmdb.git?branch=perf%2Fcold-read-and-multicore-scaling#c2e801fcbd08b95dad516146db1b601d3d17e4a2"
 dependencies = [
  "arc-swap",
  "crc32fast",

@@ -55,6 +55,12 @@ impl DurationHistogram {
         self.counts[index] = self.counts[index].saturating_add(1);
     }
 
+    fn merge(&mut self, other: &Self) {
+        for (dst, &src) in self.counts.iter_mut().zip(&other.counts) {
+            *dst = dst.saturating_add(src);
+        }
+    }
+
     /// Iterate over inclusive nanosecond upper bounds and cumulative counts
     /// for the lifetime of this histogram, including zero-count buckets.
     pub fn buckets(&self) -> impl ExactSizeIterator<Item = (u64, u64)> + '_ {
@@ -120,6 +126,7 @@ impl DatabaseStats {
             _ => {}
         }
     }
+
     fn record_hold(&mut self, duration: Duration, ddl: bool) {
         self.writer_hold += duration;
         self.writer_hold_times.observe(duration);
@@ -128,6 +135,105 @@ impl DatabaseStats {
             self.ddl_writer_hold += duration;
             self.ddl_writer_hold_times.observe(duration);
         }
+    }
+}
+
+/// Per-connection writer metrics updated without taking the global admission mutex.
+#[derive(Debug, Default)]
+struct LocalWriterStats {
+    admitted_writers: u64,
+    rejected_writers: u64,
+    cancelled_writers: u64,
+    committed_writes: u64,
+    rolled_back_writes: u64,
+    unknown_commits: u64,
+    writer_wait: Duration,
+    writer_hold: Duration,
+    writer_commit: Duration,
+    writer_admitted_waits: DurationHistogram,
+    writer_rejected_waits: DurationHistogram,
+    writer_cancelled_waits: DurationHistogram,
+    writer_hold_times: DurationHistogram,
+    writer_commit_times: DurationHistogram,
+    ddl_writers: u64,
+    ddl_writer_hold: Duration,
+    ddl_writer_commit: Duration,
+    ddl_writer_hold_times: DurationHistogram,
+    ddl_writer_commit_times: DurationHistogram,
+}
+
+impl LocalWriterStats {
+    fn record_wait(&mut self, duration: Duration, outcome: Option<ErrorKind>) {
+        self.writer_wait += duration;
+        match outcome {
+            None => self.writer_admitted_waits.observe(duration),
+            Some(ErrorKind::Busy) => self.writer_rejected_waits.observe(duration),
+            Some(ErrorKind::Cancelled) => self.writer_cancelled_waits.observe(duration),
+            _ => {}
+        }
+    }
+
+    fn record_hold(&mut self, duration: Duration, ddl: bool) {
+        self.writer_hold += duration;
+        self.writer_hold_times.observe(duration);
+        if ddl {
+            self.ddl_writers += 1;
+            self.ddl_writer_hold += duration;
+            self.ddl_writer_hold_times.observe(duration);
+        }
+    }
+
+    fn record_finish(&mut self, result: &Result<()>, commit: bool, duration: Duration, ddl: bool) {
+        if commit {
+            self.writer_commit += duration;
+            self.writer_commit_times.observe(duration);
+            if ddl {
+                self.ddl_writer_commit += duration;
+                self.ddl_writer_commit_times.observe(duration);
+            }
+        }
+        match result {
+            Ok(()) if commit => self.committed_writes += 1,
+            Ok(()) => self.rolled_back_writes += 1,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::RolledBack | ErrorKind::SerializationFailure
+                ) =>
+            {
+                self.rolled_back_writes += 1;
+            }
+            Err(error) if error.kind() == ErrorKind::CommitUnknown => {
+                self.unknown_commits += 1;
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn merge_into(&self, dst: &mut DatabaseStats) {
+        dst.admitted_writers = dst.admitted_writers.saturating_add(self.admitted_writers);
+        dst.rejected_writers = dst.rejected_writers.saturating_add(self.rejected_writers);
+        dst.cancelled_writers = dst.cancelled_writers.saturating_add(self.cancelled_writers);
+        dst.committed_writes = dst.committed_writes.saturating_add(self.committed_writes);
+        dst.rolled_back_writes = dst
+            .rolled_back_writes
+            .saturating_add(self.rolled_back_writes);
+        dst.unknown_commits = dst.unknown_commits.saturating_add(self.unknown_commits);
+        dst.writer_wait += self.writer_wait;
+        dst.writer_hold += self.writer_hold;
+        dst.writer_commit += self.writer_commit;
+        dst.writer_admitted_waits.merge(&self.writer_admitted_waits);
+        dst.writer_rejected_waits.merge(&self.writer_rejected_waits);
+        dst.writer_cancelled_waits
+            .merge(&self.writer_cancelled_waits);
+        dst.writer_hold_times.merge(&self.writer_hold_times);
+        dst.writer_commit_times.merge(&self.writer_commit_times);
+        dst.ddl_writers = dst.ddl_writers.saturating_add(self.ddl_writers);
+        dst.ddl_writer_hold += self.ddl_writer_hold;
+        dst.ddl_writer_commit += self.ddl_writer_commit;
+        dst.ddl_writer_hold_times.merge(&self.ddl_writer_hold_times);
+        dst.ddl_writer_commit_times
+            .merge(&self.ddl_writer_commit_times);
     }
 }
 
@@ -146,10 +252,9 @@ enum Lifecycle {
 struct State {
     lifecycle: Lifecycle,
     next_ticket: u64,
-
     writers: BTreeMap<u64, Instant>,
     readers: BTreeMap<u64, Instant>,
-    connections: BTreeMap<u64, Arc<ReadActivity>>,
+    connections: BTreeMap<u64, Arc<ConnectionActivity>>,
     stats: DatabaseStats,
 }
 
@@ -159,10 +264,14 @@ impl State {
     }
 }
 
+/// Cache-line-isolated per-connection activity and writer statistics.
+#[repr(align(128))]
 #[derive(Debug, Default)]
-pub(super) struct ReadActivity {
+pub(super) struct ConnectionActivity {
     // Zero denotes an idle connection. Other values are nanoseconds since origin plus one.
-    started: AtomicU64,
+    read_started: AtomicU64,
+    write_started: AtomicU64,
+    writer_stats: Mutex<LocalWriterStats>,
 }
 
 #[derive(Debug)]
@@ -190,6 +299,7 @@ impl Shared {
         self.lifecycle.store(lifecycle as u8, Ordering::Release);
     }
 
+    #[inline]
     fn check_admission(&self) -> Result<()> {
         let lifecycle = self.lifecycle.load(Ordering::Acquire);
         match lifecycle {
@@ -200,6 +310,7 @@ impl Shared {
         }
     }
 
+    #[inline]
     fn nanos(&self) -> u64 {
         self.origin.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64 + 1
     }
@@ -215,7 +326,7 @@ pub(crate) struct ConnectionPermit(Arc<ConnectionRegistration>);
 pub(super) struct ConnectionRegistration {
     admission: Admission,
     ticket: u64,
-    activity: Arc<ReadActivity>,
+    activity: Arc<ConnectionActivity>,
 }
 
 impl ConnectionPermit {
@@ -227,6 +338,9 @@ impl ConnectionPermit {
 impl Drop for ConnectionRegistration {
     fn drop(&mut self) {
         let mut state = self.admission.0.state.lock().unwrap();
+        let local = self.activity.writer_stats.lock().unwrap();
+        local.merge_into(&mut state.stats);
+        drop(local);
         state.connections.remove(&self.ticket);
         state.stats.connections -= 1;
         self.admission.0.changed.notify_all();
@@ -236,11 +350,18 @@ impl Drop for ConnectionRegistration {
 #[derive(Debug)]
 pub(super) enum Permit {
     ConnectionRead(Arc<ConnectionRegistration>),
+    ConnectionWrite {
+        registration: Arc<ConnectionRegistration>,
+        granted: Instant,
+        finished: bool,
+        released: bool,
+        started: bool,
+        ddl: bool,
+    },
     Read {
         admission: Admission,
         ticket: u64,
     },
-
     Write {
         admission: Admission,
         ticket: u64,
@@ -253,71 +374,106 @@ pub(super) enum Permit {
 }
 
 impl Permit {
+    #[inline]
+    pub(super) fn admission(&self) -> &Admission {
+        match self {
+            Self::ConnectionRead(reg)
+            | Self::ConnectionWrite {
+                registration: reg, ..
+            } => &reg.admission,
+            Self::Read { admission, .. } | Self::Write { admission, .. } => admission,
+        }
+    }
+
     pub(super) fn mark_ddl(&mut self) {
-        if let Self::Write { ddl, .. } = self {
+        if let Self::Write { ddl, .. } | Self::ConnectionWrite { ddl, .. } = self {
             *ddl = true;
         }
     }
 
     pub(super) fn started(&mut self) {
-        if let Self::Write { started, .. } = self {
+        if let Self::Write { started, .. } | Self::ConnectionWrite { started, .. } = self {
             *started = true;
         }
     }
 
-    /// Record write commit/rollback metrics and release the writer ticket in a
-    /// single admission lock acquisition, avoiding a second lock in `Drop`.
+    /// Record write commit/rollback metrics and release the writer ticket.
+    /// Connection-backed writes update their private cache-line-isolated slot
+    /// without acquiring the global admission mutex.
     pub(super) fn finish_and_release_write(
         &mut self,
         result: &Result<()>,
         commit: bool,
         duration: Duration,
     ) {
-        let Self::Write {
-            admission,
-            ticket,
-            granted,
-            finished,
-            released,
-            ddl,
-            ..
-        } = self
-        else {
-            return;
-        };
-        if *released {
-            return;
-        }
-        let mut state = admission.0.state.lock().unwrap();
-        if commit {
-            state.stats.writer_commit += duration;
-            state.stats.writer_commit_times.observe(duration);
-            if *ddl {
-                state.stats.ddl_writer_commit += duration;
-                state.stats.ddl_writer_commit_times.observe(duration);
+        match self {
+            Self::ConnectionWrite {
+                registration,
+                granted,
+                finished,
+                released,
+                ddl,
+                ..
+            } => {
+                if *released {
+                    return;
+                }
+                registration
+                    .activity
+                    .write_started
+                    .store(0, Ordering::Release);
+                let hold = granted.elapsed();
+                let mut local = registration.activity.writer_stats.lock().unwrap();
+                local.record_finish(result, commit, duration, *ddl);
+                local.record_hold(hold, *ddl);
+                *finished = true;
+                *released = true;
             }
-        }
-        match result {
-            Ok(()) if commit => state.stats.committed_writes += 1,
-            Ok(()) => state.stats.rolled_back_writes += 1,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::RolledBack | ErrorKind::SerializationFailure
-                ) =>
-            {
-                state.stats.rolled_back_writes += 1;
+            Self::Write {
+                admission,
+                ticket,
+                granted,
+                finished,
+                released,
+                ddl,
+                ..
+            } => {
+                if *released {
+                    return;
+                }
+                let mut state = admission.0.state.lock().unwrap();
+                if commit {
+                    state.stats.writer_commit += duration;
+                    state.stats.writer_commit_times.observe(duration);
+                    if *ddl {
+                        state.stats.ddl_writer_commit += duration;
+                        state.stats.ddl_writer_commit_times.observe(duration);
+                    }
+                }
+                match result {
+                    Ok(()) if commit => state.stats.committed_writes += 1,
+                    Ok(()) => state.stats.rolled_back_writes += 1,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::RolledBack | ErrorKind::SerializationFailure
+                        ) =>
+                    {
+                        state.stats.rolled_back_writes += 1;
+                    }
+                    Err(error) if error.kind() == ErrorKind::CommitUnknown => {
+                        state.stats.unknown_commits += 1
+                    }
+                    Err(_) => {}
+                }
+                state.writers.remove(ticket);
+                state.stats.record_hold(granted.elapsed(), *ddl);
+                *finished = true;
+                *released = true;
+                admission.0.changed.notify_all();
             }
-            Err(error) if error.kind() == ErrorKind::CommitUnknown => {
-                state.stats.unknown_commits += 1
-            }
-            Err(_) => {}
+            _ => {}
         }
-        state.writers.remove(ticket);
-        state.stats.record_hold(granted.elapsed(), *ddl);
-        *finished = true;
-        *released = true;
-        admission.0.changed.notify_all();
     }
 }
 
@@ -325,14 +481,38 @@ impl Drop for Permit {
     fn drop(&mut self) {
         match self {
             Self::ConnectionRead(registration) => {
-                registration.activity.started.store(0, Ordering::Release);
+                registration
+                    .activity
+                    .read_started
+                    .store(0, Ordering::Release);
+            }
+            Self::ConnectionWrite {
+                registration,
+                granted,
+                finished,
+                released,
+                started,
+                ddl,
+            } => {
+                if *released {
+                    return;
+                }
+                registration
+                    .activity
+                    .write_started
+                    .store(0, Ordering::Release);
+                let hold = granted.elapsed();
+                let mut local = registration.activity.writer_stats.lock().unwrap();
+                local.record_hold(hold, *ddl);
+                if *started && !*finished {
+                    local.rolled_back_writes += 1;
+                }
             }
             Self::Read { admission, ticket } => {
                 let mut state = admission.0.state.lock().unwrap();
                 state.readers.remove(ticket);
                 admission.0.changed.notify_all();
             }
-
             Self::Write {
                 admission,
                 ticket,
@@ -392,7 +572,7 @@ impl Admission {
         let mut state = self.0.state.lock().unwrap();
         ready(&state)?;
         let ticket = next_ticket(&mut state)?;
-        let activity = Arc::new(ReadActivity::default());
+        let activity = Arc::new(ConnectionActivity::default());
         state.connections.insert(ticket, activity.clone());
         state.stats.connections += 1;
         Ok(ConnectionPermit(Arc::new(ConnectionRegistration {
@@ -410,7 +590,7 @@ impl Admission {
         if connection
             .0
             .activity
-            .started
+            .read_started
             .compare_exchange(0, self.0.nanos(), Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
@@ -420,6 +600,57 @@ impl Admission {
             ));
         }
         Ok(Permit::ConnectionRead(connection.0.clone()))
+    }
+
+    /// Fast connection-scoped optimistic writer checkout with zero global lock contention.
+    pub(super) fn write_connection(
+        &self,
+        connection: &ConnectionPermit,
+        wait: WriteWait,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Permit> {
+        debug_assert!(Arc::ptr_eq(&self.0, &connection.0.admission.0));
+        let start = Instant::now();
+        self.0.check_admission()?;
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            let mut local = connection.0.activity.writer_stats.lock().unwrap();
+            local.cancelled_writers += 1;
+            local.record_wait(start.elapsed(), Some(ErrorKind::Cancelled));
+            return Err(cancelled_error());
+        }
+        if matches!(wait, WriteWait::Timeout(timeout) if !timeout.is_zero() && start.elapsed() >= timeout)
+        {
+            let mut local = connection.0.activity.writer_stats.lock().unwrap();
+            local.rejected_writers += 1;
+            local.record_wait(start.elapsed(), Some(ErrorKind::Busy));
+            return Err(busy(start));
+        }
+        let granted = Instant::now();
+        if connection
+            .0
+            .activity
+            .write_started
+            .compare_exchange(0, self.0.nanos(), Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "connection already holds a write transaction",
+            ));
+        }
+        {
+            let mut local = connection.0.activity.writer_stats.lock().unwrap();
+            local.admitted_writers += 1;
+            local.record_wait(granted.duration_since(start), None);
+        }
+        Ok(Permit::ConnectionWrite {
+            registration: connection.0.clone(),
+            granted,
+            finished: false,
+            released: false,
+            started: false,
+            ddl: false,
+        })
     }
 
     pub(super) fn read(&self) -> Result<Permit> {
@@ -472,6 +703,7 @@ impl Admission {
         })
     }
 
+    #[inline]
     pub(super) fn check_commit_allowed(&self) -> Result<()> {
         let lifecycle = self.0.lifecycle.load(Ordering::Acquire);
         if lifecycle == Lifecycle::Open as u8 || lifecycle == Lifecycle::Maintenance as u8 {
@@ -575,24 +807,32 @@ impl Admission {
         let state = self.0.state.lock().unwrap();
         let mut stats = state.stats.clone();
         stats.active_writers = state.writers.len();
-        stats.active_writer = stats.active_writers != 0;
         stats.active_readers = state.readers.len();
         stats.oldest_read_age = state.readers.values().next().map(Instant::elapsed);
+        stats.oldest_write_age = state.writers.values().next().map(Instant::elapsed);
         let now = self.0.nanos();
         for (ticket, activity) in &state.connections {
-            let start = activity.started.load(Ordering::Acquire);
-            if start == 0 {
-                continue;
+            let read_start = activity.read_started.load(Ordering::Acquire);
+            if read_start != 0 {
+                stats.active_readers += 1;
+                let age = Duration::from_nanos(now.saturating_sub(read_start));
+                if stats.oldest_read_age.is_none_or(|existing| age > existing) {
+                    stats.oldest_read_age = Some(age);
+                    stats.oldest_read_connection = Some(*ticket);
+                }
             }
-            stats.active_readers += 1;
-            let age = Duration::from_nanos(now.saturating_sub(start));
-            if stats.oldest_read_age.is_none_or(|existing| age > existing) {
-                stats.oldest_read_age = Some(age);
-                stats.oldest_read_connection = Some(*ticket);
+            let write_start = activity.write_started.load(Ordering::Acquire);
+            if write_start != 0 {
+                stats.active_writers += 1;
+                let age = Duration::from_nanos(now.saturating_sub(write_start));
+                if stats.oldest_write_age.is_none_or(|existing| age > existing) {
+                    stats.oldest_write_age = Some(age);
+                }
             }
+            let local = activity.writer_stats.lock().unwrap();
+            local.merge_into(&mut stats);
         }
-
-        stats.oldest_write_age = state.writers.values().next().map(Instant::elapsed);
+        stats.active_writer = stats.active_writers != 0;
         stats
     }
 }
