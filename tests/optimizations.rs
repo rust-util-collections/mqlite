@@ -611,7 +611,7 @@ fn null_hash_join_probes_skip_the_inner_scan() -> Result<()> {
 }
 
 #[test]
-fn batched_uncovered_index_scan_preserves_order_and_zero_overfetch_under_limit() -> Result<()> {
+fn variable_width_index_fetch_preserves_order_and_zero_overfetch_under_limit() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
     let mut conn = db.connect()?;
@@ -687,9 +687,10 @@ fn batched_uncovered_index_scan_preserves_order_and_zero_overfetch_under_limit()
     );
     assert_eq!(conn.last_statement_stats().row_gets, 5);
 
-    // Snapshot isolation: a read-only batched scan must not see concurrent commits mid-cursor.
+    // A cursor over variable-width rows reads its first payload on demand.
     let mut cursor = conn.query("SELECT id, payload FROM t WHERE k >= 1 ORDER BY k ASC", &[])?;
     let first = cursor.next()?.unwrap().to_owned().values().to_vec();
+    assert_eq!(cursor.stats().row_gets, 1);
     assert_eq!(
         first,
         vec![Value::Integer(1), Value::Text("row-001".into())]
@@ -708,6 +709,39 @@ fn batched_uncovered_index_scan_preserves_order_and_zero_overfetch_under_limit()
         seen_150,
         Some(vec![Value::Integer(150), Value::Text("row-150".into())])
     );
+    Ok(())
+}
+
+#[test]
+fn fixed_width_index_fetch_batches_bounded_rows_in_index_order() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
+    let mut conn = db.connect()?;
+    conn.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, n BIGINT)",
+        &[],
+    )?;
+    conn.execute("CREATE INDEX by_k ON t (k)", &[])?;
+    conn.execute(
+        "INSERT INTO t VALUES (1,3,10), (2,4,20), (3,2,30), (4,1,40), (5,5,50)",
+        &[],
+    )?;
+    let mut rows = conn.query("SELECT n FROM t WHERE k > 0 ORDER BY k", &[])?;
+    assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::BigInt(40)));
+    assert_eq!(rows.stats().row_gets, 4);
+    let mut rest = Vec::new();
+    while let Some(row) = rows.next()? {
+        rest.push(row.to_owned().values()[0].clone());
+    }
+    assert_eq!(rest, [30, 10, 20, 50].map(Value::BigInt));
+    rows.close()?;
+    let limited = collect_rows(
+        &mut conn,
+        "SELECT n FROM t WHERE k > 0 ORDER BY k DESC LIMIT 2 OFFSET 1",
+        &[],
+    )?;
+    assert_eq!(limited, [vec![Value::BigInt(20)], vec![Value::BigInt(10)]]);
+    assert_eq!(conn.last_statement_stats().row_gets, 3);
     Ok(())
 }
 
