@@ -922,7 +922,7 @@ impl Group {
             let increment = match aggregate {
                 Aggregate::Count(None) => 1,
                 Aggregate::Count(Some(value)) => {
-                    if value.eval(row, params, &[])? == Value::Null {
+                    if value.eval_is_null(row, params, &[])? {
                         continue;
                     }
                     1
