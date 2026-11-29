@@ -1,12 +1,14 @@
 //! Transaction-local first before-images, one per key in each savepoint frame.
 
 use std::{
-    collections::hash_map::RandomState,
     hash::{BuildHasher, Hash, Hasher},
     mem::size_of,
 };
 
-use crate::{Error, ErrorKind, Result, storage::PhysicalTable};
+use crate::{
+    Error, ErrorKind, Result,
+    storage::{FastBuildHasher, PhysicalTable},
+};
 
 const EMPTY_SLOT: usize = usize::MAX;
 
@@ -25,7 +27,7 @@ struct Frame {
     /// Open-addressing index storing offsets into `entries` (`EMPTY_SLOT` = empty),
     /// eliminating duplicate key allocations and nested hash maps.
     slots: Vec<usize>,
-    hasher: RandomState,
+    hasher: FastBuildHasher,
     charge: usize,
 }
 
@@ -117,7 +119,7 @@ impl Savepoints {
             name: name.to_owned(),
             entries: Vec::new(),
             slots: Vec::new(),
-            hasher: RandomState::new(),
+            hasher: FastBuildHasher::seeded(),
             charge,
         });
         self.bytes += charge;

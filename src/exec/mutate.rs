@@ -167,7 +167,7 @@ pub(super) fn validate_row(table: &Table, row: &[Value]) -> Result<()> {
         }
     }
     for check in &table.checks {
-        if check.eval(row, &[], &[])?.truth()? == Some(false) {
+        if check.eval_truth(row, &[], &[])? == Some(false) {
             return Err(Error::new(
                 ErrorKind::CheckViolation,
                 format!("CHECK constraint failed for {:?}", table.name),
@@ -535,7 +535,7 @@ fn modify_rows(
         };
         if !access.exact_predicate
             && let Some(predicate) = &statement.predicate
-            && predicate.eval(&row, params, &[])?.truth()? != Some(true)
+            && predicate.eval_truth(&row, params, &[])? != Some(true)
         {
             return Ok(());
         }
@@ -562,7 +562,7 @@ fn modify_rows(
     let mut bytes = 0usize;
     while let Some(row) = scan.next(txn, table, access, limit, &mut result.stats)? {
         if let Some(predicate) = &statement.predicate
-            && predicate.eval(&row, params, &[])?.truth()? != Some(true)
+            && predicate.eval_truth(&row, params, &[])? != Some(true)
         {
             continue;
         }

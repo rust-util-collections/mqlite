@@ -13,8 +13,34 @@ use std::sync::Arc;
 
 use crate::plan::PhysicalPlan;
 use crate::txn::TxnView;
+use crate::types::OwnedRow;
 use crate::{Error, ErrorKind, Params, Result, RowRef, Value};
 use query::QueryStream;
+
+// Keep one-shot plans inline on the stack unless promoted to a streaming cursor.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PlanHandle {
+    Owned(PhysicalPlan),
+    Shared(Arc<PhysicalPlan>),
+}
+
+impl PlanHandle {
+    #[inline]
+    pub(crate) fn as_ref(&self) -> &PhysicalPlan {
+        match self {
+            Self::Owned(plan) => plan,
+            Self::Shared(plan) => plan,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_shared(self) -> Arc<PhysicalPlan> {
+        match self {
+            Self::Owned(plan) => Arc::new(plan),
+            Self::Shared(plan) => plan,
+        }
+    }
+}
 
 /// Logical data operations performed by a statement, excluding catalog probes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,11 +74,7 @@ pub(crate) fn execute(
     Ok((mutation.affected, mutation.stats))
 }
 
-pub(crate) fn query(
-    plan: Arc<PhysicalPlan>,
-    params: Params<'_>,
-    txn: &mut TxnView,
-) -> Result<Cursor> {
+pub(crate) fn query(plan: PlanHandle, params: Params<'_>, txn: &mut TxnView) -> Result<Cursor> {
     let cursor = match plan.as_ref() {
         PhysicalPlan::Explain(description) => {
             budget(
@@ -80,7 +102,7 @@ pub(crate) fn query(
             if *stream_aggregate && !*sort {
                 Cursor {
                     state: CursorState::StreamAggregate(Box::new(query::StreamAggCursor::new(
-                        plan,
+                        plan.into_shared(),
                         params,
                         offset,
                         limit,
@@ -165,7 +187,7 @@ pub(crate) fn query(
                 } else {
                     Cursor {
                         state: CursorState::Stream(Box::new(QueryStream::new(
-                            plan,
+                            plan.into_shared(),
                             params,
                             offset,
                             limit,
@@ -178,7 +200,7 @@ pub(crate) fn query(
             } else {
                 Cursor {
                     state: CursorState::Stream(Box::new(QueryStream::new(
-                        plan,
+                        plan.into_shared(),
                         params,
                         offset,
                         limit,
@@ -190,7 +212,7 @@ pub(crate) fn query(
             }
         }
         _ => {
-            let mutation = mutate::run(&plan, params, txn)?;
+            let mutation = mutate::run(plan.as_ref(), params, txn)?;
             Cursor::buffered(mutation.returning, mutation.stats)
         }
     };
@@ -282,11 +304,7 @@ impl Cursor {
         }
     }
 
-    pub(crate) fn next(
-        &mut self,
-        txn: Option<&TxnView>,
-        last_stats: &mut StatementStats,
-    ) -> Result<Option<RowRef<'_>>> {
+    pub(crate) fn next(&mut self, txn: Option<&TxnView>) -> Result<Option<RowRef<'_>>> {
         let result = match &mut self.state {
             CursorState::Encoded { value, emitted } => {
                 if !*emitted && value.is_some() {
@@ -336,7 +354,6 @@ impl Cursor {
             }
             CursorState::Finished => Ok(false),
         };
-        *last_stats = self.stats;
         match result {
             Ok(true) => Ok(Some(self.row())),
             Ok(false) => {
@@ -348,6 +365,82 @@ impl Cursor {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn take_optional(&mut self, txn: Option<&TxnView>) -> Result<Option<OwnedRow>> {
+        let cardinality_error =
+            || Error::new(ErrorKind::Cardinality, "query returned more than one row");
+        let outcome = match &mut self.state {
+            CursorState::Encoded { value, emitted } => {
+                let row = if !*emitted {
+                    *emitted = true;
+                    value.as_ref().map(|(bytes, fields)| {
+                        RowRef::from_encoded(bytes.as_slice(), fields).to_owned()
+                    })
+                } else {
+                    None
+                };
+                Ok(row)
+            }
+            CursorState::Single(row) => Ok(row.take().map(OwnedRow::from_vec)),
+            CursorState::Flat {
+                values,
+                width,
+                next,
+            } => {
+                let remaining = values.len().saturating_sub(*next);
+                if remaining == 0 {
+                    Ok(None)
+                } else if *width > 0 && remaining > *width {
+                    Err(cardinality_error())
+                } else if *next == 0 {
+                    Ok(Some(OwnedRow::from_vec(std::mem::take(values))))
+                } else {
+                    Ok(Some(OwnedRow::from_vec(values.drain(*next..).collect())))
+                }
+            }
+            CursorState::Buffered(rows) => match rows.next() {
+                None => Ok(None),
+                Some(first) => {
+                    if rows.next().is_some() {
+                        Err(cardinality_error())
+                    } else {
+                        Ok(Some(OwnedRow::from_vec(first)))
+                    }
+                }
+            },
+            CursorState::Stream(stream) => {
+                let view = txn
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
+                if !stream.advance(view, &mut self.stats, &mut self.current)? {
+                    Ok(None)
+                } else {
+                    let first = std::mem::take(&mut self.current);
+                    if stream.advance(view, &mut self.stats, &mut self.current)? {
+                        Err(cardinality_error())
+                    } else {
+                        Ok(Some(OwnedRow::from_vec(first)))
+                    }
+                }
+            }
+            CursorState::StreamAggregate(stream) => {
+                let view = txn
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
+                if !stream.advance(view, &mut self.stats, &mut self.current)? {
+                    Ok(None)
+                } else {
+                    let first = std::mem::take(&mut self.current);
+                    if stream.advance(view, &mut self.stats, &mut self.current)? {
+                        Err(cardinality_error())
+                    } else {
+                        Ok(Some(OwnedRow::from_vec(first)))
+                    }
+                }
+            }
+            CursorState::Finished => Ok(None),
+        };
+        self.finish();
+        outcome
     }
 
     fn row(&self) -> RowRef<'_> {

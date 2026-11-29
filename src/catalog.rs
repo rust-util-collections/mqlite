@@ -1,11 +1,17 @@
 //! Transaction-scoped logical catalog, independent of native page identities.
 
-use std::{collections::HashSet, ops::Bound, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Bound,
+    sync::{Arc, RwLock},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::expr::Expr;
-use crate::storage::{CATALOG_VERSION, NEXT_OBJECT_ID, PhysicalTable, codec::prefix_successor};
+use crate::storage::{
+    CATALOG_VERSION, FastBuildHasher, NEXT_OBJECT_ID, PhysicalTable, codec::prefix_successor,
+};
 use crate::txn::TxnView;
 use crate::types::SqlType;
 use crate::{Error, ErrorKind, Result};
@@ -179,6 +185,40 @@ fn validate_table(table: &Table) -> Result<()> {
     Ok(())
 }
 
+const MAX_CACHED_TABLES: usize = 4096;
+
+#[derive(Default)]
+pub(crate) struct CatalogCache {
+    inner: RwLock<CatalogCacheInner>,
+}
+
+#[derive(Default)]
+struct CatalogCacheInner {
+    by_name: HashMap<Box<str>, Arc<Table>, FastBuildHasher>,
+    by_id: HashMap<u64, Arc<Table>, FastBuildHasher>,
+}
+
+impl CatalogCache {
+    fn get_name(&self, name: &str) -> Option<Arc<Table>> {
+        self.inner.read().ok()?.by_name.get(name).cloned()
+    }
+
+    fn get_id(&self, id: u64) -> Option<Arc<Table>> {
+        self.inner.read().ok()?.by_id.get(&id).cloned()
+    }
+
+    fn insert(&self, table: Arc<Table>) {
+        if let Ok(mut guard) = self.inner.write()
+            && (guard.by_id.len() < MAX_CACHED_TABLES || guard.by_id.contains_key(&table.id))
+        {
+            guard
+                .by_name
+                .insert(table.name.as_str().into(), table.clone());
+            guard.by_id.insert(table.id, table);
+        }
+    }
+}
+
 pub(crate) struct CatalogView<'txn> {
     txn: &'txn TxnView,
 }
@@ -189,6 +229,9 @@ impl<'txn> CatalogView<'txn> {
     }
 
     pub(crate) fn version(&self) -> Result<u64> {
+        if let Some(version) = self.txn.cacheable_catalog_version() {
+            return Ok(version);
+        }
         self.txn
             .with_value(PhysicalTable::Meta, CATALOG_VERSION, |value| {
                 decode_id(value.ok_or_else(|| corrupt("missing catalog version"))?)
@@ -196,6 +239,11 @@ impl<'txn> CatalogView<'txn> {
     }
 
     pub(crate) fn table_optional(&self, name: &str) -> Result<Option<Arc<Table>>> {
+        if let Some(cache) = self.txn.catalog_cache()
+            && let Some(table) = cache.get_name(name)
+        {
+            return Ok(Some(table));
+        }
         let id = self.txn.with_value(
             PhysicalTable::Catalog,
             &encode_name(TABLE_NAME, name),
@@ -207,6 +255,9 @@ impl<'txn> CatalogView<'txn> {
         let table = self.by_id(id)?;
         if table.name != name {
             return Err(corrupt("table name and descriptor do not agree"));
+        }
+        if let Some(cache) = self.txn.catalog_cache() {
+            cache.insert(table.clone());
         }
         Ok(Some(table))
     }
@@ -221,6 +272,11 @@ impl<'txn> CatalogView<'txn> {
     }
 
     pub(crate) fn by_id(&self, id: u64) -> Result<Arc<Table>> {
+        if let Some(cache) = self.txn.catalog_cache()
+            && let Some(table) = cache.get_id(id)
+        {
+            return Ok(table);
+        }
         let table = self
             .txn
             .with_value(PhysicalTable::Catalog, &id_key(id), |value| {
@@ -229,7 +285,11 @@ impl<'txn> CatalogView<'txn> {
         if table.id != id {
             return Err(corrupt("table ID and descriptor do not agree"));
         }
-        Ok(Arc::new(table))
+        let table = Arc::new(table);
+        if let Some(cache) = self.txn.catalog_cache() {
+            cache.insert(table.clone());
+        }
+        Ok(table)
     }
 
     pub(crate) fn tables(&self) -> Result<Vec<Arc<Table>>> {

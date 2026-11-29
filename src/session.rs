@@ -5,7 +5,7 @@ use std::{cell::RefCell, sync::Arc};
 use crate::{
     Database, Error, ErrorKind, Result,
     catalog::CatalogView,
-    exec::{self, Cursor, StatementStats},
+    exec::{self, Cursor, PlanHandle, StatementStats},
     plan::{self, PhysicalPlan},
     sql::{self, Control, ParsedStatement, StatementClass},
     txn::{CancellationToken, ConnectionPermit, Mode, TxnView, WriteWait},
@@ -53,12 +53,12 @@ pub struct PreparedStatement {
     sql: Box<str>,
     parsed: ParsedStatement,
     owner: ConnectionIdentity,
-    cache: RefCell<Option<CachedPlan>>,
+    cache: RefCell<smallvec::SmallVec<[CachedPlan; 4]>>,
 }
 
 struct CachedPlan {
     version: u64,
-    types: Vec<Option<SqlType>>,
+    types: smallvec::SmallVec<[Option<SqlType>; 8]>,
     plan: Arc<PhysicalPlan>,
 }
 
@@ -69,24 +69,32 @@ impl PreparedStatement {
 
     fn plan(&self, txn: &mut TxnView, args: Params<'_>) -> Result<Arc<PhysicalPlan>> {
         let version = txn.cacheable_catalog_version();
-        if let Some(version) = version
-            && let Some(cache) = self.cache.borrow().as_ref()
-            && cache.version == version
-            && cache
-                .types
-                .iter()
-                .copied()
-                .eq(args.iter().map(|value| value.sql_type()))
-        {
-            return Ok(cache.plan.clone());
+        if let Some(version) = version {
+            let cache = self.cache.borrow();
+            if let Some(hit) = cache.iter().find(|entry| {
+                entry.version == version
+                    && entry.types.len() == args.len()
+                    && entry
+                        .types
+                        .iter()
+                        .copied()
+                        .eq(args.iter().map(|value| value.sql_type()))
+            }) {
+                return Ok(hit.plan.clone());
+            }
         }
         let plan = Arc::new(physical_plan(&self.parsed, args, txn)?);
         if let Some(version) = version {
-            self.cache.replace(Some(CachedPlan {
+            let mut cache = self.cache.borrow_mut();
+            cache.retain(|entry| entry.version == version);
+            if cache.len() >= 4 {
+                cache.remove(0);
+            }
+            cache.push(CachedPlan {
                 version,
                 types: args.iter().map(|value| value.sql_type()).collect(),
                 plan: plan.clone(),
-            }));
+            });
         }
         Ok(plan)
     }
@@ -111,15 +119,16 @@ impl<'a> From<&'a PreparedStatement> for Input<'a> {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Resolved<'a> {
-    Direct(Box<ParsedStatement>),
+    Direct(ParsedStatement),
     Prepared(&'a PreparedStatement),
 }
 
 impl<'a> Resolved<'a> {
     fn new(input: Input<'a>, identity: &ConnectionIdentity) -> Result<Self> {
         let statement = match input {
-            Input::Sql(sql) => Self::Direct(Box::new(sql::parse(sql)?)),
+            Input::Sql(sql) => Self::Direct(sql::parse(sql)?),
             Input::Prepared(statement) => {
                 identity.check_owner(&statement.owner)?;
                 Self::Prepared(statement)
@@ -135,10 +144,10 @@ impl<'a> Resolved<'a> {
         }
     }
 
-    fn plan(&self, txn: &mut TxnView, args: Params<'_>) -> Result<Arc<PhysicalPlan>> {
+    fn plan_handle(&self, txn: &mut TxnView, args: Params<'_>) -> Result<PlanHandle> {
         match self {
-            Self::Direct(parsed) => Ok(Arc::new(physical_plan(parsed, args, txn)?)),
-            Self::Prepared(prepared) => prepared.plan(txn, args),
+            Self::Direct(parsed) => Ok(PlanHandle::Owned(physical_plan(parsed, args, txn)?)),
+            Self::Prepared(prepared) => Ok(PlanHandle::Shared(prepared.plan(txn, args)?)),
         }
     }
 }
@@ -189,7 +198,7 @@ impl Connection {
             sql: sql.into(),
             parsed,
             owner: self.identity.clone(),
-            cache: RefCell::new(None),
+            cache: RefCell::new(smallvec::SmallVec::new()),
         })
     }
 
@@ -377,14 +386,7 @@ impl Connection {
         args: Params<'_>,
     ) -> Result<Option<OwnedRow>> {
         let mut rows = self.query_internal(input.into(), args, true)?;
-        let first = rows.next()?.map(|row| row.to_owned());
-        if first.is_some() && rows.next()?.is_some() {
-            return Err(rows.fail(Error::new(
-                ErrorKind::Cardinality,
-                "query returned more than one row",
-            )));
-        }
-        Ok(first)
+        rows.take_optional()
     }
 
     fn control(&mut self, control: Control, guarded: bool) -> Result<()> {
@@ -554,8 +556,16 @@ fn execute_in(
     view: &mut TxnView,
 ) -> Result<(u64, StatementStats)> {
     validate_mode(view, mode)?;
-    let plan = statement.plan(view, args)?;
-    exec::execute(&plan, args, view)
+    match statement {
+        Resolved::Direct(parsed) => {
+            let plan = physical_plan(parsed, args, view)?;
+            exec::execute(&plan, args, view)
+        }
+        Resolved::Prepared(prepared) => {
+            let plan = prepared.plan(view, args)?;
+            exec::execute(&plan, args, view)
+        }
+    }
 }
 
 fn query_in(
@@ -565,7 +575,7 @@ fn query_in(
     view: &mut TxnView,
 ) -> Result<Cursor> {
     validate_mode(view, mode)?;
-    let plan = statement.plan(view, args)?;
+    let plan = statement.plan_handle(view, args)?;
     exec::query(plan, args, view)
 }
 
@@ -590,21 +600,33 @@ impl Rows<'_> {
     /// Lend the current row until the next call or until this cursor is dropped.
     #[allow(clippy::should_implement_trait)] // Iterator cannot lend an item from this borrow.
     pub fn next(&mut self) -> Result<Option<RowRef<'_>>> {
-        let Self {
-            cursor,
-            owner,
-            last_stats,
-        } = self;
+        let Self { cursor, owner, .. } = self;
         let view = match owner {
             CursorOwner::Snapshot(view) => Some(&*view),
             CursorOwner::Transaction(view) => Some(&**view),
             CursorOwner::Detached => None,
         };
-        match cursor.next(view, last_stats) {
+        match cursor.next(view) {
             Ok(Some(row)) => Ok(Some(row)),
             Ok(None) => {
                 release_owner(owner)?;
                 Ok(None)
+            }
+            Err(error) => Err(fail_owner(owner, error)),
+        }
+    }
+
+    fn take_optional(&mut self) -> Result<Option<OwnedRow>> {
+        let Self { cursor, owner, .. } = self;
+        let view = match owner {
+            CursorOwner::Snapshot(view) => Some(&*view),
+            CursorOwner::Transaction(view) => Some(&**view),
+            CursorOwner::Detached => None,
+        };
+        match cursor.take_optional(view) {
+            Ok(row) => {
+                release_owner(owner)?;
+                Ok(row)
             }
             Err(error) => Err(fail_owner(owner, error)),
         }
@@ -617,11 +639,6 @@ impl Rows<'_> {
     pub fn close(mut self) -> Result<()> {
         self.cursor.finish();
         release_owner(&mut self.owner)
-    }
-
-    fn fail(&mut self, error: Error) -> Error {
-        self.cursor.finish();
-        fail_owner(&mut self.owner, error)
     }
 }
 

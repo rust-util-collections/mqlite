@@ -118,6 +118,47 @@ impl Expr {
         }
     }
 
+    #[inline]
+    fn try_leaf_ref<'a>(
+        &'a self,
+        row: &'a [Value],
+        params: Params<'a>,
+        aggregates: &'a [Value],
+    ) -> Option<Result<ValueRef<'a>>> {
+        match &self.kind {
+            ExprKind::Literal(value) => Some(Ok(ValueRef::from(value))),
+            ExprKind::Parameter(index) => Some(
+                params
+                    .get(*index)
+                    .copied()
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "parameter is missing")),
+            ),
+            ExprKind::Column(index) => Some(row.get(*index).map(ValueRef::from).ok_or_else(|| {
+                Error::new(ErrorKind::Corrupt, "column position is outside the row")
+            })),
+            ExprKind::Aggregate(index) => Some(
+                aggregates
+                    .get(*index)
+                    .map(ValueRef::from)
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidState, "aggregate outside group")),
+            ),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn eval_borrow<'a>(
+        &'a self,
+        row: &'a [Value],
+        params: Params<'a>,
+        aggregates: &'a [Value],
+    ) -> Result<EvalBorrow<'a>> {
+        if let Some(res) = self.try_leaf_ref(row, params, aggregates) {
+            return res.map(EvalBorrow::Ref);
+        }
+        self.eval(row, params, aggregates).map(EvalBorrow::Owned)
+    }
+
     /// Inspect existing values in place for COUNT(expr) and IS NULL. Computed
     /// expressions still run so that their errors and NULL propagation survive.
     pub(crate) fn eval_is_null(
@@ -126,16 +167,198 @@ impl Expr {
         params: Params<'_>,
         aggregates: &[Value],
     ) -> Result<bool> {
-        let direct = match &self.kind {
-            ExprKind::Literal(value) => Some(ValueRef::from(value)),
-            ExprKind::Parameter(index) => params.get(*index).copied(),
-            ExprKind::Column(index) => row.get(*index).map(ValueRef::from),
-            ExprKind::Aggregate(index) => aggregates.get(*index).map(ValueRef::from),
-            _ => None,
-        };
-        match direct {
-            Some(value) => Ok(value == ValueRef::Null),
+        match self.try_leaf_ref(row, params, aggregates) {
+            Some(res) => Ok(res? == ValueRef::Null),
             None => Ok(self.eval(row, params, aggregates)? == Value::Null),
+        }
+    }
+
+    /// Evaluate a predicate or boolean expression without cloning leaf values.
+    pub(crate) fn eval_truth(
+        &self,
+        row: &[Value],
+        params: Params<'_>,
+        aggregates: &[Value],
+    ) -> Result<Option<bool>> {
+        if let Some(res) = self.try_leaf_ref(row, params, aggregates) {
+            return res?.truth();
+        }
+        match &self.kind {
+            ExprKind::Unary(Unary::Not, child) => {
+                Ok(child.eval_truth(row, params, aggregates)?.map(|v| !v))
+            }
+            ExprKind::Binary(Binary::And, left, right) => {
+                let l = left.eval_truth(row, params, aggregates)?;
+                if l == Some(false) {
+                    return Ok(Some(false));
+                }
+                let r = right.eval_truth(row, params, aggregates)?;
+                Ok(match (l, r) {
+                    (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                })
+            }
+            ExprKind::Binary(Binary::Or, left, right) => {
+                let l = left.eval_truth(row, params, aggregates)?;
+                if l == Some(true) {
+                    return Ok(Some(true));
+                }
+                let r = right.eval_truth(row, params, aggregates)?;
+                Ok(match (l, r) {
+                    (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
+            ExprKind::Binary(op, left, right) if op.is_comparison() => {
+                let l = left.eval_borrow(row, params, aggregates)?;
+                let r = right.eval_borrow(row, params, aggregates)?;
+                let (l_ref, r_ref) = (l.as_ref(), r.as_ref());
+                if matches!(l_ref, ValueRef::Null) || matches!(r_ref, ValueRef::Null) {
+                    return Ok(None);
+                }
+                let ordering = compare_ref(l_ref, r_ref);
+                Ok(Some(match *op {
+                    Binary::Eq => ordering.is_eq(),
+                    Binary::Ne => !ordering.is_eq(),
+                    Binary::Lt => ordering.is_lt(),
+                    Binary::Le => !ordering.is_gt(),
+                    Binary::Gt => ordering.is_gt(),
+                    Binary::Ge => !ordering.is_lt(),
+                    _ => unreachable!(),
+                }))
+            }
+            ExprKind::Is(op, negated, child) => {
+                let yes = match op {
+                    Is::Null => child.eval_is_null(row, params, aggregates)?,
+                    Is::True => child.eval_truth(row, params, aggregates)? == Some(true),
+                    Is::False => child.eval_truth(row, params, aggregates)? == Some(false),
+                    Is::Unknown => child.eval_truth(row, params, aggregates)?.is_none(),
+                };
+                Ok(Some(yes != *negated))
+            }
+            _ => self.eval(row, params, aggregates)?.truth(),
+        }
+    }
+
+    fn eval_int_operand(
+        &self,
+        row: &[Value],
+        params: Params<'_>,
+        aggregates: &[Value],
+    ) -> Result<IntOperand> {
+        if let Some(res) = self.try_leaf_ref(row, params, aggregates) {
+            return Ok(match res? {
+                ValueRef::Null => IntOperand::Null,
+                ValueRef::Integer(v) => IntOperand::Int {
+                    val: i64::from(v),
+                    narrow: true,
+                },
+                ValueRef::BigInt(v) => IntOperand::Int {
+                    val: v,
+                    narrow: false,
+                },
+                _ => IntOperand::NonInt,
+            });
+        }
+        match &self.kind {
+            ExprKind::Unary(Unary::Plus, child) => {
+                match child.eval_int_operand(row, params, aggregates)? {
+                    IntOperand::Null => Ok(IntOperand::Null),
+                    int @ IntOperand::Int { .. } => Ok(int),
+                    IntOperand::NonInt => {
+                        Err(Error::new(ErrorKind::TypeMismatch, "invalid unary operand"))
+                    }
+                }
+            }
+            ExprKind::Unary(Unary::Minus, child) => {
+                match child.eval_int_operand(row, params, aggregates)? {
+                    IntOperand::Null => Ok(IntOperand::Null),
+                    IntOperand::Int { val, narrow: true } => i32::try_from(val)
+                        .ok()
+                        .and_then(i32::checked_neg)
+                        .map(|v| IntOperand::Int {
+                            val: i64::from(v),
+                            narrow: true,
+                        })
+                        .ok_or_else(overflow),
+                    IntOperand::Int { val, narrow: false } => val
+                        .checked_neg()
+                        .map(|v| IntOperand::Int {
+                            val: v,
+                            narrow: false,
+                        })
+                        .ok_or_else(overflow),
+                    IntOperand::NonInt => {
+                        Err(Error::new(ErrorKind::TypeMismatch, "invalid unary operand"))
+                    }
+                }
+            }
+            ExprKind::Binary(
+                op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Rem),
+                left,
+                right,
+            ) => {
+                let l = left.eval_int_operand(row, params, aggregates)?;
+                let r = right.eval_int_operand(row, params, aggregates)?;
+                if matches!(l, IntOperand::Null) || matches!(r, IntOperand::Null) {
+                    return Ok(IntOperand::Null);
+                }
+                let (
+                    IntOperand::Int { val: a, narrow: nl },
+                    IntOperand::Int { val: b, narrow: nr },
+                ) = (l, r)
+                else {
+                    return Err(Error::new(ErrorKind::TypeMismatch, "expected an integer"));
+                };
+                if b == 0 && matches!(op, Binary::Div | Binary::Rem) {
+                    return Err(Error::new(ErrorKind::DivisionByZero, "division by zero"));
+                }
+                let value = match op {
+                    Binary::Add => a.checked_add(b),
+                    Binary::Sub => a.checked_sub(b),
+                    Binary::Mul => a.checked_mul(b),
+                    Binary::Div => a.checked_div(b),
+                    // The mathematical remainder is zero even for MIN % -1. Unlike
+                    // division, PostgreSQL integer remainder does not overflow here.
+                    Binary::Rem if b == -1 => Some(0),
+                    Binary::Rem => a.checked_rem(b),
+                    _ => unreachable!(),
+                }
+                .ok_or_else(overflow)?;
+                let narrow = nl && nr;
+                if narrow {
+                    i32::try_from(value).map_err(|_| overflow())?;
+                }
+                Ok(IntOperand::Int { val: value, narrow })
+            }
+            _ => match self.eval(row, params, aggregates)? {
+                Value::Null => Ok(IntOperand::Null),
+                Value::Integer(v) => Ok(IntOperand::Int {
+                    val: i64::from(v),
+                    narrow: true,
+                }),
+                Value::BigInt(v) => Ok(IntOperand::Int {
+                    val: v,
+                    narrow: false,
+                }),
+                _ => Ok(IntOperand::NonInt),
+            },
+        }
+    }
+
+    /// Evaluate an integer expression directly into `Option<i64>` without boxing `Value`.
+    pub(crate) fn eval_i64(
+        &self,
+        row: &[Value],
+        params: Params<'_>,
+        aggregates: &[Value],
+    ) -> Result<Option<i64>> {
+        match self.eval_int_operand(row, params, aggregates)? {
+            IntOperand::Null => Ok(None),
+            IntOperand::Int { val, .. } => Ok(Some(val)),
+            IntOperand::NonInt => Err(Error::new(ErrorKind::TypeMismatch, "expected an integer")),
         }
     }
 
@@ -159,60 +382,89 @@ impl Expr {
                 .get(*index)
                 .cloned()
                 .ok_or_else(|| Error::new(ErrorKind::InvalidState, "aggregate outside group")),
-            ExprKind::Unary(op, child) => {
-                let value = child.eval(row, params, aggregates)?;
-                unary(*op, value)
-            }
-            ExprKind::Binary(op, left, right) => {
-                let left = left.eval(row, params, aggregates)?;
-                if *op == Binary::And && left == Value::Boolean(false) {
-                    return Ok(left);
+            ExprKind::Unary(Unary::Not, _) | ExprKind::Is(..) => Ok(self
+                .eval_truth(row, params, aggregates)?
+                .map_or(Value::Null, Value::Boolean)),
+            ExprKind::Unary(Unary::Plus | Unary::Minus, _)
+            | ExprKind::Binary(
+                Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Rem,
+                ..,
+            ) => match self.eval_int_operand(row, params, aggregates)? {
+                IntOperand::Null => Ok(Value::Null),
+                IntOperand::Int { val, narrow: true } => Ok(Value::Integer(val as i32)),
+                IntOperand::Int { val, narrow: false } => Ok(Value::BigInt(val)),
+                IntOperand::NonInt => {
+                    Err(Error::new(ErrorKind::TypeMismatch, "expected an integer"))
                 }
-                if *op == Binary::Or && left == Value::Boolean(true) {
-                    return Ok(left);
-                }
-                binary(*op, left, right.eval(row, params, aggregates)?)
+            },
+            ExprKind::Binary(op, ..)
+                if matches!(op, Binary::And | Binary::Or) || op.is_comparison() =>
+            {
+                Ok(self
+                    .eval_truth(row, params, aggregates)?
+                    .map_or(Value::Null, Value::Boolean))
             }
-            ExprKind::Is(op, negated, child) => {
-                let truth = || child.eval(row, params, aggregates)?.truth();
-                let yes = match op {
-                    Is::Null => child.eval_is_null(row, params, aggregates)?,
-                    Is::True => truth()? == Some(true),
-                    Is::False => truth()? == Some(false),
-                    Is::Unknown => truth()?.is_none(),
-                };
-                Ok(Value::Boolean(yes != *negated))
-            }
+            ExprKind::Binary(Binary::Concat, left, right) => concat(
+                left.eval(row, params, aggregates)?,
+                right.eval(row, params, aggregates)?,
+            ),
+            ExprKind::Binary(..) => unreachable!(),
             ExprKind::Cast(child, ty) => cast(child.eval(row, params, aggregates)?, *ty),
         }
     }
 }
 
+enum EvalBorrow<'a> {
+    Ref(ValueRef<'a>),
+    Owned(Value),
+}
+
+impl EvalBorrow<'_> {
+    #[inline]
+    fn as_ref(&self) -> ValueRef<'_> {
+        match self {
+            Self::Ref(r) => *r,
+            Self::Owned(v) => ValueRef::from(v),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IntOperand {
+    Null,
+    Int { val: i64, narrow: bool },
+    NonInt,
+}
+
 pub(crate) fn compare(left: &Value, right: &Value) -> Ordering {
-    use Value::*;
+    compare_ref(ValueRef::from(left), ValueRef::from(right))
+}
+
+pub(crate) fn compare_ref(left: ValueRef<'_>, right: ValueRef<'_>) -> Ordering {
+    use ValueRef::*;
     match (left, right) {
         (Null, Null) => Ordering::Equal,
         (Null, _) => Ordering::Greater,
         (_, Null) => Ordering::Less,
-        (Boolean(a), Boolean(b)) => a.cmp(b),
-        (Integer(a), Integer(b)) => a.cmp(b),
-        (BigInt(a), BigInt(b)) => a.cmp(b),
-        (Integer(a), BigInt(b)) => i64::from(*a).cmp(b),
-        (BigInt(a), Integer(b)) => a.cmp(&i64::from(*b)),
+        (Boolean(a), Boolean(b)) => a.cmp(&b),
+        (Integer(a), Integer(b)) => a.cmp(&b),
+        (BigInt(a), BigInt(b)) => a.cmp(&b),
+        (Integer(a), BigInt(b)) => i64::from(a).cmp(&b),
+        (BigInt(a), Integer(b)) => a.cmp(&i64::from(b)),
         (Text(a), Text(b)) => a.cmp(b),
         (Bytea(a), Bytea(b)) => a.cmp(b),
         // Sorting operates on a typed expression. The tag order is a defensive total order.
-        (a, b) => type_rank(a).cmp(&type_rank(b)),
+        (a, b) => type_rank_ref(a).cmp(&type_rank_ref(b)),
     }
 }
 
-fn type_rank(value: &Value) -> u8 {
+fn type_rank_ref(value: ValueRef<'_>) -> u8 {
     match value {
-        Value::Null => 4,
-        Value::Boolean(_) => 0,
-        Value::Integer(_) | Value::BigInt(_) => 1,
-        Value::Text(_) => 2,
-        Value::Bytea(_) => 3,
+        ValueRef::Null => 4,
+        ValueRef::Boolean(_) => 0,
+        ValueRef::Integer(_) | ValueRef::BigInt(_) => 1,
+        ValueRef::Text(_) => 2,
+        ValueRef::Bytea(_) => 3,
     }
 }
 
@@ -220,89 +472,23 @@ fn overflow() -> Error {
     Error::new(ErrorKind::NumericOverflow, "integer overflow")
 }
 
-fn unary(op: Unary, value: Value) -> Result<Value> {
-    if value == Value::Null {
-        return Ok(value);
-    }
-    match (op, value) {
-        (Unary::Not, Value::Boolean(value)) => Ok(Value::Boolean(!value)),
-        (Unary::Plus, value @ (Value::Integer(_) | Value::BigInt(_))) => Ok(value),
-        (Unary::Minus, Value::Integer(value)) => {
-            Ok(Value::Integer(value.checked_neg().ok_or_else(overflow)?))
-        }
-        (Unary::Minus, Value::BigInt(value)) => {
-            Ok(Value::BigInt(value.checked_neg().ok_or_else(overflow)?))
-        }
-        _ => Err(Error::new(ErrorKind::TypeMismatch, "invalid unary operand")),
-    }
-}
-
-fn binary(op: Binary, left: Value, right: Value) -> Result<Value> {
-    use Binary::*;
-    if matches!(op, And | Or) {
-        let result = match (op, left.truth()?, right.truth()?) {
-            (And, Some(false), _) | (And, _, Some(false)) => Some(false),
-            (Or, Some(true), _) | (Or, _, Some(true)) => Some(true),
-            (And, Some(true), Some(true)) => Some(true),
-            (Or, Some(false), Some(false)) => Some(false),
-            _ => None,
-        };
-        return Ok(result.map(Value::Boolean).unwrap_or(Value::Null));
-    }
+fn concat(left: Value, right: Value) -> Result<Value> {
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
     }
-    if op.is_comparison() {
-        let ordering = compare(&left, &right);
-        return Ok(Value::Boolean(match op {
-            Eq => ordering.is_eq(),
-            Ne => !ordering.is_eq(),
-            Lt => ordering.is_lt(),
-            Le => !ordering.is_gt(),
-            Gt => ordering.is_gt(),
-            Ge => !ordering.is_lt(),
-            _ => unreachable!(),
-        }));
-    }
-    if op == Concat {
-        return match (left, right) {
-            (Value::Text(mut a), Value::Text(b)) => {
-                a.push_str(&b);
-                Ok(Value::Text(a))
-            }
-            (Value::Bytea(mut a), Value::Bytea(b)) => {
-                a.extend(b);
-                Ok(Value::Bytea(a))
-            }
-            _ => Err(Error::new(
-                ErrorKind::TypeMismatch,
-                "invalid concatenation operands",
-            )),
-        };
-    }
-    let narrow = matches!((&left, &right), (Value::Integer(_), Value::Integer(_)));
-    let (a, b) = (left.integer()?, right.integer()?);
-    if b == 0 && matches!(op, Div | Rem) {
-        return Err(Error::new(ErrorKind::DivisionByZero, "division by zero"));
-    }
-    let value = match op {
-        Add => a.checked_add(b),
-        Sub => a.checked_sub(b),
-        Mul => a.checked_mul(b),
-        Div => a.checked_div(b),
-        // The mathematical remainder is zero even for MIN % -1. Unlike
-        // division, PostgreSQL integer remainder does not overflow here.
-        Rem if b == -1 => Some(0),
-        Rem => a.checked_rem(b),
-        _ => unreachable!(),
-    }
-    .ok_or_else(overflow)?;
-    if narrow {
-        Ok(Value::Integer(
-            i32::try_from(value).map_err(|_| overflow())?,
-        ))
-    } else {
-        Ok(Value::BigInt(value))
+    match (left, right) {
+        (Value::Text(mut a), Value::Text(b)) => {
+            a.push_str(&b);
+            Ok(Value::Text(a))
+        }
+        (Value::Bytea(mut a), Value::Bytea(b)) => {
+            a.extend(b);
+            Ok(Value::Bytea(a))
+        }
+        _ => Err(Error::new(
+            ErrorKind::TypeMismatch,
+            "invalid concatenation operands",
+        )),
     }
 }
 

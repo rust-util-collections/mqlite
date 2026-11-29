@@ -87,6 +87,7 @@ pub(crate) struct Published {
     db: Arc<DB>,
     faulted: Arc<AtomicBool>,
     cache: Arc<ReadCache>,
+    catalog: Arc<crate::catalog::CatalogCache>,
 }
 
 pub(crate) enum PinnedBytes {
@@ -993,8 +994,8 @@ impl Core {
         } else {
             false
         };
-        let mut schema = match self.snapshot() {
-            Ok(snapshot) => snapshot.schema,
+        let (mut schema, prev_catalog) = match self.snapshot() {
+            Ok(snapshot) => (snapshot.schema, snapshot.catalog.clone()),
             Err(_) => {
                 for request in group.iter_mut() {
                     Self::finish_reply(
@@ -1096,6 +1097,7 @@ impl Core {
             smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>::with_capacity(
                 accepted_indices.len(),
             );
+        let mut schema_mutated = false;
         for &index in &accepted_indices {
             let request = &mut group[index];
             for (key, value) in &request.overlay.changes {
@@ -1104,7 +1106,11 @@ impl Core {
                 } else {
                     batch.delete(key);
                 }
+                if key.first().copied() == Some(PhysicalTable::Catalog as u8) {
+                    schema_mutated = true;
+                }
                 if is_schema_version_key(key) {
+                    schema_mutated = true;
                     // The SQL catalog writes this fixed eight-byte metadata key.
                     if let Some(number) = value
                         .as_ref()
@@ -1180,6 +1186,11 @@ impl Core {
                     History::from_sorted_keys(next_epoch, written)
                 };
                 self.cache.publish(next_epoch, history.iter());
+                let next_catalog = if schema_mutated {
+                    Arc::new(crate::catalog::CatalogCache::default())
+                } else {
+                    prev_catalog
+                };
                 let next_published = Arc::new(Published {
                     epoch: next_epoch,
                     schema,
@@ -1187,6 +1198,7 @@ impl Core {
                     db: self.db.clone(),
                     faulted: self.faulted.clone(),
                     cache: self.cache.clone(),
+                    catalog: next_catalog,
                 });
                 let handoff = {
                     let mut state = self.state.lock().unwrap();
@@ -1560,6 +1572,7 @@ impl Store {
             db: db.clone(),
             faulted: faulted.clone(),
             cache: cache.clone(),
+            catalog: Arc::new(crate::catalog::CatalogCache::default()),
         });
         let core = Arc::new(Core {
             db,
@@ -1810,6 +1823,10 @@ impl StorageTxn {
 
     pub(crate) fn schema_version(&self) -> u64 {
         self.published().schema
+    }
+
+    pub(crate) fn catalog_cache(&self) -> &crate::catalog::CatalogCache {
+        &self.published().catalog
     }
 
     pub(crate) fn commit(self) -> Result<()> {

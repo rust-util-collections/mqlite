@@ -89,6 +89,11 @@ impl TxnView {
         self.catalog_generation
     }
 
+    pub(crate) fn catalog_cache(&self) -> Option<&crate::catalog::CatalogCache> {
+        self.catalog_generation?;
+        self.native.as_ref().map(StorageTxn::catalog_cache)
+    }
+
     pub(crate) fn is_read_only(&self) -> bool {
         self.mode == Mode::ReadOnly
     }
@@ -210,12 +215,18 @@ impl TxnView {
     pub(crate) fn put(&mut self, table: PhysicalTable, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_write()?;
         self.before_image(table, key)?;
+        if table == PhysicalTable::Catalog {
+            self.catalog_changed();
+        }
         self.native()?.put(table, key, value)
     }
 
     pub(crate) fn delete(&mut self, table: PhysicalTable, key: &[u8]) -> Result<()> {
         self.check_write()?;
         self.before_image(table, key)?;
+        if table == PhysicalTable::Catalog {
+            self.catalog_changed();
+        }
         self.native()?.delete(table, key)
     }
 

@@ -10,7 +10,7 @@ use super::scan::{SourceScan, VisitStep};
 use super::{StatementStats, budget, row_size};
 use crate::expr::compare;
 use crate::plan::{Access, Aggregate, HashJoinSpec, Order, PhysicalPlan, Select};
-use crate::storage::codec::ColumnMask;
+use crate::storage::{FastBuildHasher, codec::ColumnMask};
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
@@ -234,7 +234,7 @@ impl StreamAggCursor {
                         budget(base_live, cap)?;
                         self.boundary_key = Some(key);
                         if let Some(having) = &statement.having
-                            && having.eval(&fkey, params, &fgroup.totals)?.truth()? != Some(true)
+                            && having.eval_truth(&fkey, params, &fgroup.totals)? != Some(true)
                         {
                             continue;
                         }
@@ -258,7 +258,7 @@ impl StreamAggCursor {
                             return Ok(false);
                         };
                         if let Some(having) = &statement.having
-                            && having.eval(&fkey, params, &fgroup.totals)?.truth()? != Some(true)
+                            && having.eval_truth(&fkey, params, &fgroup.totals)? != Some(true)
                         {
                             return Ok(false);
                         }
@@ -399,7 +399,7 @@ fn join_key_size(key: &JoinKey) -> usize {
 }
 
 struct HashBuild {
-    map: HashMap<JoinKey, Vec<Vec<Value>>>,
+    map: HashMap<JoinKey, Vec<Vec<Value>>, FastBuildHasher>,
     bytes: usize,
 }
 
@@ -594,7 +594,8 @@ impl InputRows {
                         } else {
                             let mut build_scan =
                                 SourceScan::new(txn, &source.table, access, &[], params, stats)?;
-                            let mut map: HashMap<JoinKey, Vec<Vec<Value>>> = HashMap::new();
+                            let mut map: HashMap<JoinKey, Vec<Vec<Value>>, FastBuildHasher> =
+                                HashMap::default();
                             let mut used = 0usize;
                             let mut exceeded = false;
                             while build_scan.next_into(
@@ -712,7 +713,7 @@ impl InputRows {
                 }
                 budget(row_bytes.saturating_add(total_hash), cap)?;
                 if let Some(on) = &source.on
-                    && on.eval(&self.row, params, &[])?.truth()? != Some(true)
+                    && on.eval_truth(&self.row, params, &[])? != Some(true)
                 {
                     continue;
                 }
@@ -738,7 +739,7 @@ pub(super) fn matches_predicate(
     params: Params<'_>,
 ) -> Result<bool> {
     select.predicate.as_ref().map_or(Ok(true), |predicate| {
-        Ok(predicate.eval(row, params, &[])?.truth()? == Some(true))
+        Ok(predicate.eval_truth(row, params, &[])? == Some(true))
     })
 }
 
@@ -757,11 +758,10 @@ fn project(
 
 pub(super) fn limits(select: &Select, params: Params<'_>) -> Result<(usize, Option<usize>)> {
     let number = |expr: &crate::expr::Expr| {
-        let value = expr.eval(&[], params, &[])?;
-        if value == Value::Null {
+        let Some(value) = expr.eval_i64(&[], params, &[])? else {
             return Ok(None);
-        }
-        let n = usize::try_from(value.integer()?).map_err(|_| {
+        };
+        let n = usize::try_from(value).map_err(|_| {
             Error::new(
                 ErrorKind::InvalidParameter,
                 "negative or out-of-range LIMIT or OFFSET",
@@ -979,11 +979,10 @@ impl Group {
                     1
                 }
                 Aggregate::Sum(value) => {
-                    let value = value.eval(row, params, &[])?;
-                    if value == Value::Null {
+                    let Some(val) = value.eval_i64(row, params, &[])? else {
                         continue;
-                    }
-                    value.integer()?
+                    };
+                    val
                 }
             };
             let old = if *total == Value::Null {
@@ -1065,7 +1064,7 @@ pub(super) fn materialize(
         }
         drop(input);
         let passes = match &select.having {
-            Some(having) => having.eval(&[], params, &group.totals)?.truth()? == Some(true),
+            Some(having) => having.eval_truth(&[], params, &group.totals)? == Some(true),
             None => true,
         };
         if passes {
@@ -1086,7 +1085,7 @@ pub(super) fn materialize(
                           rows: &mut Vec<OutputRow>|
          -> Result<()> {
             if let Some(having) = &select.having
-                && having.eval(&key, params, &group.totals)?.truth()? != Some(true)
+                && having.eval_truth(&key, params, &group.totals)? != Some(true)
             {
                 return Ok(());
             }
@@ -1163,7 +1162,7 @@ pub(super) fn materialize(
             emit_group(last_key, last_group, 0, &mut used, &mut rows)?;
         }
     } else if grouped {
-        let mut groups: HashMap<Vec<Value>, Group> = HashMap::new();
+        let mut groups: HashMap<Vec<Value>, Group, FastBuildHasher> = HashMap::default();
         while let Some(row) = input.next(
             select,
             access,
@@ -1196,7 +1195,7 @@ pub(super) fn materialize(
         drop(input);
         for (key, group) in groups {
             if let Some(having) = &select.having
-                && having.eval(&key, params, &group.totals)?.truth()? != Some(true)
+                && having.eval_truth(&key, params, &group.totals)? != Some(true)
             {
                 continue;
             }

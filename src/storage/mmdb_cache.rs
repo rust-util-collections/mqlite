@@ -19,7 +19,7 @@ const MAX_RANGE_ITEMS: usize = 64;
 pub(super) const MAX_RANGE_BYTES: usize = 16 * 1024;
 
 /// Seeded non-cryptographic 64-bit hasher for internal engine hash tables.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct FastBuildHasher(u64);
 
 impl Default for FastBuildHasher {
