@@ -173,7 +173,7 @@ impl TxnView {
             self.permit.take();
             return result;
         }
-        let start = Instant::now();
+        let commit_started = commit.then(Instant::now);
         let result = if commit {
             native.commit()
         } else {
@@ -183,7 +183,7 @@ impl TxnView {
             permit.admission().report_error(error);
         }
         if let Some(mut permit) = self.permit.take() {
-            permit.finish_and_release_write(&result, commit, start.elapsed());
+            permit.finish_and_release_write(&result, commit_started);
         }
         result
     }

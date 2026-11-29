@@ -142,22 +142,30 @@ impl Published {
             .read_options()
             .with_fill_cache(fill_block_cache)
             .with_fill_index_cache(true);
+        if cacheable {
+            // Borrow cold SST blocks via MMDB's thread-local scratch buffer
+            // instead of allocating a transient 8 KiB `Arc<Vec<u8>>` block.
+            return self
+                .db
+                .with_value(&options, &native_key, |value| {
+                    Ok(value.map(|bytes| {
+                        let cached = if admit {
+                            self.cache
+                                .insert_point(self.epoch, &native_key, bytes)
+                                .unwrap_or_else(|| CachedValue::new(bytes))
+                        } else {
+                            CachedValue::new(bytes)
+                        };
+                        PinnedBytes::Cached(cached)
+                    }))
+                })
+                .map_err(storage_error)?;
+        }
         let value = self
             .db
             .get_pinned_with_options(&options, &native_key)
             .map_err(storage_error)?;
-        Ok(value.map(|pin| {
-            if cacheable
-                && admit
-                && let Some(cached) = self
-                    .cache
-                    .insert_point(self.epoch, &native_key, pin.as_ref())
-            {
-                PinnedBytes::Cached(cached)
-            } else {
-                PinnedBytes::Native(pin)
-            }
-        }))
+        Ok(value.map(PinnedBytes::Native))
     }
 
     pub(crate) fn get_many_pinned(
@@ -231,15 +239,9 @@ impl Published {
             .read_options()
             .with_fill_cache(fill_cache)
             .with_fill_index_cache(true);
-        if super::codec::prefix_successor(&interval.lower).as_deref()
-            == Some(interval.upper.as_slice())
-        {
-            self.db.iter_with_prefix(&interval.lower, &options)
-        } else {
-            self.db
-                .iter_with_range(&options, Some(&interval.lower), Some(&interval.upper))
-        }
-        .map_err(storage_error)
+        self.db
+            .iter_with_range(&options, Some(&interval.lower), Some(&interval.upper))
+            .map_err(storage_error)
     }
 }
 
@@ -285,6 +287,7 @@ impl History {
         }
     }
 
+    #[cfg(test)]
     fn from_sorted_keys(epoch: u64, keys: BTreeSet<Key>) -> Self {
         let total_bytes: usize = keys.iter().map(Vec::len).sum();
         let count = keys.len();
@@ -339,7 +342,7 @@ const MAX_DEPENDENCY_INTERVALS: usize = 64;
 
 #[derive(Default)]
 struct Dependencies {
-    points: HashSet<Key, super::FastBuildHasher>,
+    points: HashSet<super::codec::KeyBytes, super::FastBuildHasher>,
     /// Sorted, disjoint, non-adjacent half-open intervals `[lower, upper)`.
     intervals: Vec<Interval>,
     depends_on_schema: bool,
@@ -361,7 +364,7 @@ impl Dependencies {
         }
         let charge = key.len().saturating_add(64);
         reserve(self.bytes, charge, limit)?;
-        self.points.insert(key.to_vec());
+        self.points.insert(super::codec::KeyBytes::from_slice(key));
         self.bytes += charge;
         Ok(())
     }
@@ -681,11 +684,11 @@ impl Request {
             )
     }
 
-    fn conflicts_written_in_group(&self, written: &BTreeSet<Key>, schema_changed: bool) -> bool {
+    fn conflicts_written_in_group(&self, written: &BTreeSet<&[u8]>, schema_changed: bool) -> bool {
         (self.dependencies.depends_on_schema && schema_changed)
             || self.conflicts(
                 written.len(),
-                written.iter().map(Vec::as_slice),
+                written.iter().copied(),
                 |key| written.contains(key),
                 |interval| {
                     written
@@ -703,7 +706,8 @@ impl Request {
     fn conflicts_written(&self, written: &BTreeSet<Key>) -> bool {
         let schema_changed = self.dependencies.depends_on_schema
             && written.contains(&key(PhysicalTable::Meta, layout::CATALOG_VERSION));
-        self.conflicts_written_in_group(written, schema_changed)
+        let refs: BTreeSet<&[u8]> = written.iter().map(Vec::as_slice).collect();
+        self.conflicts_written_in_group(&refs, schema_changed)
     }
 }
 
@@ -1085,8 +1089,8 @@ impl Core {
             }
         };
         let multi = group.len() > 1;
-        let mut written = BTreeSet::new();
-        let mut group_schema_changed = false;
+        let mut replies =
+            smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>::new();
         let mut accepted_indices = smallvec::SmallVec::<[usize; 8]>::with_capacity(group.len());
         let mut rejected_replies =
             smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 4]>::new();
@@ -1106,31 +1110,10 @@ impl Core {
                 state.trim(self.history_limit);
             } else {
                 next_epoch = state.epoch + 1;
-                for (index, request) in group.iter_mut().enumerate() {
+                replies.reserve(group.len());
+                for request in group.iter_mut() {
                     state.release_writer(request.lease_epoch.take());
-                    let conflicting = request.epoch < state.floor
-                        || state
-                            .history
-                            .iter()
-                            .rev()
-                            .take_while(|r| r.epoch > request.epoch)
-                            .any(|r| request.conflicts_history(r))
-                        || (multi
-                            && request.conflicts_written_in_group(&written, group_schema_changed));
-                    if conflicting {
-                        rejected_replies.push(request.reply.take());
-                        continue;
-                    }
-                    if multi {
-                        for key in request.overlay.changes.keys() {
-                            group_schema_changed |= is_schema_version_key(key);
-                            written.insert(key.clone());
-                        }
-                    }
-                    accepted_indices.push(index);
-                }
-                if accepted_indices.is_empty() {
-                    state.trim(self.history_limit);
+                    replies.push(request.reply.take());
                 }
             }
         }
@@ -1146,6 +1129,40 @@ impl Core {
                 );
             }
             return direct_result;
+        }
+        let group: &[Request] = group;
+        let mut written = BTreeSet::<&[u8]>::new();
+        let mut written_bytes = 0usize;
+        let mut group_schema_changed = false;
+        {
+            let mut state = self.state.lock().unwrap();
+            for (index, request) in group.iter().enumerate() {
+                let conflicting = request.epoch < state.floor
+                    || state
+                        .history
+                        .iter()
+                        .rev()
+                        .take_while(|r| r.epoch > request.epoch)
+                        .any(|r| request.conflicts_history(r))
+                    || (multi
+                        && request.conflicts_written_in_group(&written, group_schema_changed));
+                if conflicting {
+                    rejected_replies.push(replies[index].take());
+                    continue;
+                }
+                if multi {
+                    for key in request.overlay.changes.keys() {
+                        group_schema_changed |= is_schema_version_key(key);
+                        if written.insert(key.as_slice()) {
+                            written_bytes = written_bytes.saturating_add(key.len());
+                        }
+                    }
+                }
+                accepted_indices.push(index);
+            }
+            if accepted_indices.is_empty() {
+                state.trim(self.history_limit);
+            }
         }
         for reply in rejected_replies {
             Self::finish_reply(
@@ -1174,7 +1191,7 @@ impl Core {
         let initial_schema = schema;
         let mut schema_mutated = false;
         for &index in &accepted_indices {
-            let request = &mut group[index];
+            let request = &group[index];
             for (key, value) in &request.overlay.changes {
                 if let Some(value) = value {
                     batch.put(key, value);
@@ -1196,7 +1213,7 @@ impl Core {
                     }
                 }
             }
-            accepted.push(request.reply.take());
+            accepted.push(replies[index].take());
         }
         #[cfg(test)]
         if let Some(gate) = self.hold_gate.lock().unwrap().take() {
@@ -1249,18 +1266,13 @@ impl Core {
                     }
                     return direct_result;
                 }
-                let history = if accepted_indices.len() == 1 {
+                if accepted_indices.len() == 1 {
                     let only = &group[accepted_indices[0]].overlay;
-                    History::from_sorted_keys_iter(
-                        next_epoch,
-                        only.key_bytes,
-                        only.changes.len(),
-                        only.changes.keys().map(Vec::as_slice),
-                    )
+                    self.cache
+                        .publish(next_epoch, only.changes.keys().map(Vec::as_slice));
                 } else {
-                    History::from_sorted_keys(next_epoch, written)
-                };
-                self.cache.publish(next_epoch, history.iter());
+                    self.cache.publish(next_epoch, written.iter().copied());
+                }
                 let next_catalog = if schema_mutated {
                     Arc::new(crate::catalog::CatalogCache::new(self.catalog_limit))
                 } else {
@@ -1279,10 +1291,32 @@ impl Core {
                     let mut state = self.state.lock().unwrap();
                     debug_assert_eq!(state.epoch + 1, next_epoch);
                     state.epoch = next_epoch;
-                    state.history_bytes += history.bytes;
-                    state.history.push_back(history);
                     self.published.store(Some(next_published));
-                    state.trim(self.history_limit);
+                    if state.writers.is_empty() || self.history_limit == 0 {
+                        state.history.clear();
+                        state.history_bytes = 0;
+                        state.floor = next_epoch;
+                    } else {
+                        let history = if accepted_indices.len() == 1 {
+                            let only = &group[accepted_indices[0]].overlay;
+                            History::from_sorted_keys_iter(
+                                next_epoch,
+                                only.key_bytes,
+                                only.changes.len(),
+                                only.changes.keys().map(Vec::as_slice),
+                            )
+                        } else {
+                            History::from_sorted_keys_iter(
+                                next_epoch,
+                                written_bytes,
+                                written.len(),
+                                written.iter().copied(),
+                            )
+                        };
+                        state.history_bytes += history.bytes;
+                        state.history.push_back(history);
+                        state.trim(self.history_limit);
+                    }
                     if state.committing {
                         let mut next_leader = None;
                         while let Some(mut req) = state.pending.pop_front() {
@@ -1421,13 +1455,8 @@ impl Core {
             };
             match self.db.write_and_snapshot(options, single_batch) {
                 Ok(snapshot) => {
-                    let history = History::from_sorted_keys_iter(
-                        next_ep,
-                        only.key_bytes,
-                        only.changes.len(),
-                        only.changes.keys().map(Vec::as_slice),
-                    );
-                    self.cache.publish(next_ep, history.iter());
+                    self.cache
+                        .publish(next_ep, only.changes.keys().map(Vec::as_slice));
                     cur_schema = req_next_schema;
                     if req_schema_mutated {
                         cur_catalog =
@@ -1446,10 +1475,22 @@ impl Core {
                         let mut state = self.state.lock().unwrap();
                         debug_assert_eq!(state.epoch + 1, next_ep);
                         state.epoch = next_ep;
-                        state.history_bytes += history.bytes;
-                        state.history.push_back(history);
                         self.published.store(Some(next_published));
-                        state.trim(self.history_limit);
+                        if state.writers.is_empty() || self.history_limit == 0 {
+                            state.history.clear();
+                            state.history_bytes = 0;
+                            state.floor = next_ep;
+                        } else {
+                            let history = History::from_sorted_keys_iter(
+                                next_ep,
+                                only.key_bytes,
+                                only.changes.len(),
+                                only.changes.keys().map(Vec::as_slice),
+                            );
+                            state.history_bytes += history.bytes;
+                            state.history.push_back(history);
+                            state.trim(self.history_limit);
+                        }
                     }
                     Self::finish_reply(reply, direct_result, Ok(()));
                 }
@@ -1770,34 +1811,37 @@ impl Store {
     }
 
     fn verify_meta(snapshot: &ArcSnapshot) -> Result<u64> {
-        let meta = |name| {
+        let eq_meta = |name: &[u8], expected: &[u8]| -> Result<bool> {
+            let k = key_bytes(PhysicalTable::Meta, name);
             snapshot
-                .get(&key(PhysicalTable::Meta, name))
+                .with_value(&k, |val| val == Some(expected))
                 .map_err(storage_error)
         };
-        if meta(layout::MARKER_KEY)?.as_deref() != Some(layout::MARKER) {
+        let u64_meta = |name: &[u8]| -> Result<Option<u64>> {
+            let k = key_bytes(PhysicalTable::Meta, name);
+            snapshot
+                .with_value(&k, |val| {
+                    val.and_then(|v| v.try_into().ok()).map(u64::from_be_bytes)
+                })
+                .map_err(storage_error)
+        };
+        if !eq_meta(layout::MARKER_KEY, layout::MARKER)? {
             return Err(Error::new(
                 ErrorKind::InvalidDatabase,
                 "missing mqlite marker",
             ));
         }
-        if meta(layout::FORMAT_KEY)?.as_deref() != Some(&layout::FORMAT_VERSION.to_be_bytes())
-            || meta(layout::FEATURES_KEY)?.as_deref() != Some(&0_u64.to_be_bytes())
+        if !eq_meta(layout::FORMAT_KEY, &layout::FORMAT_VERSION.to_be_bytes())?
+            || !eq_meta(layout::FEATURES_KEY, &0_u64.to_be_bytes())?
         {
             return Err(Error::new(
                 ErrorKind::UnsupportedFormat,
                 "unsupported logical format",
             ));
         }
-        let schema = meta(layout::CATALOG_VERSION)?
-            .and_then(|v| v.as_slice().try_into().ok())
-            .map(u64::from_be_bytes)
+        let schema = u64_meta(layout::CATALOG_VERSION)?
             .ok_or_else(|| Error::new(ErrorKind::Corrupt, "missing catalog version"))?;
-        if meta(layout::NEXT_OBJECT_ID)?
-            .and_then(|v| v.as_slice().try_into().ok())
-            .map(u64::from_be_bytes)
-            .is_none_or(|id| id == 0)
-        {
+        if u64_meta(layout::NEXT_OBJECT_ID)?.is_none_or(|id| id == 0) {
             return Err(Error::new(ErrorKind::Corrupt, "invalid object allocator"));
         }
         Ok(schema)
@@ -2132,13 +2176,7 @@ impl StorageTxn {
             PhysicalTable::Rows | PhysicalTable::Indexes | PhysicalTable::Unique
         );
         let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
-        if cacheable
-            && published
-                .cache
-                .probe_point(published.epoch, &native_key)
-                .0
-                .is_some()
-        {
+        if cacheable && published.cache.contains_point(published.epoch, &native_key) {
             return Ok(true);
         }
         let options = published
@@ -2643,21 +2681,21 @@ impl RangeCursor {
                     drop(overlay);
                     *native_ready = false;
                     let raw_key = native.key().unwrap();
+                    if raw_key.len() > 33 && raw_key.len() - 1 > budget {
+                        return Err(Error::new(
+                            ErrorKind::ResourceLimit,
+                            "scan item exceeds statement budget",
+                        ));
+                    }
                     if let Some(buf) = last_overlay.as_mut() {
                         buf.clear();
                         buf.extend_from_slice(raw_key);
                     } else {
                         *last_overlay = Some(raw_key.to_vec());
                     }
-                    let key_buf = super::codec::KeyBytes::from_slice(&raw_key[1..]);
-                    if key_buf.spilled() && key_buf.len() > budget {
-                        return Err(Error::new(
-                            ErrorKind::ResourceLimit,
-                            "scan item exceeds statement budget",
-                        ));
-                    }
+                    let key_suffix = &last_overlay.as_deref().unwrap()[1..];
                     let value = native.value().unwrap();
-                    return read(key_buf.as_slice(), value).map(Some);
+                    return read(key_suffix, value).map(Some);
                 }
             }
         }
@@ -3319,5 +3357,49 @@ mod tests {
         drop(snap2);
         store.close()?;
         Ok(())
+    }
+
+    #[test]
+    fn uncontested_commits_skip_history_allocation_while_contested_writers_retain_it() -> Result<()>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create_new(&dir.path().join("db"), &DatabaseOptions::default())?;
+        let core = store.opened.read().unwrap().as_ref().unwrap().core.clone();
+
+        // Uncontested commit: no concurrent active writer, so History is skipped.
+        let w1 = store.begin_write()?;
+        w1.put(PhysicalTable::Rows, b"k1", b"v1")?;
+        w1.commit()?;
+        {
+            let state = core.state.lock().unwrap();
+            assert!(state.history.is_empty());
+            assert_eq!(state.history_bytes, 0);
+            assert_eq!(state.floor, state.epoch);
+        }
+
+        // Contested commit: `older` is active while `w2` commits, so `w2` retains
+        // History and detects SSI write-read conflict when `older` tries to commit.
+        let older = store.begin_write()?;
+        assert!(older.with_value(PhysicalTable::Rows, b"k2", |v| Ok(v.is_none()))?);
+        older.put(PhysicalTable::Rows, b"k3", b"v3")?;
+
+        let w2 = store.begin_write()?;
+        w2.put(PhysicalTable::Rows, b"k2", b"v2")?;
+        w2.commit()?;
+        {
+            let state = core.state.lock().unwrap();
+            assert_eq!(state.history.len(), 1);
+            assert!(state.history_bytes > 0);
+        }
+        assert_eq!(
+            older.commit().unwrap_err().kind(),
+            ErrorKind::SerializationFailure
+        );
+        {
+            let state = core.state.lock().unwrap();
+            assert!(state.history.is_empty());
+            assert_eq!(state.history_bytes, 0);
+        }
+        store.close()
     }
 }

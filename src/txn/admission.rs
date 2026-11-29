@@ -305,7 +305,15 @@ impl Shared {
 
     #[inline]
     fn nanos(&self) -> u64 {
-        self.origin.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64 + 1
+        self.nanos_at(Instant::now())
+    }
+
+    #[inline]
+    fn nanos_at(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.origin)
+            .as_nanos()
+            .min(u64::MAX as u128 - 1) as u64
+            + 1
     }
 }
 
@@ -396,9 +404,9 @@ impl Permit {
     pub(super) fn finish_and_release_write(
         &mut self,
         result: &Result<()>,
-        commit: bool,
-        duration: Duration,
+        commit_started: Option<Instant>,
     ) {
+        let commit = commit_started.is_some();
         match self {
             Self::ConnectionWrite {
                 registration,
@@ -411,7 +419,10 @@ impl Permit {
                 if *released {
                     return;
                 }
-                let hold = granted.elapsed();
+                let now = Instant::now();
+                let hold = now.saturating_duration_since(*granted);
+                let duration = commit_started
+                    .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
                 let mut local = registration.activity.writer_stats.lock().unwrap();
                 registration
                     .activity
@@ -434,6 +445,10 @@ impl Permit {
                 if *released {
                     return;
                 }
+                let now = Instant::now();
+                let hold = now.saturating_duration_since(*granted);
+                let duration = commit_started
+                    .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
                 let mut state = admission.0.state.lock().unwrap();
                 if commit {
                     state.stats.writer_commit += duration;
@@ -453,7 +468,7 @@ impl Permit {
                     }
                 }
                 state.writers.remove(ticket);
-                state.stats.record_hold(granted.elapsed(), *ddl);
+                state.stats.record_hold(hold, *ddl);
                 *finished = true;
                 *released = true;
                 admission.0.changed.notify_all();
@@ -596,29 +611,22 @@ impl Admission {
         cancellation: Option<&CancellationToken>,
     ) -> Result<Permit> {
         debug_assert!(Arc::ptr_eq(&self.0, &connection.0.admission.0));
-        let start = Instant::now();
         self.0.check_admission()?;
+        let now = Instant::now();
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             let mut local = connection.0.activity.writer_stats.lock().unwrap();
             local.cancelled_writers += 1;
-            local.record_wait(start.elapsed(), Some(ErrorKind::Cancelled));
+            local.record_wait(Duration::ZERO, Some(ErrorKind::Cancelled));
             return Err(cancelled_error());
         }
-        if matches!(wait, WriteWait::Timeout(timeout) if !timeout.is_zero() && start.elapsed() >= timeout)
-        {
-            let mut local = connection.0.activity.writer_stats.lock().unwrap();
-            local.rejected_writers += 1;
-            local.record_wait(start.elapsed(), Some(ErrorKind::Busy));
-            return Err(busy(start));
-        }
-        let granted = Instant::now();
+        let nanos = self.0.nanos_at(now);
         {
             let mut local = connection.0.activity.writer_stats.lock().unwrap();
             if connection
                 .0
                 .activity
                 .write_started
-                .compare_exchange(0, self.0.nanos(), Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(0, nanos, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
                 return Err(Error::new(
@@ -627,11 +635,12 @@ impl Admission {
                 ));
             }
             local.admitted_writers += 1;
-            local.record_wait(granted.duration_since(start), None);
+            local.record_wait(Duration::ZERO, None);
         }
+        let _ = wait;
         Ok(Permit::ConnectionWrite {
             registration: connection.0.clone(),
-            granted,
+            granted: now,
             finished: false,
             released: false,
             started: false,

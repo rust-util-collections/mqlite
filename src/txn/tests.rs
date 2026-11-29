@@ -129,7 +129,7 @@ fn a_read_lease_keeps_lifecycle_registration_until_it_is_released() {
 
 #[test]
 fn pre_wal_commit_rejections_preserve_writer_accounting_invariant() {
-    use std::time::Duration;
+    use std::time::Instant;
     let admission = Admission::default();
     let conn = admission.register_connection().unwrap();
 
@@ -140,8 +140,7 @@ fn pre_wal_commit_rejections_preserve_writer_accounting_invariant() {
     cw.started();
     cw.finish_and_release_write(
         &Err(crate::Error::new(ErrorKind::ResourceLimit, "batch limit")),
-        true,
-        Duration::from_micros(5),
+        Some(Instant::now()),
     );
     drop(cw);
 
@@ -153,8 +152,7 @@ fn pre_wal_commit_rejections_preserve_writer_accounting_invariant() {
             ErrorKind::ResourceLimit,
             "same-key limit",
         )),
-        true,
-        Duration::from_micros(5),
+        Some(Instant::now()),
     );
     drop(w1);
 
@@ -162,8 +160,7 @@ fn pre_wal_commit_rejections_preserve_writer_accounting_invariant() {
     w2.started();
     w2.finish_and_release_write(
         &Err(crate::Error::new(ErrorKind::CommitUnknown, "uncertain")),
-        true,
-        Duration::from_micros(5),
+        Some(Instant::now()),
     );
     drop(w2);
 

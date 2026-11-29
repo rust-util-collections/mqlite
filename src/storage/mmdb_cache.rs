@@ -275,6 +275,31 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         Some(slot.value.clone())
     }
 
+    fn contains_hashed<Q: Hash + Eq + ?Sized>(
+        &self,
+        key: &Q,
+        hash: u64,
+        valid: impl FnOnce() -> bool,
+    ) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        let Ok(shard) = self.shard_by_hash(hash).read() else {
+            return false;
+        };
+        if !valid() {
+            return false;
+        }
+        let Some(&idx) = shard.index.get(key) else {
+            return false;
+        };
+        let slot = &shard.slots[idx];
+        if !slot.referenced.load(Ordering::Relaxed) {
+            slot.referenced.store(true, Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Probe `key` under a single read lock, returning `Ok(value)` on hit or
     /// `Err(has_free_room)` on miss so callers can admit immediately while the
     /// shard has spare budget and engage 2-hit filtering only under eviction.
@@ -393,10 +418,14 @@ impl RangeKey {
     pub(super) fn raw_prefix(&self) -> &[u8] {
         let lower = &self.storage.lower;
         let upper = &self.storage.upper;
-        let length = if super::codec::prefix_successor(lower).as_deref() == Some(upper.as_slice()) {
+        let common = lower.iter().zip(upper).take_while(|(a, b)| a == b).count();
+        let length = if upper.len() == common + 1
+            && lower.get(common).and_then(|b| b.checked_add(1)) == upper.get(common).copied()
+            && lower[common + 1..].iter().all(|&b| b == 0xff)
+        {
             lower.len()
         } else {
-            lower.iter().zip(upper).take_while(|(a, b)| a == b).count()
+            common
         };
         // The native interval includes the physical table byte; the visitor
         // and encoded index key do not. Every in-range key shares this prefix.
@@ -620,6 +649,15 @@ impl ReadCache {
             )
     }
 
+    pub(super) fn contains_point(&self, epoch: u64, key: &[u8]) -> bool {
+        if !self.current(epoch) {
+            return false;
+        }
+        let hash = self.points.hash_key(key);
+        self.points
+            .contains_hashed(key, hash, || self.current(epoch))
+    }
+
     pub(super) fn probe_point(&self, epoch: u64, key: &[u8]) -> (Option<CachedValue>, bool) {
         if !self.current(epoch) {
             return (None, false);
@@ -687,18 +725,13 @@ impl ReadCache {
         {
             return None;
         }
-        // When `lower` and `upper` stay inside a single 8-byte `index_id`, key
+        // When `[lower, upper)` stays inside a single 8-byte `index_id`, key
         // the cached range by that index stripe's generation so writes to other
         // tables or non-indexed columns preserve warm index ranges.
         let index_epoch = if lower.len() >= 9
-            && upper.len() >= 9
-            && lower[..9] == upper[..9]
             && let Some(stripe) = index_stripe_from_native_key(&lower)
-        {
-            self.index_epochs[stripe].load(Ordering::Acquire)
-        } else if lower.len() == 9
-            && super::codec::prefix_successor(&lower).as_deref() == Some(upper.as_slice())
-            && let Some(stripe) = index_stripe_from_native_key(&lower)
+            && super::codec::prefix_successor(&lower[..9])
+                .is_none_or(|succ| upper.as_slice() <= succ.as_slice())
         {
             self.index_epochs[stripe].load(Ordering::Acquire)
         } else {
@@ -1024,5 +1057,40 @@ mod tests {
                 shard.slots.iter().map(|slot| slot.charge).sum()
             );
         }
+    }
+
+    #[test]
+    fn contains_point_and_single_sided_index_ranges_preserve_cache_invariants() {
+        let cache = ReadCache::new(1024 * 1024);
+        assert!(!cache.contains_point(0, b"\x02missing"));
+        cache.insert_point(0, b"\x02present", b"row");
+        assert!(cache.contains_point(0, b"\x02present"));
+
+        // Single-sided `>` / `>=` index scan (`lower.len() > 9`, `upper` = index successor)
+        // must bind to `index_epochs` so commits to unrelated tables keep it warm.
+        let mut lo = super::super::codec::KeyBytes::from_slice(&[PhysicalTable::Indexes as u8]);
+        lo.extend_from_slice(&9u64.to_be_bytes());
+        lo.extend_from_slice(&[0x80, 0, 0, 10]);
+        let hi = super::super::codec::prefix_successor(&lo[..9]).unwrap();
+        let rk0 = cache
+            .range_key(0, lo.clone(), hi.clone(), false, 8)
+            .unwrap();
+        let mut packed = PackedRange::new(rk0.raw_prefix());
+        let mut entry = Vec::from(&9u64.to_be_bytes()[..]);
+        entry.extend_from_slice(&[0x80, 0, 0, 11, 0x80, 0, 0, 1]);
+        assert!(packed.push(&entry, b""));
+        cache.insert_range(rk0, packed);
+
+        // Unrelated table commit advances epoch to 1 without invalidating index 9's range.
+        cache.publish(1, std::iter::once(b"\x02other".as_slice()));
+        let rk1 = cache
+            .range_key(1, lo.clone(), hi.clone(), false, 8)
+            .unwrap();
+        assert!(cache.range(&rk1).is_some());
+
+        // Mutating index 9 invalidates the single-sided range.
+        cache.publish(2, std::iter::once(lo.as_slice()));
+        let rk2 = cache.range_key(2, lo, hi, false, 8).unwrap();
+        assert!(cache.range(&rk2).is_none());
     }
 }
