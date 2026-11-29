@@ -1,4 +1,4 @@
-//! SQL transaction acceptance cases, enabled when the M1 SQL path exists.
+//! SQL transaction visibility, rollback and commit behavior.
 
 use mqlite::{Database, Mode, ValueRef};
 
