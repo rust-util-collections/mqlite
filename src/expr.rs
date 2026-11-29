@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 use crate::types::SqlType;
-use crate::{Error, ErrorKind, Params, Result, Value};
+use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Expr {
@@ -104,6 +104,27 @@ impl Expr {
         }
     }
 
+    /// Inspect existing values in place for COUNT(expr) and IS NULL. Computed
+    /// expressions still run so that their errors and NULL propagation survive.
+    pub(crate) fn eval_is_null(
+        &self,
+        row: &[Value],
+        params: Params<'_>,
+        aggregates: &[Value],
+    ) -> Result<bool> {
+        let direct = match &self.kind {
+            ExprKind::Literal(value) => Some(ValueRef::from(value)),
+            ExprKind::Parameter(index) => params.get(*index).copied(),
+            ExprKind::Column(index) => row.get(*index).map(ValueRef::from),
+            ExprKind::Aggregate(index) => aggregates.get(*index).map(ValueRef::from),
+            _ => None,
+        };
+        match direct {
+            Some(value) => Ok(value == ValueRef::Null),
+            None => Ok(self.eval(row, params, aggregates)? == Value::Null),
+        }
+    }
+
     pub(crate) fn eval(
         &self,
         row: &[Value],
@@ -139,12 +160,12 @@ impl Expr {
                 binary(*op, left, right.eval(row, params, aggregates)?)
             }
             ExprKind::Is(op, negated, child) => {
-                let value = child.eval(row, params, aggregates)?;
+                let truth = || child.eval(row, params, aggregates)?.truth();
                 let yes = match op {
-                    Is::Null => value == Value::Null,
-                    Is::True => value.truth()? == Some(true),
-                    Is::False => value.truth()? == Some(false),
-                    Is::Unknown => value.truth()?.is_none(),
+                    Is::Null => child.eval_is_null(row, params, aggregates)?,
+                    Is::True => truth()? == Some(true),
+                    Is::False => truth()? == Some(false),
+                    Is::Unknown => truth()?.is_none(),
                 };
                 Ok(Value::Boolean(yes != *negated))
             }

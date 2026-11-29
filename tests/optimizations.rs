@@ -585,6 +585,37 @@ fn hash_join_handles_cross_width_ints_nulls_predicates_errors_and_budget_fallbac
 }
 
 #[test]
+fn null_checks_preserve_parameters_computed_errors_and_aggregate_results() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
+    let mut conn = db.connect()?;
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, p TEXT)", &[])?;
+    conn.execute("INSERT INTO t VALUES (0, 'value'), (1, NULL)", &[])?;
+    let sql = "SELECT COUNT(p), COUNT($1), COUNT(p IS NULL), SUM(id) IS NULL FROM t";
+    for (param, expected) in [(ValueRef::Bytea(b"x"), 2), (ValueRef::Null, 0)] {
+        assert_eq!(
+            collect_rows(&mut conn, sql, &[param])?,
+            [vec![
+                Value::BigInt(1),
+                Value::BigInt(expected),
+                Value::BigInt(2),
+                Value::Boolean(false)
+            ]]
+        );
+    }
+    for sql in [
+        "SELECT COUNT(10 / id) FROM t",
+        "SELECT (10 / id) IS NULL FROM t",
+    ] {
+        assert_eq!(
+            collect_rows(&mut conn, sql, &[]).unwrap_err().kind(),
+            ErrorKind::DivisionByZero
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn null_hash_join_probes_skip_the_inner_scan() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
