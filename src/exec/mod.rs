@@ -388,10 +388,11 @@ impl Cursor {
                 width,
                 next,
             } => {
+                debug_assert!(*width > 0);
                 let remaining = values.len().saturating_sub(*next);
                 if remaining == 0 {
                     Ok(None)
-                } else if *width > 0 && remaining > *width {
+                } else if remaining > *width {
                     Err(cardinality_error())
                 } else if *next == 0 {
                     Ok(Some(OwnedRow::from_vec(std::mem::take(values))))

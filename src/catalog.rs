@@ -207,7 +207,7 @@ impl CatalogCache {
         self.inner.read().ok()?.by_id.get(&id).cloned()
     }
 
-    fn insert(&self, table: Arc<Table>) {
+    fn insert_verified(&self, table: Arc<Table>) {
         if let Ok(mut guard) = self.inner.write()
             && (guard.by_id.len() < MAX_CACHED_TABLES || guard.by_id.contains_key(&table.id))
         {
@@ -257,7 +257,7 @@ impl<'txn> CatalogView<'txn> {
             return Err(corrupt("table name and descriptor do not agree"));
         }
         if let Some(cache) = self.txn.catalog_cache() {
-            cache.insert(table.clone());
+            cache.insert_verified(table.clone());
         }
         Ok(Some(table))
     }
@@ -271,7 +271,7 @@ impl<'txn> CatalogView<'txn> {
         })
     }
 
-    pub(crate) fn by_id(&self, id: u64) -> Result<Arc<Table>> {
+    fn by_id(&self, id: u64) -> Result<Arc<Table>> {
         if let Some(cache) = self.txn.catalog_cache()
             && let Some(table) = cache.get_id(id)
         {
@@ -285,11 +285,7 @@ impl<'txn> CatalogView<'txn> {
         if table.id != id {
             return Err(corrupt("table ID and descriptor do not agree"));
         }
-        let table = Arc::new(table);
-        if let Some(cache) = self.txn.catalog_cache() {
-            cache.insert(table.clone());
-        }
-        Ok(table)
+        Ok(Arc::new(table))
     }
 
     pub(crate) fn tables(&self) -> Result<Vec<Arc<Table>>> {

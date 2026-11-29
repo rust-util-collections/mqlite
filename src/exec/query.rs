@@ -1257,7 +1257,8 @@ pub(super) fn short_range(
     let max_bytes = limit
         .saturating_mul(width)
         .saturating_mul(size_of::<Value>());
-    if limit > 256
+    if width == 0
+        || limit > 256
         || max_bytes > txn.statement_limit() / 2
         || select.projection.iter().any(|expr| {
             matches!(

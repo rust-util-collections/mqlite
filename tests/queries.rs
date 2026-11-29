@@ -68,7 +68,7 @@ fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqlite
             .query_optional("SELECT id FROM t", &[])
             .unwrap_err()
             .kind(),
-        ErrorKind::Cardinality
+        mqlite::ErrorKind::Cardinality
     );
     assert_eq!(db.stats().active_readers, 0);
 
@@ -815,5 +815,38 @@ fn finite_sort_matches_full_order_and_checks_discarded_projections() -> mqlite::
         .query_optional("SELECT n,id,n FROM t WHERE id=1", &[])?
         .unwrap();
     assert_eq!(row.values(), &[Value::Null, Value::Integer(1), Value::Null]);
+    Ok(())
+}
+
+#[test]
+fn zero_column_select_preserves_row_count_and_cardinality_checks() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("zero_col"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("INSERT INTO t VALUES (1), (2)", &[])?;
+
+    assert_eq!(
+        all(&mut c, "SELECT FROM t LIMIT 2", &[])?,
+        vec![vec![], vec![]]
+    );
+    assert_eq!(
+        all(&mut c, "SELECT FROM t ORDER BY id LIMIT 2", &[])?,
+        vec![vec![], vec![]]
+    );
+    assert_eq!(
+        c.query_optional("SELECT FROM t LIMIT 2", &[])
+            .unwrap_err()
+            .kind(),
+        mqlite::ErrorKind::Cardinality
+    );
+    let one = c
+        .query_optional("SELECT FROM t WHERE id >= 1 LIMIT 1", &[])?
+        .expect("one empty row");
+    assert!(one.values().is_empty());
+    assert!(
+        c.query_optional("SELECT FROM t WHERE id > 99 LIMIT 2", &[])?
+            .is_none()
+    );
     Ok(())
 }
