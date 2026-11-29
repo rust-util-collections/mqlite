@@ -532,6 +532,19 @@ impl InputRows {
                     probing,
                 } => {
                     let spec = hash_joins[depth].as_ref().expect("hash join spec");
+                    // An equality join cannot match a NULL key component. Wait for
+                    // a viable outer row before opening the inner scan or building
+                    // its hash table, including after a budget fallback.
+                    if !*probing
+                        && fallback_scan.is_none()
+                        && spec
+                            .outer_cols
+                            .iter()
+                            .any(|&column| self.row[column] == Value::Null)
+                    {
+                        self.depth -= 1;
+                        continue;
+                    }
                     if !*fallback && table.is_none() {
                         // Lazily build the inner hash table on first probe. Account for
                         // the live outer row and any existing hash tables so the build
@@ -562,19 +575,21 @@ impl InputRows {
                                     continue;
                                 };
                                 let inner_row = std::mem::take(&mut self.scratch);
+                                let bucket = map.entry(key);
                                 let entry_cost = row_size(&inner_row)?
                                     .saturating_add(size_of::<Vec<Value>>())
-                                    .saturating_add(if map.contains_key(&key) {
-                                        0
-                                    } else {
-                                        join_key_size(&key).saturating_add(64)
+                                    .saturating_add(match &bucket {
+                                        std::collections::hash_map::Entry::Occupied(_) => 0,
+                                        std::collections::hash_map::Entry::Vacant(entry) => {
+                                            join_key_size(entry.key()).saturating_add(64)
+                                        }
                                     });
                                 used = used.saturating_add(entry_cost);
                                 if used > level_cap {
                                     exceeded = true;
                                     break;
                                 }
-                                map.entry(key).or_default().push(inner_row);
+                                bucket.or_default().push(inner_row);
                             }
                             drop(build_scan);
                             if exceeded {

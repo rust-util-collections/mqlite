@@ -585,6 +585,32 @@ fn hash_join_handles_cross_width_ints_nulls_predicates_errors_and_budget_fallbac
 }
 
 #[test]
+fn null_hash_join_probes_skip_the_inner_scan() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
+    let mut conn = db.connect()?;
+    conn.execute("CREATE TABLE l (id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+    conn.execute("CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+    conn.execute("INSERT INTO l VALUES (1, NULL), (2, NULL)", &[])?;
+    conn.execute("INSERT INTO r VALUES (1, 7), (2, 7), (3, NULL)", &[])?;
+    let sql = "SELECT l.id, r.id FROM l JOIN r ON l.k = r.k ORDER BY l.id, r.id";
+    assert!(collect_rows(&mut conn, sql, &[])?.is_empty());
+    let stats = conn.last_statement_stats();
+    assert_eq!((stats.row_scans, stats.row_visits), (1, 2));
+    conn.execute("INSERT INTO l VALUES (3, 7), (4, NULL)", &[])?;
+    assert_eq!(
+        collect_rows(&mut conn, sql, &[])?,
+        [
+            vec![Value::Integer(3), Value::Integer(1)],
+            vec![Value::Integer(3), Value::Integer(2)],
+        ]
+    );
+    let stats = conn.last_statement_stats();
+    assert_eq!((stats.row_scans, stats.row_visits), (2, 7));
+    Ok(())
+}
+
+#[test]
 fn batched_uncovered_index_scan_preserves_order_and_zero_overfetch_under_limit() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
