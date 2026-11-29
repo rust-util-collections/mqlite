@@ -830,8 +830,6 @@ fn filtered_index_row(
     let limit = txn.statement_limit();
     stats.index_visits += 1;
     super::budget(key.len().saturating_add(value.len()), limit)?;
-    // Clear non-index fields from any prior base row before charging index scratch.
-    row.fill(Value::Null);
     let primary = decode_index_entry_masked(table, index, key, value, &ColumnMask::all(), row)?;
     super::budget(super::row_size(row)?, limit)?;
     if !super::query::matches_predicate(select, row, params)? {
@@ -980,7 +978,10 @@ pub(super) fn visit_range(
                         if filtered_index_row(
                             txn, select, access, mask, params, key, value, stats, &mut row,
                         )? {
-                            Ok(!matches!(visit(&row)?, VisitStep::Stop))
+                            let cont = !matches!(visit(&row)?, VisitStep::Stop);
+                            // Clear base-row payloads before the next index-only residual probe.
+                            row.fill(Value::Null);
+                            Ok(cont)
                         } else {
                             Ok(true)
                         }

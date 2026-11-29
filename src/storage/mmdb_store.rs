@@ -2377,7 +2377,7 @@ impl StorageTxn {
         reverse: bool,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let fill_cache = !matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+        let fill_cache = table != PhysicalTable::Unique;
         self.visit_with_policy(table, bounds, reverse, fill_cache, visit)
     }
 
@@ -2592,7 +2592,7 @@ impl RangeCursor {
         let state = if interval.lower >= interval.upper {
             ScanState::Empty
         } else {
-            let fill_cache = !matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+            let fill_cache = table != PhysicalTable::Unique;
             match txn {
                 StorageTxn::Read(published) => {
                     ScanState::Read(published.iter_range(&interval, fill_cache)?)

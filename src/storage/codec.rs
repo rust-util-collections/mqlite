@@ -475,6 +475,19 @@ pub(crate) fn encode_row_with_layout(values: &[Value], layout: &RowLayout) -> Re
     Ok(out)
 }
 
+#[inline]
+fn is_valid_sql_text(text: &[u8]) -> bool {
+    let (chunks, tail) = text.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        if ((w | w.wrapping_sub(0x0101_0101_0101_0101)) & 0x8080_8080_8080_8080) != 0 {
+            let rem = &text[idx * 8..];
+            return !rem.contains(&0) && std::str::from_utf8(rem).is_ok();
+        }
+    }
+    !tail.contains(&0) && std::str::from_utf8(tail).is_ok()
+}
+
 /// Validate canonical v2 row framing, null padding, booleans, and UTF-8 payloads.
 pub(crate) fn validate_row_bytes(bytes: &[u8], layout: &RowLayout) -> Result<()> {
     if bytes.len() < layout.payload_base {
@@ -531,11 +544,10 @@ pub(crate) fn validate_row_bytes(bytes: &[u8], layout: &RowLayout) -> Result<()>
                     if payload_end > bytes.len() {
                         return Err(corrupt());
                     }
-                    if slot.ty == SqlType::Text {
-                        let text = &bytes[layout.payload_base + prev_end..payload_end];
-                        if text.contains(&0) || std::str::from_utf8(text).is_err() {
-                            return Err(corrupt());
-                        }
+                    if slot.ty == SqlType::Text
+                        && !is_valid_sql_text(&bytes[layout.payload_base + prev_end..payload_end])
+                    {
+                        return Err(corrupt());
                     }
                     prev_end = end;
                 }
