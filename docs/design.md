@@ -12,7 +12,7 @@ The target workload combines primary-key lookups, short index scans and small tr
 |---|---|
 | Synchronous Rust API | Each connection executes one statement at a time. Other threads can use their own connections to the same database. |
 | SQL frontend and logical format | The SQL layer owns binding, planning, constraints and savepoints. MMDB supplies snapshots, ordered keys and atomic writes. |
-| MMDB companion engine | Each database occupies a directory. Optimistic writers overlap and validate reads and writes before a fused `WalSync` batch and snapshot capture. Conflicts return `SerializationFailure`. |
+| MMDB storage engine | Each database occupies a directory managed by published MMDB 6.0.7. Optimistic writers overlap and validate reads and writes before a fused `WalSync` batch and snapshot capture. Conflicts return `SerializationFailure`. |
 
 The [storage decision](decisions/0001-storage-engine.md) describes the SQL/storage boundary.
 

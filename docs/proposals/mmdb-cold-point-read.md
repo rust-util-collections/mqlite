@@ -1,6 +1,6 @@
 # MMDB scalar SST reads
 
-A SQL primary-key lookup can reach MMDB after a logical row-cache miss. A native cache miss first locates the data block through the SST index. MMDB PR #4 performs block validation and target selection in one ordered walk. It must continue validating through the end of the block, even after finding a visible key. The snapshot sequence, point deletions and covering range deletions still determine the result. [MMDB PR #4](https://github.com/rust-util-collections/mmdb/pull/4) · [SQL adapter](../../src/storage/mmdb_store.rs)
+A SQL primary-key lookup can reach MMDB after a logical row-cache miss. A native cache miss first locates the data block through the SST index. Published MMDB 6.0.7 ([MMDB PR #4](https://github.com/rust-util-collections/mmdb/pull/4)) performs block validation and target selection in one ordered walk. It must continue validating through the end of the block, even after finding a visible key. The snapshot sequence, point deletions and covering range deletions still determine the result. [SQL adapter](../../src/storage/mmdb_store.rs)
 
 | Read path | Proposal and verified scope |
 |---|---|

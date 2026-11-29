@@ -154,8 +154,8 @@ fn unique_lookup_uses_read_cache_and_invalidates_on_commit() -> Result<()> {
     )?;
 
     // Covered unique lookup (`SELECT id FROM users WHERE email = ...`) touches ONLY
-    // PhysicalTable::Unique (zero base-row gets). After two observations the Unique
-    // guard enters ReadCache and strictly increases `logical_cache_bytes`.
+    // PhysicalTable::Indexes (zero base-row gets). After two observations the unique
+    // entry enters ReadCache and strictly increases `logical_cache_bytes`.
     let bytes_before = db.storage_stats()?.logical_cache_bytes;
     for _ in 0..3 {
         assert_eq!(
@@ -171,7 +171,7 @@ fn unique_lookup_uses_read_cache_and_invalidates_on_commit() -> Result<()> {
     let bytes_after_unique = db.storage_stats()?.logical_cache_bytes;
     assert!(
         bytes_after_unique > bytes_before,
-        "covered unique lookup must admit Unique guard into ReadCache (before={bytes_before}, after={bytes_after_unique})"
+        "covered unique lookup must admit unique entry into ReadCache (before={bytes_before}, after={bytes_after_unique})"
     );
     // Uncovered unique lookup also admits and reads the base row.
     for _ in 0..3 {

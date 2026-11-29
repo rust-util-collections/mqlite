@@ -1,4 +1,4 @@
-//! Stable definitions of the five persistent key-space prefixes.
+//! Persistent key-space prefixes (four active v2 spaces plus the retired v1 unique space).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]

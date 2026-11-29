@@ -182,7 +182,7 @@ def report(directory, status):
              f"- Physical RAM {h['total']/GIB:.2f} GiB, available at start {h['available']/GIB:.2f} GiB. "
              f"Per-engine configured budget {h['budget']:,} bytes ({h['budget']/GIB:.2f} GiB). "
              f"SQLite and Turso received a cache request of {max(1, h['budget']//1024//scenario['connections']):,} KiB per worker connection.",
-             f"- mqlite with published MMDB 6.0.5, SQLite {env.get('sqlite','unknown')}, Turso {env.get('turso','unknown')}. "
+             f"- mqlite with published MMDB 6.0.7, SQLite {env.get('sqlite','unknown')}, Turso {env.get('turso','unknown')}. "
              "mqlite uses WalSync. SQLite and Turso use WAL with FULL synchronization.",
              "", "## Measurements", "",
              "| Engine | Window | Successful / issued | Requests/s | p99 (µs) | Average logical CPUs | Live PSS (GiB) | Peak RSS (GiB) | Late / failed / omitted / unknown |",

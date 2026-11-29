@@ -8,5 +8,5 @@
 | How should throughput and p99 be compared with SQLite and Turso? | [Performance comparison](reference/performance-acceptance.md) · [Benchmark guide](../benchmarks/README.md) |
 | What has been verified? | [Verification and measured results](research/README.md) |
 | Which SQL and MMDB costs did the joint review confirm? | [Review findings](proposals/sql-mmdb-review.md) · [Execution and storage proposal](proposals/execution-structures.md) |
-| What native change would help explain slow durable commits? | [MMDB durable write report proposal](proposals/mmdb-durable-write-report.md) |
+| What native telemetry explains slow durable commits? | [MMDB durable write groups](proposals/mmdb-durable-write-report.md) |
 | How are changes reviewed and maintained? | [Contributor guide](../AGENTS.md) · [Audit registry](audit.md) |
