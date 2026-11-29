@@ -1,6 +1,6 @@
 # SQL execution and the MMDB storage boundary
 
-This review follows a statement from its physical plan through MMDB reads, writes and publication. It covers mqlite PR #1 at `3c7efec` with published MMDB 6.0.5. The companion review covers the proposed native engine changes. [MMDB PR #4](https://github.com/rust-util-collections/mmdb/pull/4)
+This review follows a statement from its physical plan through MMDB reads, writes and publication. It covers mqlite PR #1 at `3c7efec` with published MMDB 6.0.5. The companion review covers the proposed native engine changes. [Native implementation and regression results](https://github.com/rust-util-collections/mmdb/blob/perf/cold-read-and-multicore-scaling/docs/proposals/mqlite-point-reads-and-replay.md)
 
 ## SQL execution
 
@@ -16,12 +16,23 @@ This review follows a statement from its physical plan through MMDB reads, write
 
 | Finding | Implemented change | Evidence |
 |---|---|---|
-| MQ-0105 · Medium · Commit validation scanned keys of unrelated writers while holding the coordinator lock. It also traversed history older than the writer's snapshot. | Probe accepted writes using the transaction's sorted dependencies and stop history traversal at its snapshot epoch. | With an 8,192-key accepted writer, the next disjoint one-edit writer with a schema dependency went from 8,192 key visits to two B-tree lookups. Range endpoints, absent keys and write conflicts remain covered. [Coordinator](../../src/storage/mmdb_store.rs) |
+| MQ-0105 · Medium · Commit validation scanned keys of unrelated writers while holding the coordinator lock. It also traversed history older than the writer's snapshot. | Probe the smaller key set, using exact membership and half-open range lookups against accepted writes. Stop history traversal at the snapshot epoch. | With an 8,192-key accepted writer, the next disjoint one-edit writer with a schema dependency went from 8,192 key visits to two B-tree lookups. Range endpoints, absent keys and write conflicts remain covered. [Coordinator](../../src/storage/mmdb_store.rs) |
 | MQ-0106 · Medium · Releasing an empty child savepoint recounted all undo images in surviving frames. | Maintain each frame's charge as images enter, move or leave it. | Releasing 64 empty children above 4,096 saved images formerly visited those images 262,144 times to recalculate their charges. The revised releases visit zero retained images. [Savepoints](../../src/txn/savepoint.rs) |
-| MQ-0107 · High · A SQL mutation exceeding MMDB's physical key or entry limit could reach grouped commit. Native rejection before WAL append could then fault admission and give accepted writers an uncertain outcome. | Validate the encoded physical key, including its key-space prefix, and entry size before staging an edit. Oversize edits return `ResourceLimit`. | Boundary tests cover the largest accepted length, the first rejected length and following work on the same database handle. [Adapter](../../src/storage/mmdb_store.rs) |
+| MQ-0107 · High · A SQL mutation exceeding MMDB's physical key or entry limit could reach grouped commit. Native rejection before WAL append could then fault admission and give accepted writers an uncertain outcome. | Validate the encoded physical key, including its key-space prefix, and entry size before staging an edit. Oversize edits return `ResourceLimit`. | Boundary tests cover the largest accepted length, the first rejected length and a later successful insert on the same database handle. [Adapter](../../src/storage/mmdb_store.rs) · [SQL regression](../../tests/resource_limits.rs) |
 
 ## Scope and limits
 
 The SQL review traced parsing, binding, access selection, row decoding, joins, aggregation, sorting, DML, catalog integrity, cursor ownership and the lifecycle of backup and logical transfer. The storage review traced snapshot reads, cache participation, optimistic conflicts, savepoint undo and commit publication. The Rust suites exercise index plans against equivalent scans, concurrent transactions and recovery on independent database directories. [Test guide](../../tests/README.md)
 
 The counts above describe SQL or storage operations on specific regression cases. End-to-end throughput and scheduled p99 for the combined changes require the project's separate serial comparison with unrestricted CPUs and one third of physical memory available to each engine. Raw measurements from earlier configurations do not establish that result.
+
+## Cross-repository verification
+
+The SQL code at `c8c018a` passed 129 Rust tests on Linux x86-64 in each build below. Each also passed the separate PostgreSQL 18.1 differential test and all-target Clippy with warnings treated as errors.
+
+| SQL build | MMDB implementation |
+|---|---|
+| Normal locked build | Published MMDB 6.0.5 |
+| Combined PR build | [Native revision 28bda80](https://github.com/rust-util-collections/mmdb/commit/28bda80e9aa807f3929b3edab2a4842a9e30dd74), selected through a Cargo path override in a separate checkout. The repository lockfile continues to select the published crate. |
+
+The whole-tree inventory included the SQL library, tests, fixture, benchmark package, contributor workflows and research material. The benchmark package passed its 12 Rust tests and two Python report tests. Historical benchmark data were inventoried as archival evidence. Independent source reviews by Claude Code and OpenCode identified repeated coordinator and savepoint work. PostgreSQL differential and targeted executor tests checked SQL semantics, including a fallible predicate and NULL join keys. Grok Build timed out on the review packet.
