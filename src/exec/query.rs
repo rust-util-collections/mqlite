@@ -89,13 +89,26 @@ impl QueryStream {
                     continue;
                 }
                 output.clear();
+                let base_live = row_size(row)?.saturating_add(params_bytes);
+                budget(base_live, cap)?;
+                let mut output_bytes = 0usize;
                 for expression in &statement.projection {
-                    output.push(expression.eval(row, params, &[])?);
+                    let value = expression.eval(row, params, &[])?;
+                    output_bytes =
+                        output_bytes
+                            .checked_add(value.owned_size())
+                            .ok_or_else(|| {
+                                Error::new(ErrorKind::ResourceLimit, "row memory size overflow")
+                            })?;
+                    budget(base_live.saturating_add(output_bytes), cap)?;
+                    output.push(value);
                 }
-                let live = row_size(output)?
-                    .saturating_add(params_bytes)
-                    .saturating_add(self.input.total_hash_bytes());
-                budget(live, cap)?;
+                budget(
+                    base_live
+                        .saturating_add(output_bytes)
+                        .saturating_add(self.input.total_hash_bytes()),
+                    cap,
+                )?;
                 self.produced += 1;
                 return Ok(true);
             }
@@ -301,14 +314,14 @@ fn with_params<T>(owned: &[Value], run: impl FnOnce(Params<'_>) -> T) -> T {
 pub(super) fn single_point(
     select: &Select,
     access: &Access,
-    mask: ColumnMask,
+    mask: &ColumnMask,
     txn: &TxnView,
     params: Params<'_>,
     offset: usize,
     limit: Option<usize>,
     stats: &mut StatementStats,
 ) -> Result<Option<Vec<Value>>> {
-    if offset != 0 || limit == Some(0) {
+    if limit == Some(0) {
         return Ok(None);
     }
     let table = &select.sources[0].table;
@@ -329,6 +342,12 @@ pub(super) fn single_point(
         return Ok(None);
     }
     budget(row_size(&row)?, txn.statement_limit())?;
+    for term in &select.order {
+        let _ = term.expr.eval(&row, params, &[])?;
+    }
+    if offset != 0 {
+        return Ok(None);
+    }
     let mut output = Vec::with_capacity(select.projection.len());
     if select.projection.iter().enumerate().all(|(i, expr)| {
         matches!(expr.kind, crate::expr::ExprKind::Column(column)
@@ -341,12 +360,22 @@ pub(super) fn single_point(
             };
             output.push(std::mem::replace(&mut row[column], Value::Null));
         }
+        budget(row_size(&output)?, txn.statement_limit())?;
     } else {
+        let row_bytes = row_size(&row)?;
+        let mut output_bytes = 0usize;
         for expr in &select.projection {
-            output.push(expr.eval(&row, params, &[])?);
+            let value = expr.eval(&row, params, &[])?;
+            output_bytes = output_bytes
+                .checked_add(value.owned_size())
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            budget(
+                row_bytes.saturating_add(output_bytes),
+                txn.statement_limit(),
+            )?;
+            output.push(value);
         }
     }
-    budget(row_size(&output)?, txn.statement_limit())?;
     Ok(Some(output))
 }
 
@@ -485,7 +514,7 @@ impl InputRows {
                 txn,
                 select,
                 access,
-                source_masks[0],
+                &source_masks[0],
                 params,
                 stats,
                 remaining,
@@ -524,7 +553,7 @@ impl InputRows {
             let depth = self.depth;
             let source = &select.sources[depth];
             let access = &access[depth];
-            let mask = source_masks[depth];
+            let mask = &source_masks[depth];
             self.row.truncate(source.offset);
             let outer_live = row_size(&self.row)?;
             let other_hash = self.total_hash_bytes();
@@ -1243,7 +1272,7 @@ fn group_cost(key: &[Value], group: &Group) -> Result<usize> {
 pub(super) fn short_range(
     select: &Select,
     access: &Access,
-    mask: ColumnMask,
+    mask: &ColumnMask,
     txn: &TxnView,
     params: Params<'_>,
     mut offset: usize,

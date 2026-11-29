@@ -151,7 +151,7 @@ pub(crate) fn query(plan: PlanHandle, params: Params<'_>, txn: &mut TxnView) -> 
                 let row = query::single_point(
                     statement,
                     &access[0],
-                    source_masks[0],
+                    &source_masks[0],
                     txn,
                     params,
                     offset,
@@ -168,7 +168,7 @@ pub(crate) fn query(plan: PlanHandle, params: Params<'_>, txn: &mut TxnView) -> 
                 if let Some(rows) = query::short_range(
                     statement,
                     &access[0],
-                    source_masks[0],
+                    &source_masks[0],
                     txn,
                     params,
                     offset,
@@ -229,8 +229,7 @@ fn encoded_point(
 ) -> Result<Cursor> {
     let (offset, limit) = limits;
     let mut stats = StatementStats::default();
-    let bytes = if offset == 0
-        && limit != Some(0)
+    let bytes = if limit != Some(0)
         && let Some(key) = access.point_key(table, &[], params)?
     {
         stats.row_gets = 1;
@@ -259,9 +258,14 @@ fn encoded_point(
             if !trusted {
                 bytes.mark_validated_for(table.id);
             }
-            Ok((bytes, fields))
+            Ok(if offset == 0 {
+                Some((bytes, fields))
+            } else {
+                None
+            })
         })
-        .transpose()?;
+        .transpose()?
+        .flatten();
     Ok(Cursor {
         state: CursorState::Encoded {
             value,
@@ -374,9 +378,23 @@ impl Cursor {
             CursorState::Encoded { value, emitted } => {
                 let row = if !*emitted {
                     *emitted = true;
-                    value.as_ref().map(|(bytes, fields)| {
-                        RowRef::from_encoded(bytes.as_slice(), fields).to_owned()
-                    })
+                    if let Some((bytes, fields)) = value.as_ref() {
+                        let prospective =
+                            fields.as_slice().iter().try_fold(0usize, |total, field| {
+                                total.checked_add(field.owned_size()).ok_or_else(|| {
+                                    Error::new(ErrorKind::ResourceLimit, "row memory size overflow")
+                                })
+                            })?;
+                        if let Some(view) = txn {
+                            budget(
+                                bytes.as_slice().len().saturating_add(prospective),
+                                view.statement_limit(),
+                            )?;
+                        }
+                        Some(RowRef::from_encoded(bytes.as_slice(), fields).to_owned())
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };

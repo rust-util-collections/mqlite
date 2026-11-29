@@ -290,7 +290,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mmdb"
 version = "6.0.5"
-source = "git+https://github.com/rust-util-collections/mmdb.git?branch=perf%2Fcold-read-and-multicore-scaling#c2e801fcbd08b95dad516146db1b601d3d17e4a2"
+source = "git+https://github.com/rust-util-collections/mmdb.git?branch=perf%2Fcold-read-and-multicore-scaling#6271675cd9d6c2ed980155eb4d3146167de326e5"
 dependencies = [
  "arc-swap",
  "crc32fast",

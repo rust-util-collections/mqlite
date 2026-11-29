@@ -318,3 +318,192 @@ fn backup_publication_race_and_parent_sync_failure_preserve_complete_copies()
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn foreign_mmdb_directory_with_wal_is_rejected_without_mutating_files() -> crate::Result<()> {
+    use crate::{Database, DatabaseOptions, ErrorKind};
+    use std::collections::BTreeMap;
+
+    fn snapshot_dir(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.metadata().unwrap().is_file() {
+                files.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+        }
+        files
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let foreign = dir.path().join("foreign_mmdb");
+    let mut native_opts = mmdb::DbOptions::default();
+    native_opts.create_if_missing = true;
+    native_opts.prefix_len = 2;
+    let native = mmdb::DB::open(native_opts, &foreign).unwrap();
+    let mut batch1 = mmdb::WriteBatch::new();
+    batch1.put(b"ab_sst", b"v1");
+    native
+        .write_with_options(
+            &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            batch1,
+        )
+        .unwrap();
+    native.flush().unwrap();
+    let mut batch2 = mmdb::WriteBatch::new();
+    batch2.put(b"ab_wal", b"v2");
+    native
+        .write_with_options(
+            &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            batch2,
+        )
+        .unwrap();
+    native.close().unwrap();
+
+    let before = snapshot_dir(&foreign);
+    assert!(before.keys().any(|name| name.ends_with(".wal")));
+    assert_eq!(
+        Database::open(&foreign, DatabaseOptions::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidDatabase
+    );
+    let after = snapshot_dir(&foreign);
+    assert_eq!(
+        before, after,
+        "rejected open on foreign MMDB directory must not spill WAL, edit MANIFEST, or touch files"
+    );
+    Ok(())
+}
+
+#[test]
+fn corrupt_null_unique_payload_and_nul_text_bytes_fail_closed() -> crate::Result<()> {
+    use crate::{Database, DatabaseOptions, ErrorKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("corrupt_v2");
+    let db = Database::create_new(&path, DatabaseOptions::default())?;
+    let mut conn = db.connect()?;
+    conn.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, s TEXT NOT NULL)",
+        &[],
+    )?;
+    conn.execute("INSERT INTO items VALUES (1, NULL, 'abc')", &[])?;
+    drop(conn);
+    db.close()?;
+
+    // Corrupt 1 (MQ-0114): find the NULL unique index entry in `Indexes` (whose
+    // value is empty `[]`) and attach a spurious 1-byte payload. Index-only
+    // scan `SELECT id FROM items WHERE u IS NULL` must reject it as `Corrupt`.
+    let mut corrupt_idx_key = None;
+    {
+        let native = mmdb::DB::open(
+            mmdb::DbOptions::default()
+                .with_create_if_missing(false)
+                .with_adopt_manifest_geometry(true),
+            &path,
+        )
+        .unwrap();
+        let mut iter = native
+            .iter_with_prefix(
+                &[layout::PhysicalTable::Indexes as u8],
+                &mmdb::ReadOptions::default(),
+            )
+            .unwrap();
+        iter.seek_to_first();
+        while iter.valid() {
+            let k = iter.key().unwrap().to_vec();
+            let v = iter.value().unwrap().to_vec();
+            if v.is_empty() {
+                corrupt_idx_key = Some(k);
+                break;
+            }
+            iter.next();
+        }
+        drop(iter);
+        let idx_key = corrupt_idx_key.clone().expect("NULL unique index entry");
+        let mut batch = mmdb::WriteBatch::new();
+        batch.put(&idx_key, &[0xFF]);
+        native
+            .write_with_options(
+                &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                batch,
+            )
+            .unwrap();
+        native.close().unwrap();
+    }
+    {
+        let db = Database::open(&path, DatabaseOptions::default())?;
+        let mut conn = db.connect()?;
+        assert_eq!(
+            conn.query("SELECT id FROM items WHERE u IS NULL", &[])
+                .and_then(|mut rows| {
+                    while rows.next()?.is_some() {}
+                    Ok(())
+                })
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        drop(conn);
+        db.close()?;
+    }
+
+    // Repair index entry, then Corrupt 2 (MQ-0115): replace `'abc'` in the base
+    // row with `b"a\0c"`. Even projecting only `id` must reject the row as
+    // `Corrupt` on every lookup and never stamp `validated_table`.
+    {
+        let native = mmdb::DB::open(
+            mmdb::DbOptions::default()
+                .with_create_if_missing(false)
+                .with_adopt_manifest_geometry(true),
+            &path,
+        )
+        .unwrap();
+        let mut batch = mmdb::WriteBatch::new();
+        batch.put(corrupt_idx_key.as_ref().unwrap(), &[]);
+        let mut iter = native
+            .iter_with_prefix(
+                &[layout::PhysicalTable::Rows as u8],
+                &mmdb::ReadOptions::default(),
+            )
+            .unwrap();
+        iter.seek_to_first();
+        let row_key = iter.key().unwrap().to_vec();
+        let mut row_val = iter.value().unwrap().to_vec();
+        drop(iter);
+        let pos = row_val
+            .windows(3)
+            .position(|w| w == b"abc")
+            .expect("text payload in row");
+        row_val[pos + 1] = 0;
+        batch.put(&row_key, &row_val);
+        native
+            .write_with_options(
+                &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                batch,
+            )
+            .unwrap();
+        native.close().unwrap();
+    }
+    for query in [
+        "SELECT id FROM items WHERE id = 1",
+        "SELECT s FROM items WHERE id = 1",
+    ] {
+        let db = Database::open(&path, DatabaseOptions::default())?;
+        let mut conn = db.connect()?;
+        let err = conn.query_optional(query, &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "query: {query}");
+        assert!(err.requires_reopen());
+        assert_eq!(
+            conn.query_optional(query, &[]).unwrap_err().kind(),
+            ErrorKind::Storage
+        );
+        drop(conn);
+        db.close()?;
+    }
+    Ok(())
+}

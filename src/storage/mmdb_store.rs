@@ -137,25 +137,6 @@ impl Published {
         if let Some(bytes) = cached {
             return Ok(Some(PinnedBytes::Cached(bytes)));
         }
-        if cacheable && admit {
-            let options = self
-                .snapshot
-                .read_options()
-                .with_fill_cache(fill_block_cache)
-                .with_fill_index_cache(true);
-            return self
-                .db
-                .with_value(&options, &native_key, |value| {
-                    value.map(|bytes| {
-                        let cached = self
-                            .cache
-                            .insert_point(self.epoch, &native_key, bytes)
-                            .unwrap_or_else(|| CachedValue::new(bytes));
-                        PinnedBytes::Cached(cached)
-                    })
-                })
-                .map_err(storage_error);
-        }
         let options = self
             .snapshot
             .read_options()
@@ -165,7 +146,18 @@ impl Published {
             .db
             .get_pinned_with_options(&options, &native_key)
             .map_err(storage_error)?;
-        Ok(value.map(PinnedBytes::Native))
+        Ok(value.map(|pin| {
+            if cacheable
+                && admit
+                && let Some(cached) = self
+                    .cache
+                    .insert_point(self.epoch, &native_key, pin.as_ref())
+            {
+                PinnedBytes::Cached(cached)
+            } else {
+                PinnedBytes::Native(pin)
+            }
+        }))
     }
 
     pub(crate) fn get_many_pinned(
@@ -680,6 +672,7 @@ struct Core {
     faulted: Arc<AtomicBool>,
     panicked: AtomicBool,
     cache: Arc<ReadCache>,
+    catalog_limit: usize,
     limit: usize,
     history_limit: usize,
     #[cfg(test)]
@@ -1097,6 +1090,7 @@ impl Core {
             smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>::with_capacity(
                 accepted_indices.len(),
             );
+        let initial_schema = schema;
         let mut schema_mutated = false;
         for &index in &accepted_indices {
             let request = &mut group[index];
@@ -1187,7 +1181,7 @@ impl Core {
                 };
                 self.cache.publish(next_epoch, history.iter());
                 let next_catalog = if schema_mutated {
-                    Arc::new(crate::catalog::CatalogCache::default())
+                    Arc::new(crate::catalog::CatalogCache::new(self.catalog_limit))
                 } else {
                     prev_catalog
                 };
@@ -1245,6 +1239,32 @@ impl Core {
                     }
                 }
             }
+            Err(error) if error.kind() == mmdb::ErrorKind::InvalidArgument => {
+                // MMDB returns `InvalidArgument` exclusively before sequence
+                // assignment and WAL append (per-key run metadata limit,
+                // range-stripe limit, or sequence exhaustion). Keep the
+                // database handle healthy and isolate multi-writer groups.
+                if accepted_indices.len() == 1 {
+                    self.state.lock().unwrap().trim(self.history_limit);
+                    for reply in accepted {
+                        Self::finish_reply(
+                            reply,
+                            &mut direct_result,
+                            Err(Error::caused_by(ErrorKind::ResourceLimit, error.clone())),
+                        );
+                    }
+                } else {
+                    self.commit_accepted_individually(
+                        group,
+                        &accepted_indices,
+                        accepted,
+                        initial_schema,
+                        prev_catalog,
+                        &options,
+                        &mut direct_result,
+                    );
+                }
+            }
             Err(error) => {
                 self.faulted.store(true, Ordering::Release);
                 for reply in accepted {
@@ -1257,6 +1277,130 @@ impl Core {
             }
         }
         direct_result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_accepted_individually(
+        &self,
+        group: &[Request],
+        accepted_indices: &[usize],
+        accepted: smallvec::SmallVec<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>,
+        initial_schema: u64,
+        initial_catalog: Arc<crate::catalog::CatalogCache>,
+        options: &WriteOptions,
+        direct_result: &mut Option<Result<()>>,
+    ) {
+        let mut cur_schema = initial_schema;
+        let mut cur_catalog = initial_catalog;
+        let mut iter = accepted_indices.iter().copied().zip(accepted);
+        while let Some((index, reply)) = iter.next() {
+            let only = &group[index].overlay;
+            let mut single_batch = WriteBatch::with_capacity(only.batch_byte_estimate());
+            let mut req_schema_mutated = false;
+            let mut req_next_schema = cur_schema;
+            for (key, value) in &only.changes {
+                if let Some(value) = value {
+                    single_batch.put(key, value);
+                } else {
+                    single_batch.delete(key);
+                }
+                if key.first().copied() == Some(PhysicalTable::Catalog as u8) {
+                    req_schema_mutated = true;
+                }
+                if is_schema_version_key(key) {
+                    req_schema_mutated = true;
+                    if let Some(number) = value
+                        .as_ref()
+                        .and_then(|bytes| bytes.as_slice().try_into().ok())
+                        .map(u64::from_be_bytes)
+                    {
+                        req_next_schema = number;
+                    }
+                }
+            }
+            let next_ep = {
+                let mut state = self.state.lock().unwrap();
+                if state.epoch == u64::MAX {
+                    state.trim(self.history_limit);
+                    None
+                } else {
+                    Some(state.epoch + 1)
+                }
+            };
+            let Some(next_ep) = next_ep else {
+                Self::finish_reply(
+                    reply,
+                    direct_result,
+                    Err(Error::new(
+                        ErrorKind::ResourceLimit,
+                        "MMDB commit epoch exhausted",
+                    )),
+                );
+                continue;
+            };
+            match self.db.write_and_snapshot(options, single_batch) {
+                Ok(snapshot) => {
+                    let history = History::from_sorted_keys_iter(
+                        next_ep,
+                        only.key_bytes,
+                        only.changes.len(),
+                        only.changes.keys().map(Vec::as_slice),
+                    );
+                    self.cache.publish(next_ep, history.iter());
+                    cur_schema = req_next_schema;
+                    if req_schema_mutated {
+                        cur_catalog =
+                            Arc::new(crate::catalog::CatalogCache::new(self.catalog_limit));
+                    }
+                    let next_published = Arc::new(Published {
+                        epoch: next_ep,
+                        schema: cur_schema,
+                        snapshot,
+                        db: self.db.clone(),
+                        faulted: self.faulted.clone(),
+                        cache: self.cache.clone(),
+                        catalog: cur_catalog.clone(),
+                    });
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        debug_assert_eq!(state.epoch + 1, next_ep);
+                        state.epoch = next_ep;
+                        state.history_bytes += history.bytes;
+                        state.history.push_back(history);
+                        self.published.store(Some(next_published));
+                        state.trim(self.history_limit);
+                    }
+                    Self::finish_reply(reply, direct_result, Ok(()));
+                }
+                Err(single_err) if single_err.kind() == mmdb::ErrorKind::InvalidArgument => {
+                    self.state.lock().unwrap().trim(self.history_limit);
+                    Self::finish_reply(
+                        reply,
+                        direct_result,
+                        Err(Error::caused_by(ErrorKind::ResourceLimit, single_err)),
+                    );
+                }
+                Err(single_err) => {
+                    self.faulted.store(true, Ordering::Release);
+                    Self::finish_reply(
+                        reply,
+                        direct_result,
+                        Err(Error::caused_by(ErrorKind::CommitUnknown, single_err)),
+                    );
+                    for (_, rem_reply) in iter {
+                        Self::finish_reply(
+                            rem_reply,
+                            direct_result,
+                            Err(Error::new(
+                                ErrorKind::Storage,
+                                "MMDB commit coordinator stopped before native write",
+                            )),
+                        );
+                    }
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -1427,10 +1571,13 @@ impl Store {
         let mut native = DbOptions::default();
         native.create_if_missing = create;
         native.error_if_exists = create;
-        native.adopt_manifest_geometry = !create;
+        native.adopt_manifest_geometry = false;
         native.write_buffer_size = (options.cache_size / 16).clamp(1024 * 1024, 64 * 1024 * 1024);
         native.max_immutable_memtables = 2;
-        native.block_cache_capacity = (options.cache_size / 4).max(1024 * 1024) as u64;
+        // `BlockCachePool` gives `block_cache_capacity` to segmented shards and
+        // an equal capacity to the oversized-block overflow store; sizing each
+        // tier at `cache_size / 8` caps their combined native budget at `cache_size / 4`.
+        native.block_cache_capacity = (options.cache_size / 8).max(512 * 1024) as u64;
         native.target_file_size_base = (native.write_buffer_size as u64)
             .saturating_mul(2)
             .max(4 * 1024 * 1024);
@@ -1512,6 +1659,7 @@ impl Store {
         core: Arc<ArcSwapOption<Core>>,
         published: Arc<ArcSwapOption<Published>>,
     ) -> Result<Opened> {
+        let native = Self::options(options, false)?;
         registration.verify(path)?;
         if !path.join("CURRENT").is_file() {
             return Err(Error::new(
@@ -1519,20 +1667,22 @@ impl Store {
                 "missing MMDB database marker",
             ));
         }
-        let db = DB::open(Self::options(options, false)?, path).map_err(storage_error)?;
+        {
+            // Validate SQL ownership and format in read-only mode before
+            // writable recovery can spill WALs, edit MANIFEST, or delete files.
+            let mut preflight = DbOptions::default();
+            preflight.create_if_missing = false;
+            preflight.block_cache_capacity = 0;
+            let ro = DB::open_read_only_with_options(preflight, path).map_err(storage_error)?;
+            Self::verify_meta(&ro.arc_snapshot())?;
+        }
+        registration.verify(path)?;
+        let db = DB::open(native, path).map_err(storage_error)?;
         registration.verify(path)?;
         Self::start(db, options, registration, core, published)
     }
 
-    fn start(
-        db: DB,
-        options: &DatabaseOptions,
-        registration: Registration,
-        core_slot: Arc<ArcSwapOption<Core>>,
-        published: Arc<ArcSwapOption<Published>>,
-    ) -> Result<Opened> {
-        let db = Arc::new(db);
-        let snapshot = db.arc_snapshot();
+    fn verify_meta(snapshot: &ArcSnapshot) -> Result<u64> {
         let meta = |name| {
             snapshot
                 .get(&key(PhysicalTable::Meta, name))
@@ -1563,8 +1713,22 @@ impl Store {
         {
             return Err(Error::new(ErrorKind::Corrupt, "invalid object allocator"));
         }
+        Ok(schema)
+    }
+
+    fn start(
+        db: DB,
+        options: &DatabaseOptions,
+        registration: Registration,
+        core_slot: Arc<ArcSwapOption<Core>>,
+        published: Arc<ArcSwapOption<Published>>,
+    ) -> Result<Opened> {
+        let db = Arc::new(db);
+        let snapshot = db.arc_snapshot();
+        let schema = Self::verify_meta(&snapshot)?;
         let faulted = Arc::new(AtomicBool::new(false));
         let cache = Arc::new(ReadCache::new(options.cache_size));
+        let catalog_limit = (options.cache_size / 32).clamp(64 * 1024, 32 * 1024 * 1024);
         let initial = Arc::new(Published {
             epoch: 0,
             schema,
@@ -1572,7 +1736,7 @@ impl Store {
             db: db.clone(),
             faulted: faulted.clone(),
             cache: cache.clone(),
-            catalog: Arc::new(crate::catalog::CatalogCache::default()),
+            catalog: Arc::new(crate::catalog::CatalogCache::new(catalog_limit)),
         });
         let core = Arc::new(Core {
             db,
@@ -1582,6 +1746,7 @@ impl Store {
             faulted,
             panicked: AtomicBool::new(false),
             cache,
+            catalog_limit,
             limit: options.mmdb_transaction_memory_limit,
             history_limit: (options.cache_size / 16).clamp(1024 * 1024, 64 * 1024 * 1024),
             #[cfg(test)]
@@ -1611,6 +1776,11 @@ impl Store {
         let db = &core.db;
         let mem = db.memory_usage();
         let cache = db.block_cache_pool().usage();
+        let catalog_bytes = self
+            .published
+            .load()
+            .as_ref()
+            .map_or(0, |root| root.catalog.charged_bytes());
         let property = |name| {
             db.get_property(name)
                 .and_then(|value| value.parse::<u64>().ok())
@@ -1620,7 +1790,7 @@ impl Store {
                 .segmented_weighted_bytes
                 .saturating_add(cache.overflow_weighted_bytes)
                 .saturating_add(mem.l0_pin_bytes),
-            logical_cache_bytes: core.cache.charged_bytes(),
+            logical_cache_bytes: core.cache.charged_bytes().saturating_add(catalog_bytes),
             memtable_bytes: (mem.active_memtable_bytes as u64)
                 .saturating_add(mem.immutable_memtable_bytes as u64),
             immutable_memtables: mem.immutable_memtable_count,
@@ -2326,7 +2496,12 @@ impl RangeCursor {
                         if take_stored {
                             *native_ready = false;
                         }
-                        *last_overlay = Some(staged_key.clone());
+                        if let Some(buf) = last_overlay.as_mut() {
+                            buf.clear();
+                            buf.extend_from_slice(staged_key);
+                        } else {
+                            *last_overlay = Some(staged_key.clone());
+                        }
                         if let Some(value) = staged_val {
                             return read(&staged_key[1..], value).map(Some);
                         }
@@ -2334,7 +2509,14 @@ impl RangeCursor {
                     }
                     drop(overlay);
                     *native_ready = false;
-                    let key_buf = super::codec::KeyBytes::from_slice(&native.key().unwrap()[1..]);
+                    let raw_key = native.key().unwrap();
+                    if let Some(buf) = last_overlay.as_mut() {
+                        buf.clear();
+                        buf.extend_from_slice(raw_key);
+                    } else {
+                        *last_overlay = Some(raw_key.to_vec());
+                    }
+                    let key_buf = super::codec::KeyBytes::from_slice(&raw_key[1..]);
                     if key_buf.spilled() && key_buf.len() > budget {
                         return Err(Error::new(
                             ErrorKind::ResourceLimit,
@@ -2833,6 +3015,175 @@ mod tests {
         );
         drop(rev);
         w_rev.rollback()?;
+
+        // Non-empty overlay from the start: emit staged `k1`, then native `k3`,
+        // then overwrite `k3` mid-scan. `last_overlay` must advance past `k3`
+        // on the native branch so `k3` is never yielded a second time.
+        let w_mix_fwd = store.begin_write()?;
+        w_mix_fwd.put(PhysicalTable::Rows, b"k1", b"staged_early")?;
+        let mut mix_fwd = RangeCursor::new(
+            &w_mix_fwd,
+            PhysicalTable::Rows,
+            crate::storage::codec::KeyBytes::from_slice(b"k0"),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            mix_fwd
+                .next(&w_mix_fwd, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
+                .unwrap(),
+            (b"k1".to_vec(), b"staged_early".to_vec())
+        );
+        assert_eq!(
+            mix_fwd
+                .next(&w_mix_fwd, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
+                .unwrap(),
+            (b"k3".to_vec(), b"base".to_vec())
+        );
+        w_mix_fwd.put(PhysicalTable::Rows, b"k3", b"updated_after_emit")?;
+        let mut mix_fwd_rest = Vec::new();
+        while let Some(item) =
+            mix_fwd.next(&w_mix_fwd, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
+        {
+            mix_fwd_rest.push(item);
+        }
+        assert_eq!(
+            mix_fwd_rest,
+            vec![
+                (b"k5".to_vec(), b"base".to_vec()),
+                (b"k9".to_vec(), b"base".to_vec()),
+            ]
+        );
+        drop(mix_fwd);
+        w_mix_fwd.rollback()?;
+
+        // Symmetric reverse case with pre-populated overlay (`k99` staged).
+        let w_mix_rev = store.begin_write()?;
+        w_mix_rev.put(PhysicalTable::Rows, b"k99", b"staged_late")?;
+        let mut mix_rev = RangeCursor::new(
+            &w_mix_rev,
+            PhysicalTable::Rows,
+            crate::storage::codec::KeyBytes::from_slice(b"k0"),
+            None,
+            true,
+        )?;
+        assert_eq!(
+            mix_rev
+                .next(&w_mix_rev, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
+                .unwrap(),
+            (b"k99".to_vec(), b"staged_late".to_vec())
+        );
+        assert_eq!(
+            mix_rev
+                .next(&w_mix_rev, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
+                .unwrap(),
+            (b"k9".to_vec(), b"base".to_vec())
+        );
+        w_mix_rev.put(PhysicalTable::Rows, b"k9", b"updated_after_emit")?;
+        let mut mix_rev_rest = Vec::new();
+        while let Some(item) =
+            mix_rev.next(&w_mix_rev, 64 * 1024, |k, v| Ok((k.to_vec(), v.to_vec())))?
+        {
+            mix_rev_rest.push(item);
+        }
+        assert_eq!(
+            mix_rev_rest,
+            vec![
+                (b"k5".to_vec(), b"base".to_vec()),
+                (b"k3".to_vec(), b"base".to_vec()),
+            ]
+        );
+        drop(mix_rev);
+        w_mix_rev.rollback()?;
+        store.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_wal_same_key_limit_returns_resource_limit_preserves_handle_and_commits_peer()
+    -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::create_new(&dir.path().join("db"), &DatabaseOptions::default())?;
+        let big_key = vec![b'k'; 5 * 1024 * 1024];
+
+        // Three insert/delete pairs on a 5 MiB key place ~30 MiB of same-key
+        // versions inside the 64 MiB active memtable without flushing.
+        for _ in 0..3 {
+            let ins = store.begin_write()?;
+            ins.put(PhysicalTable::Rows, &big_key, b"v")?;
+            ins.commit()?;
+            let del = store.begin_write()?;
+            del.delete(PhysicalTable::Rows, &big_key)?;
+            del.commit()?;
+        }
+
+        // The 7th version crosses MMDB's 32 MiB pre-WAL same-key metadata limit.
+        // MQLite must return `ResourceLimit` (never `CommitUnknown`) and keep the store healthy.
+        let rejected = store.begin_write()?;
+        rejected.put(PhysicalTable::Rows, &big_key, b"overflow")?;
+        assert_eq!(
+            rejected.commit().unwrap_err().kind(),
+            ErrorKind::ResourceLimit
+        );
+
+        let healthy = store.begin_write()?;
+        healthy.put(PhysicalTable::Rows, b"unrelated", b"ok")?;
+        healthy.commit()?;
+        let snap = store.begin_read()?;
+        assert!(snap.with_value(PhysicalTable::Rows, b"unrelated", |v| Ok(v == Some(b"ok")))?);
+        drop(snap);
+
+        // Multi-writer group: an offending request must fail with `ResourceLimit`
+        // while an independent peer in the same commit slice still commits cleanly.
+        let core = store.opened.read().unwrap().as_ref().unwrap().core.clone();
+        let bad_txn = store.begin_write()?;
+        bad_txn.put(PhysicalTable::Rows, &big_key, b"overflow_group")?;
+        let good_txn = store.begin_write()?;
+        good_txn.put(PhysicalTable::Rows, b"peer_key", b"peer_ok")?;
+
+        let StorageTxn::Write(bad_box) = bad_txn else {
+            unreachable!()
+        };
+        let StorageTxn::Write(good_box) = good_txn else {
+            unreachable!()
+        };
+        let (_, bad_ep) = bad_box.lease.take_for_commit();
+        let (_, good_ep) = good_box.lease.take_for_commit();
+        let (bad_tx, bad_rx) = mpsc::sync_channel(1);
+        let (good_tx, good_rx) = mpsc::sync_channel(1);
+        {
+            let mut state = core.state.lock().unwrap();
+            *state.writers.entry(bad_ep).or_insert(0) += 1;
+            *state.writers.entry(good_ep).or_insert(0) += 1;
+        }
+        core.commit_group(vec![
+            Request {
+                epoch: bad_ep,
+                lease_epoch: Some(bad_ep),
+                dependencies: bad_box.dependencies.into_inner(),
+                overlay: bad_box.overlay.into_inner(),
+                reply: Some(bad_tx),
+            },
+            Request {
+                epoch: good_ep,
+                lease_epoch: Some(good_ep),
+                dependencies: good_box.dependencies.into_inner(),
+                overlay: good_box.overlay.into_inner(),
+                reply: Some(good_tx),
+            },
+        ]);
+        assert_eq!(
+            bad_rx.recv().unwrap().into_done().unwrap_err().kind(),
+            ErrorKind::ResourceLimit
+        );
+        good_rx.recv().unwrap().into_done()?;
+        assert!(!core.faulted.load(Ordering::Acquire));
+        let snap2 = store.begin_read()?;
+        assert!(snap2.with_value(PhysicalTable::Rows, b"peer_key", |v| Ok(
+            v == Some(b"peer_ok")
+        ))?);
+        assert!(snap2.with_value(PhysicalTable::Rows, &big_key, |v| Ok(v.is_none()))?);
+        drop(snap2);
         store.close()?;
         Ok(())
     }

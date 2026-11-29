@@ -32,7 +32,8 @@ The SQL and test files at `f45b256` are byte-for-byte identical to the previousl
 
 | SQL build | MMDB implementation |
 |---|---|
-| Normal locked build | Published MMDB 6.0.5 |
-| Combined PR build | [Native revision 28bda80](https://github.com/rust-util-collections/mmdb/commit/28bda80e9aa807f3929b3edab2a4842a9e30dd74), selected through a Cargo path override in a separate checkout. The repository lockfile continues to select the published crate. |
+| Historical locked build (`f45b256`) | Published MMDB 6.0.5 |
+| Historical combined PR build | [Native revision 28bda80](https://github.com/rust-util-collections/mmdb/commit/28bda80e9aa807f3929b3edab2a4842a9e30dd74), verified at that stage via a Cargo path override |
+| Current locked PR build | [Native revision 6271675](https://github.com/rust-util-collections/mmdb/commit/6271675cd9d6c2ed980155eb4d3146167de326e5) on `perf/cold-read-and-multicore-scaling`, locked directly in `Cargo.lock` and `benchmarks/Cargo.lock` |
 
 The unchanged benchmark package passed 12 Rust tests and two Python report tests. Independent source reviews by Claude Code and OpenCode corroborated the coordinator and savepoint findings. The PostgreSQL differential and executor regressions checked fallible predicates and NULL join keys.

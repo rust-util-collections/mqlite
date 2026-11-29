@@ -96,11 +96,20 @@ fn decode_index_entry_into<'a>(
         None
     };
     let pk = decode_index_into(table, index, key, primary, row)?;
-    if index.unique && primary.is_none() && !super::mutate::has_null(row, &index.columns) {
-        return Err(Error::new(
-            ErrorKind::Corrupt,
-            "non-null unique index entry missing primary payload",
-        ));
+    if index.unique {
+        let has_null = super::mutate::has_null(row, &index.columns);
+        if primary.is_none() && !has_null {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "non-null unique index entry missing primary payload",
+            ));
+        }
+        if primary.is_some() && has_null {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "null unique index entry has unexpected primary payload",
+            ));
+        }
     }
     Ok(pk)
 }
@@ -252,7 +261,15 @@ impl SourceScan {
     ) -> Result<Option<Vec<Value>>> {
         let mut row = Vec::new();
         Ok(self
-            .next_into(txn, table, access, ColumnMask::ALL, budget, stats, &mut row)?
+            .next_into(
+                txn,
+                table,
+                access,
+                &ColumnMask::all(),
+                budget,
+                stats,
+                &mut row,
+            )?
             .then_some(row))
     }
 
@@ -267,7 +284,7 @@ impl SourceScan {
         txn: &TxnView,
         select: &Select,
         access: &Access,
-        mask: ColumnMask,
+        mask: &ColumnMask,
         params: Params<'_>,
         stats: &mut StatementStats,
         remaining: Option<usize>,
@@ -376,7 +393,7 @@ impl SourceScan {
         txn: &TxnView,
         table: &Table,
         access: &Access,
-        mask: ColumnMask,
+        mask: &ColumnMask,
         budget: usize,
         stats: &mut StatementStats,
         row: &mut Vec<Value>,
@@ -572,7 +589,7 @@ fn get_row_into(
     txn: &TxnView,
     table: &Table,
     key: &[u8],
-    mask: ColumnMask,
+    mask: &ColumnMask,
     budget: usize,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
@@ -593,7 +610,7 @@ fn fetch_primary(
     txn: &TxnView,
     table: &Table,
     primary: &[u8],
-    mask: ColumnMask,
+    mask: &ColumnMask,
     budget: usize,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
@@ -613,7 +630,7 @@ fn filtered_index_row(
     txn: &TxnView,
     select: &Select,
     access: &Access,
-    mask: ColumnMask,
+    mask: &ColumnMask,
     params: Params<'_>,
     key: &[u8],
     value: &[u8],
@@ -654,7 +671,7 @@ pub(super) fn visit_range(
     txn: &TxnView,
     select: &Select,
     access: &Access,
-    mask: ColumnMask,
+    mask: &ColumnMask,
     params: Params<'_>,
     stats: &mut StatementStats,
     physical_limit: Option<usize>,

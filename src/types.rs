@@ -178,6 +178,14 @@ pub(crate) enum Field {
 }
 
 impl Field {
+    pub(crate) fn owned_size(self) -> usize {
+        std::mem::size_of::<Value>()
+            + match self {
+                Self::Text { len, .. } | Self::Bytea { len, .. } => len,
+                _ => 0,
+            }
+    }
+
     fn value(self, bytes: &[u8]) -> ValueRef<'_> {
         match self {
             Self::Null => ValueRef::Null,

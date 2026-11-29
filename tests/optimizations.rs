@@ -945,3 +945,193 @@ fn review_regressions_error_observability_offset_batches_and_budgets() -> Result
     utx.commit()?;
     Ok(())
 }
+
+#[test]
+fn codex_review_regressions_hold() -> mqlite::Result<()> {
+    // 1. MQ-0113: Point lookups evaluate residual WHERE and ORDER BY before OFFSET / return.
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("pt"), DatabaseOptions::default())?;
+    let mut conn = db.connect()?;
+    conn.execute(
+        "CREATE TABLE pt_err (id INTEGER PRIMARY KEY, d INTEGER)",
+        &[],
+    )?;
+    conn.execute("INSERT INTO pt_err VALUES (1, 0)", &[])?;
+    for sql in [
+        "SELECT id FROM pt_err WHERE id = 1 AND 1 / d > 0 OFFSET 1",
+        "SELECT id FROM pt_err WHERE id = 1 ORDER BY 1 / d",
+        "SELECT id FROM pt_err WHERE id = 1 ORDER BY 1 / d OFFSET 1",
+    ] {
+        let err = collect_rows(&mut conn, sql, &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DivisionByZero, "sql: {sql}");
+        assert_eq!(err.sqlstate(), Some("22012"), "sql: {sql}");
+        let err_opt = conn.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(err_opt.kind(), ErrorKind::DivisionByZero, "sql: {sql}");
+    }
+    drop(conn);
+    db.close()?;
+
+    // 2. MQ-0118: Cursor accounting charges simultaneously live input + output payloads.
+    let mut budget_opts = DatabaseOptions::default();
+    budget_opts.statement_memory_limit = 1024 * 1024;
+    let db_b = Database::create_new(&dir.path().join("budget"), budget_opts.clone())?;
+    let mut bc = db_b.connect()?;
+    bc.execute(
+        "CREATE TABLE big_row (id INTEGER PRIMARY KEY, payload BYTEA)",
+        &[],
+    )?;
+    let payload_600k = vec![0xABu8; 600 * 1024];
+    bc.execute(
+        "INSERT INTO big_row VALUES (1, $1)",
+        &[ValueRef::Bytea(&payload_600k)],
+    )?;
+    // Streaming projection (`ORDER BY id` forces `QueryStream` rather than `Encoded`):
+    // 600 KiB input row + 600 KiB projected output exceeds 1 MiB statement limit.
+    assert_eq!(
+        collect_rows(
+            &mut bc,
+            "SELECT payload || $1 FROM big_row ORDER BY id",
+            &[ValueRef::Bytea(&[])]
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::ResourceLimit
+    );
+    // Encoded `query_optional` projecting three 400+ KiB copies exceeds 1 MiB before cloning.
+    assert_eq!(
+        bc.query_optional(
+            "SELECT payload, payload, payload FROM big_row WHERE id = 1",
+            &[]
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::ResourceLimit
+    );
+    // Projecting only the integer ID fits comfortably within 1 MiB.
+    assert_eq!(
+        bc.query_optional("SELECT id FROM big_row WHERE id = 1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(1)]
+    );
+    drop(bc);
+    db_b.close()?;
+
+    // 3. MQ-0120: Referencing column 63 on a 65-column table does not alias column 64.
+    let wide_path = dir.path().join("wide65");
+    {
+        let db_w = Database::create_new(&wide_path, DatabaseOptions::default())?;
+        let mut wc = db_w.connect()?;
+        let mut cols: Vec<String> = (1..=63).map(|i| format!("c{i} INTEGER NOT NULL")).collect();
+        cols.push("c64 BYTEA NOT NULL".to_string());
+        wc.execute(
+            format!(
+                "CREATE TABLE wide65 (id INTEGER PRIMARY KEY, {})",
+                cols.join(", ")
+            )
+            .as_str(),
+            &[],
+        )?;
+        let vals: Vec<String> = (1..=63).map(|i| i.to_string()).collect();
+        let blob_64k = vec![0x5Au8; 64_000];
+        wc.execute(
+            format!("INSERT INTO wide65 VALUES (1, {}, $1)", vals.join(", ")).as_str(),
+            &[ValueRef::Bytea(&blob_64k)],
+        )?;
+        // Also verify BYTEA with embedded NUL round-trips cleanly (MQ-0115 preserve BYTEA NUL).
+        wc.execute(
+            format!("INSERT INTO wide65 VALUES (2, {}, $1)", vals.join(", ")).as_str(),
+            &[ValueRef::Bytea(b"x\0y")],
+        )?;
+        drop(wc);
+        db_w.close()?;
+    }
+    let mut wide_opts = DatabaseOptions::default();
+    wide_opts.statement_memory_limit = 65_536;
+    let db_w = Database::open(&wide_path, wide_opts)?;
+    let mut wc = db_w.connect()?;
+    assert_eq!(
+        collect_rows(&mut wc, "SELECT c63 FROM wide65 WHERE id = 1", &[])?,
+        vec![vec![Value::Integer(63)]]
+    );
+    assert_eq!(
+        collect_rows(
+            &mut wc,
+            "SELECT c63 FROM wide65 WHERE id >= 1 AND id <= 1",
+            &[]
+        )?,
+        vec![vec![Value::Integer(63)]]
+    );
+    // Selecting c64 (64,000 B + 2,080 B > 65,536 B) exceeds the 64 KiB budget,
+    // proving c63 succeeded only because bit 63 no longer aliases column 64.
+    assert_eq!(
+        collect_rows(
+            &mut wc,
+            "SELECT c64 FROM wide65 WHERE id >= 1 AND id <= 1",
+            &[]
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::ResourceLimit
+    );
+    drop(wc);
+    db_w.close()?;
+
+    // Under a 160 KiB budget, fixed-column `UPDATE ... SET c63 = c63 + 36` fits
+    // (64,260 B raw + 2,080 B row_vals + 64,260 B patched = 130,600 B <= 163,840 B)
+    // only because `c64` (another 64,000 B -> 194,600 B) is not decoded.
+    let mut wide_upd_opts = DatabaseOptions::default();
+    wide_upd_opts.statement_memory_limit = 160 * 1024;
+    let db_w = Database::open(&wide_path, wide_upd_opts)?;
+    let mut wc = db_w.connect()?;
+    wc.execute("UPDATE wide65 SET c63 = c63 + 36 WHERE id = 1", &[])?;
+    assert_eq!(
+        wc.query_optional("SELECT c63 FROM wide65 WHERE id = 1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(99)]
+    );
+    assert_eq!(
+        wc.query_optional("SELECT c64 FROM wide65 WHERE id = 2", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Bytea(b"x\0y".to_vec())]
+    );
+    drop(wc);
+    db_w.close()?;
+
+    // 4. MQ-0117: `CatalogCache` charges descriptor bytes into `logical_cache_bytes` and bounds retention.
+    let mut cat_opts = DatabaseOptions::default();
+    cat_opts.cache_size = 2 * 1024 * 1024; // CatalogCache limit = clamp(64 KiB, 64 KiB..32 MiB) = 64 KiB
+    let db_cat = Database::create_new(&dir.path().join("cat"), cat_opts)?;
+    let mut cc = db_cat.connect()?;
+    let big_default = "d".repeat(20 * 1024);
+    for i in 0..8 {
+        cc.execute(
+            format!(
+                "CREATE TABLE cat_{i} (id INTEGER PRIMARY KEY, s TEXT DEFAULT '{big_default}')"
+            )
+            .as_str(),
+            &[],
+        )?;
+    }
+    let baseline = db_cat.storage_stats()?.logical_cache_bytes;
+    for i in 0..8 {
+        assert!(
+            cc.query_optional(format!("SELECT id FROM cat_{i} WHERE id = 1").as_str(), &[],)?
+                .is_none()
+        );
+    }
+    let cat_delta = db_cat
+        .storage_stats()?
+        .logical_cache_bytes
+        .saturating_sub(baseline);
+    assert!(
+        cat_delta > 0 && cat_delta <= 64 * 1024,
+        "cat_delta={cat_delta}"
+    );
+    drop(cc);
+    db_cat.close()?;
+
+    Ok(())
+}

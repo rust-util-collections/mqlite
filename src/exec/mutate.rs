@@ -420,7 +420,7 @@ fn modify_fixed_point_in_place(
     result: &mut Mutation,
 ) -> Result<()> {
     let limit = txn.statement_limit();
-    let mut needed = ColumnMask::EMPTY;
+    let mut needed = ColumnMask::empty();
     for &(col, ref expr) in assignments {
         needed.add(col);
         expr.for_each_column(&mut |ref_col| needed.add(ref_col));
@@ -455,9 +455,7 @@ fn modify_fixed_point_in_place(
             }
         }
         let mut replacements = smallvec::SmallVec::<[(usize, Value); 4]>::new();
-        let mut bytes = raw
-            .len()
-            .saturating_add(row_vals.len() * size_of::<Value>());
+        let mut bytes = raw.len().saturating_add(super::row_size(&row_vals)?);
         budget(bytes, limit)?;
         for (col, expr) in assignments {
             let value = expr

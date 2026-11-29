@@ -295,6 +295,7 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
             };
             let point_projection = if single
                 && !grouped
+                && statement.order.is_empty()
                 && access[0].exact_predicate
                 && matches!(access[0].path, AccessPath::PrimaryPoint)
             {
@@ -315,7 +316,7 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                 None
             };
             let mut source_masks =
-                vec![crate::storage::codec::ColumnMask::EMPTY; statement.sources.len()];
+                vec![crate::storage::codec::ColumnMask::empty(); statement.sources.len()];
             {
                 let mut mark_global = |col: usize| {
                     if let Some((idx, src)) =

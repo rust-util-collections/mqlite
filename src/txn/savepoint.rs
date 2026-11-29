@@ -69,7 +69,7 @@ impl Frame {
             return Ok(());
         }
         let new_cap = (self.slots.len().saturating_mul(2))
-            .max(16)
+            .max(4)
             .max(next_len.saturating_mul(2).next_power_of_two());
         let mut new_slots = Vec::new();
         new_slots.try_reserve_exact(new_cap).map_err(memory_error)?;
@@ -89,7 +89,10 @@ impl Frame {
     fn insert(&mut self, image: BeforeImage) -> Result<()> {
         let next_len = self.entries.len() + 1;
         self.ensure_slot_capacity(next_len)?;
-        self.entries.try_reserve(1).map_err(memory_error)?;
+        if self.entries.len() == self.entries.capacity() {
+            let grow = self.entries.capacity().max(1);
+            self.entries.try_reserve_exact(grow).map_err(memory_error)?;
+        }
         let hash = self.hash_key(image.table, &image.key);
         let idx = self.entries.len();
         self.charge += image.charge;

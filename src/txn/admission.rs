@@ -418,12 +418,12 @@ impl Permit {
                 if *released {
                     return;
                 }
+                let hold = granted.elapsed();
+                let mut local = registration.activity.writer_stats.lock().unwrap();
                 registration
                     .activity
                     .write_started
                     .store(0, Ordering::Release);
-                let hold = granted.elapsed();
-                let mut local = registration.activity.writer_stats.lock().unwrap();
                 local.record_finish(result, commit, duration, *ddl);
                 local.record_hold(hold, *ddl);
                 *finished = true;
@@ -497,12 +497,12 @@ impl Drop for Permit {
                 if *released {
                     return;
                 }
+                let hold = granted.elapsed();
+                let mut local = registration.activity.writer_stats.lock().unwrap();
                 registration
                     .activity
                     .write_started
                     .store(0, Ordering::Release);
-                let hold = granted.elapsed();
-                let mut local = registration.activity.writer_stats.lock().unwrap();
                 local.record_hold(hold, *ddl);
                 if *started && !*finished {
                     local.rolled_back_writes += 1;
@@ -626,20 +626,20 @@ impl Admission {
             return Err(busy(start));
         }
         let granted = Instant::now();
-        if connection
-            .0
-            .activity
-            .write_started
-            .compare_exchange(0, self.0.nanos(), Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidState,
-                "connection already holds a write transaction",
-            ));
-        }
         {
             let mut local = connection.0.activity.writer_stats.lock().unwrap();
+            if connection
+                .0
+                .activity
+                .write_started
+                .compare_exchange(0, self.0.nanos(), Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "connection already holds a write transaction",
+                ));
+            }
             local.admitted_writers += 1;
             local.record_wait(granted.duration_since(start), None);
         }
@@ -821,6 +821,7 @@ impl Admission {
                     stats.oldest_read_connection = Some(*ticket);
                 }
             }
+            let local = activity.writer_stats.lock().unwrap();
             let write_start = activity.write_started.load(Ordering::Acquire);
             if write_start != 0 {
                 stats.active_writers += 1;
@@ -829,7 +830,6 @@ impl Admission {
                     stats.oldest_write_age = Some(age);
                 }
             }
-            let local = activity.writer_stats.lock().unwrap();
             local.merge_into(&mut stats);
         }
         stats.active_writer = stats.active_writers != 0;

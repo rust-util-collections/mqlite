@@ -3,12 +3,15 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Bound,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::expr::Expr;
+use crate::expr::{Expr, ExprKind};
 use crate::storage::{
     CATALOG_VERSION, FastBuildHasher, NEXT_OBJECT_ID, PhysicalTable, codec::prefix_successor,
 };
@@ -186,19 +189,112 @@ fn validate_table(table: &Table) -> Result<()> {
 }
 
 const MAX_CACHED_TABLES: usize = 4096;
+const DEFAULT_CATALOG_CACHE_LIMIT: usize = 8 * 1024 * 1024;
+const MAP_ENTRY_OVERHEAD: usize = 128;
 
-#[derive(Default)]
 pub(crate) struct CatalogCache {
+    limit: usize,
+    charged: AtomicU64,
     inner: RwLock<CatalogCacheInner>,
+}
+
+impl Default for CatalogCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_CATALOG_CACHE_LIMIT)
+    }
 }
 
 #[derive(Default)]
 struct CatalogCacheInner {
     by_name: HashMap<Box<str>, Arc<Table>, FastBuildHasher>,
     by_id: HashMap<u64, Arc<Table>, FastBuildHasher>,
+    bytes: usize,
+}
+
+fn expr_heap_bytes(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::Literal(val) => val.owned_size().saturating_sub(size_of::<crate::Value>()),
+        ExprKind::Unary(_, child) | ExprKind::Is(_, _, child) | ExprKind::Cast(child, _) => {
+            size_of::<Expr>().saturating_add(expr_heap_bytes(child))
+        }
+        ExprKind::Binary(_, left, right) => size_of::<Expr>()
+            .saturating_mul(2)
+            .saturating_add(expr_heap_bytes(left))
+            .saturating_add(expr_heap_bytes(right)),
+        ExprKind::Parameter(_) | ExprKind::Column(_) | ExprKind::Aggregate(_) => 0,
+    }
+}
+
+fn index_heap_bytes(index: &Index) -> usize {
+    index
+        .name
+        .capacity()
+        .saturating_add(index.columns.capacity().saturating_mul(size_of::<usize>()))
+}
+
+fn descriptor_charge(table: &Table) -> usize {
+    let mut bytes = size_of::<Table>()
+        .saturating_add(MAP_ENTRY_OVERHEAD)
+        .saturating_add(table.name.capacity())
+        .saturating_add(table.name.len())
+        .saturating_add(table.columns.capacity().saturating_mul(size_of::<Column>()))
+        .saturating_add(index_heap_bytes(&table.primary))
+        .saturating_add(table.indexes.capacity().saturating_mul(size_of::<Index>()))
+        .saturating_add(table.checks.capacity().saturating_mul(size_of::<Expr>()))
+        .saturating_add(
+            table
+                .foreign_keys
+                .capacity()
+                .saturating_mul(size_of::<ForeignKey>()),
+        )
+        .saturating_add(table.types.capacity().saturating_mul(size_of::<SqlType>()))
+        .saturating_add(
+            table
+                .columns
+                .len()
+                .saturating_mul(size_of::<usize>() + size_of::<(SqlType, bool)>()),
+        );
+    for col in &table.columns {
+        bytes = bytes.saturating_add(col.name.capacity());
+        if let Some(default) = &col.default {
+            bytes = bytes.saturating_add(expr_heap_bytes(default));
+        }
+    }
+    for index in &table.indexes {
+        bytes = bytes.saturating_add(index_heap_bytes(index));
+    }
+    for check in &table.checks {
+        bytes = bytes.saturating_add(expr_heap_bytes(check));
+    }
+    for fk in &table.foreign_keys {
+        bytes = bytes
+            .saturating_add(
+                fk.child_columns
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(
+                fk.parent_columns
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            );
+    }
+    bytes
 }
 
 impl CatalogCache {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            charged: AtomicU64::new(0),
+            inner: RwLock::new(CatalogCacheInner::default()),
+        }
+    }
+
+    pub(crate) fn charged_bytes(&self) -> u64 {
+        self.charged.load(Ordering::Acquire)
+    }
+
     fn get_name(&self, name: &str) -> Option<Arc<Table>> {
         self.inner.read().ok()?.by_name.get(name).cloned()
     }
@@ -208,14 +304,28 @@ impl CatalogCache {
     }
 
     fn insert_verified(&self, table: Arc<Table>) {
-        if let Ok(mut guard) = self.inner.write()
-            && (guard.by_id.len() < MAX_CACHED_TABLES || guard.by_id.contains_key(&table.id))
-        {
-            guard
-                .by_name
-                .insert(table.name.as_str().into(), table.clone());
-            guard.by_id.insert(table.id, table);
+        let charge = descriptor_charge(&table);
+        if charge > self.limit / 2 {
+            return;
         }
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        if guard.by_id.contains_key(&table.id) {
+            return;
+        }
+        if guard.by_id.len() >= MAX_CACHED_TABLES || guard.bytes.saturating_add(charge) > self.limit
+        {
+            guard.by_name.clear();
+            guard.by_id.clear();
+            guard.bytes = 0;
+        }
+        guard.bytes = guard.bytes.saturating_add(charge);
+        guard
+            .by_name
+            .insert(table.name.as_str().into(), table.clone());
+        guard.by_id.insert(table.id, table);
+        self.charged.store(guard.bytes as u64, Ordering::Release);
     }
 }
 

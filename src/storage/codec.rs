@@ -1,5 +1,7 @@
 //! Ordered SQL keys and compact v2 row layout for the MMDB key spaces.
 
+use smallvec::SmallVec;
+
 use crate::types::SqlType;
 use crate::{Error, ErrorKind, Result, Value, ValueRef};
 
@@ -130,6 +132,9 @@ pub(crate) fn read_non_null_key(data: &mut &[u8], ty: SqlType) -> Result<Value> 
                 }
             }
             if ty == Text {
+                if decoded.contains(&0) {
+                    return Err(corrupt());
+                }
                 Value::Text(String::from_utf8(decoded).map_err(|_| corrupt())?)
             } else {
                 Value::Bytea(decoded)
@@ -155,28 +160,55 @@ pub(crate) fn read_col_key(data: &mut &[u8], ty: SqlType, nullable: bool) -> Res
     }
 }
 
-/// Bitmask of referenced source columns. Bit 63 covers all columns `>= 63`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ColumnMask(u64);
+/// Exact bitmask of referenced source columns, inline on stack up to 64 columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ColumnMask {
+    all: bool,
+    words: SmallVec<[u64; 1]>,
+}
 
 impl Default for ColumnMask {
     fn default() -> Self {
-        Self::ALL
+        Self::all()
     }
 }
 
 impl ColumnMask {
-    pub(crate) const ALL: Self = Self(u64::MAX);
-    pub(crate) const EMPTY: Self = Self(0);
-
     #[inline]
-    pub(crate) fn add(&mut self, col: usize) {
-        self.0 |= 1u64 << col.min(63);
+    pub(crate) fn all() -> Self {
+        Self {
+            all: true,
+            words: SmallVec::new(),
+        }
     }
 
     #[inline]
-    pub(crate) fn contains(self, col: usize) -> bool {
-        (self.0 & (1u64 << col.min(63))) != 0
+    pub(crate) fn empty() -> Self {
+        Self {
+            all: false,
+            words: SmallVec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add(&mut self, col: usize) {
+        if self.all {
+            return;
+        }
+        let word = col / 64;
+        if word >= self.words.len() {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1u64 << (col % 64);
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, col: usize) -> bool {
+        self.all
+            || self
+                .words
+                .get(col / 64)
+                .is_some_and(|w| (w & (1u64 << (col % 64))) != 0)
     }
 }
 
@@ -429,8 +461,10 @@ pub(crate) fn validate_row_bytes(bytes: &[u8], layout: &RowLayout) -> Result<()>
                         return Err(corrupt());
                     }
                     if slot.ty == SqlType::Text {
-                        std::str::from_utf8(&bytes[layout.payload_base + prev_end..payload_end])
-                            .map_err(|_| corrupt())?;
+                        let text = &bytes[layout.payload_base + prev_end..payload_end];
+                        if text.contains(&0) || std::str::from_utf8(text).is_err() {
+                            return Err(corrupt());
+                        }
                     }
                     prev_end = end;
                 }
@@ -509,14 +543,14 @@ pub(crate) fn patch_fixed_col(bytes: &mut [u8], layout: &RowLayout, col: usize, 
 
 pub(crate) fn decode_row_with_layout(bytes: &[u8], layout: &RowLayout) -> Result<Vec<Value>> {
     let mut values = Vec::with_capacity(layout.slots.len());
-    decode_row_masked(bytes, layout, ColumnMask::ALL, false, &mut values)?;
+    decode_row_masked(bytes, layout, &ColumnMask::all(), false, &mut values)?;
     Ok(values)
 }
 
 pub(crate) fn decode_row_masked(
     bytes: &[u8],
     layout: &RowLayout,
-    mask: ColumnMask,
+    mask: &ColumnMask,
     trusted: bool,
     values: &mut Vec<Value>,
 ) -> Result<()> {
@@ -726,11 +760,11 @@ mod tests {
         let encoded = encode_row_with_layout(&row, &layout).unwrap();
         assert_eq!(decode_row_with_layout(&encoded, &layout).unwrap(), row);
 
-        let mut mask = ColumnMask::EMPTY;
+        let mut mask = ColumnMask::empty();
         mask.add(0);
         mask.add(3);
         let mut masked = Vec::new();
-        decode_row_masked(&encoded, &layout, mask, false, &mut masked).unwrap();
+        decode_row_masked(&encoded, &layout, &mask, false, &mut masked).unwrap();
         assert_eq!(
             masked,
             [
@@ -740,6 +774,26 @@ mod tests {
                 Value::Boolean(true),
                 Value::Null,
             ]
+        );
+
+        let mut wide_mask = ColumnMask::empty();
+        wide_mask.add(63);
+        assert!(wide_mask.contains(63));
+        assert!(!wide_mask.contains(64));
+
+        // Embedded NUL inside TEXT is rejected during row and key validation.
+        let mut nul_row = encoded.to_vec();
+        let abc_pos = nul_row.windows(3).position(|w| w == b"abc").unwrap();
+        nul_row[abc_pos + 1] = 0;
+        assert!(validate_row_bytes(&nul_row, &layout).is_err());
+        let mut nul_key = Vec::new();
+        push_key(&mut nul_key, &Value::Bytea(vec![b'a', 0, b'b']));
+        let mut slice = nul_key.as_slice();
+        assert!(read_key(&mut slice, SqlType::Text).is_err());
+        let mut slice = nul_key.as_slice();
+        assert_eq!(
+            read_key(&mut slice, SqlType::Bytea).unwrap(),
+            Value::Bytea(vec![b'a', 0, b'b'])
         );
 
         for prefix in 0..encoded.len() {
