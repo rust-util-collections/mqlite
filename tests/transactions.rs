@@ -334,8 +334,8 @@ fn undo_budget_failure_can_recover_to_an_existing_marker() -> mqlite::Result<()>
     let mut c = db.connect()?;
     c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, value TEXT)", &[])?;
     let payload = "x".repeat(2_048);
-    c.execute("INSERT INTO t VALUES(1,$1)", &[ValueRef::Text(&payload)])?;
     let mut tx = c.transaction(Mode::ReadWrite)?;
+    tx.execute("INSERT INTO t VALUES(1,$1)", &[ValueRef::Text(&payload)])?;
     tx.execute("SAVEPOINT s", &[])?;
     assert_eq!(
         tx.execute("UPDATE t SET value='x' WHERE id=1", &[])
@@ -484,5 +484,126 @@ fn cancelled_optimistic_admission_does_not_run_the_closure() -> mqlite::Result<(
     assert_eq!(err.kind(), ErrorKind::Cancelled);
     assert_eq!(c.last_completion(), None);
     assert_eq!(db.stats().active_writers, 0);
+    Ok(())
+}
+
+#[test]
+fn savepoint_rollback_leaves_overlay_clean_and_avoids_spurious_conflicts() -> mqlite::Result<()> {
+    use mqlite::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c1 = db.connect()?;
+    let mut c2 = db.connect()?;
+    c1.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, val TEXT)", &[])?;
+    c1.execute("INSERT INTO t VALUES (1, 'base'), (2, 'keep')", &[])?;
+
+    // Net-empty rolled-back savepoint must not perform a durable write batch.
+    let bytes_before = db.storage_stats()?.bytes_written;
+    let mut empty_tx = c1.transaction(Mode::ReadWrite)?;
+    empty_tx.execute("SAVEPOINT sp", &[])?;
+    empty_tx.execute("INSERT INTO t VALUES (99, 'ghost')", &[])?;
+    empty_tx.execute("UPDATE t SET val = 'transient' WHERE id = 1", &[])?;
+    empty_tx.execute("ROLLBACK TO sp", &[])?;
+    empty_tx.commit()?;
+    assert_eq!(db.storage_stats()?.bytes_written, bytes_before);
+
+    // Concurrent reader+writer observing keys touched only inside tx1's rolled-back
+    // savepoint must not fail with a spurious SerializationFailure (40001).
+    let mut tx1 = c1.transaction(Mode::ReadWrite)?;
+    let mut tx2 = c2.transaction(Mode::ReadWrite)?;
+    tx1.execute("SAVEPOINT s", &[])?;
+    tx1.execute("UPDATE t SET val = 'temp' WHERE id = 1", &[])?;
+    tx1.execute("INSERT INTO t VALUES (3, 'ephemeral')", &[])?;
+    tx1.execute("ROLLBACK TO s", &[])?;
+    tx1.execute("UPDATE t SET val = 'updated' WHERE id = 2", &[])?;
+
+    assert_eq!(
+        tx2.query_optional("SELECT val FROM t WHERE id = 1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text("base".into())]
+    );
+    assert!(
+        tx2.query_optional("SELECT val FROM t WHERE id = 3", &[])?
+            .is_none()
+    );
+    tx2.execute("INSERT INTO t VALUES (4, 'tx2')", &[])?;
+
+    tx1.commit()?;
+    tx2.commit()?;
+
+    assert_eq!(
+        c1.query_optional("SELECT val FROM t WHERE id = 2", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text("updated".into())]
+    );
+    assert_eq!(
+        c1.query_optional("SELECT val FROM t WHERE id = 4", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text("tx2".into())]
+    );
+    Ok(())
+}
+
+#[test]
+fn savepoint_rollback_after_bulk_delete_or_swap_respects_overlay_limit() -> mqlite::Result<()> {
+    use mqlite::Value;
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = mqlite::DatabaseOptions::default();
+    options.mmdb_transaction_memory_limit = 8 * 1024;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)", &[])?;
+    let blob = "b".repeat(1_024);
+    for id in 1..=20 {
+        c.execute(
+            "INSERT INTO t VALUES ($1, $2)",
+            &[ValueRef::Integer(id), ValueRef::Text(&blob)],
+        )?;
+    }
+
+    // Deleting 20 committed 1 KiB rows stages ~1.8 KiB of tombstones (< 8 KiB),
+    // and ROLLBACK TO must drop those tombstones rather than replaying 20 KiB of
+    // snapshot row values into the 8 KiB write overlay.
+    let mut tx = c.transaction(Mode::ReadWrite)?;
+    tx.execute("SAVEPOINT s", &[])?;
+    tx.execute("DELETE FROM t", &[])?;
+    tx.execute("ROLLBACK TO s", &[])?;
+    assert_eq!(
+        tx.query_optional("SELECT COUNT(*) FROM t", &[])?
+            .unwrap()
+            .values(),
+        &[Value::BigInt(20)]
+    );
+    tx.commit()?;
+
+    // Intra-overlay swap where reverse undo order would transiently exceed limit
+    // if restore checked the forward admission cap before removing later keys.
+    let big = "z".repeat(4_500);
+    let mut swap_tx = c.transaction(Mode::ReadWrite)?;
+    swap_tx.execute("INSERT INTO t VALUES (100, $1)", &[ValueRef::Text(&big)])?;
+    swap_tx.execute("SAVEPOINT s", &[])?;
+    swap_tx.execute("INSERT INTO t VALUES (101, 'tiny')", &[])?;
+    swap_tx.execute("DELETE FROM t WHERE id = 100", &[])?;
+    swap_tx.execute(
+        "UPDATE t SET body = $1 WHERE id = 101",
+        &[ValueRef::Text(&big)],
+    )?;
+    swap_tx.execute("ROLLBACK TO s", &[])?;
+    assert!(
+        swap_tx
+            .query_optional("SELECT id FROM t WHERE id = 101", &[])?
+            .is_none()
+    );
+    assert_eq!(
+        swap_tx
+            .query_optional("SELECT body FROM t WHERE id = 100", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text(big)]
+    );
+    swap_tx.commit()?;
     Ok(())
 }

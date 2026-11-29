@@ -25,7 +25,7 @@ sequenceDiagram
     end
 ```
 
-A lone writer can execute the same commit path directly. Bounded history and private memory limits protect the process. A writer older than retained history may be rejected. Admission cancellation and positive timeouts apply before a writer starts. Maintenance separately waits for connections and transactions to drain. [Coordinator and snapshot publication](../../src/storage/mmdb_store.rs)
+A lone writer executes the commit path directly on its calling thread, and concurrent followers queue behind the active leader and take over inline via `BecomeLeader` without a background worker hop. The leader commits the combined `WriteBatch` and captures the resulting `ArcSnapshot` atomically through `DB::write_and_snapshot`, invalidating sharded `ReadCache` entries and carrying forward `CatalogCache` across non-DDL commits before publishing the next `Published` root. Per-connection atomic counters track reader/writer activity without taking the global admission mutex on normal read/write entry. Bounded history and private memory limits protect the process. A writer older than retained history may be rejected. Admission cancellation and positive timeouts apply before a writer starts. Maintenance separately waits for connections and transactions to drain. [Coordinator and snapshot publication](../../src/storage/mmdb_store.rs)
 
 ## Session state and result delivery
 
@@ -33,7 +33,7 @@ An explicit statement error enters Failed. Ordinary statements then return 25P02
 
 ## Savepoints and statement errors
 
-Each frame stores its name, the ordered keys first modified in the frame, and their before-images. A key includes the physical table. A before-image distinguishes absence from any value, including an empty byte string. Reserve memory and record the first image before the edit. Rollback restores from youngest frame through target, clears the target, and preserves its name. RELEASE merges a child's first images into its parent, retaining an existing parent image. Search for the most recent matching name. A missing name returns `3B001`. Invalidate affected private catalog plans on rollback. Reserve merge memory before changing frames. Failure must preserve all needed images or end the native transaction. [Savepoint model tests](../../tests/savepoint_sequences.rs)
+Each frame stores its name, the keys first modified in the frame, and their prior overlay state (`Unmodified` relative to the transaction's snapshot, a private tombstone, or a private value including an empty byte string). A key includes the physical table. Reserve memory and record the first prior state before the edit. Rollback restores from youngest frame through target—removing keys that were `Unmodified` before the savepoint from the write overlay rather than writing snapshot values or tombstones back into it—clears the target, and preserves its name. RELEASE merges a child's first states into its parent, retaining an existing parent entry. Search for the most recent matching name. A missing name returns `3B001`. Invalidate affected private catalog plans on rollback. Reserve merge memory before changing frames. Failure must preserve all needed images or end the native transaction. [Savepoint model tests](../../tests/savepoint_sequences.rs)
 
 | Operation | Observable state |
 |---|---|

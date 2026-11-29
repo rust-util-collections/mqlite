@@ -289,9 +289,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mmdb"
-version = "6.0.5"
+version = "6.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90891e9911e85455d0691a56e8e2678996efeab03c75859f2374f858515206c8"
+checksum = "f3aa739fc3b865e9f78381f9af3002710b101c1d86b561cd3f11980bd9469c0b"
 dependencies = [
  "arc-swap",
  "crc32fast",

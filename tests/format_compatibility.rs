@@ -1,4 +1,4 @@
-//! Open a real closed database image from the mqlite v1 format baseline.
+//! Open a real closed database image from the mqlite v2 format baseline.
 
 use mqlite::{Database, ErrorKind, Mode, Value, ValueRef};
 fn expected_rows(connection: &mut mqlite::Connection) -> mqlite::Result<()> {
@@ -63,9 +63,9 @@ fn archived_format_opens_restores_and_accepts_new_commits() -> Result<(), Box<dy
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("fixture.db");
     std::fs::create_dir(&path)?;
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mmdb-v1");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mmdb-v2");
     use sha2::{Digest, Sha256};
-    for line in include_str!("fixtures/mmdb-v1.sha256").lines() {
+    for line in include_str!("fixtures/mmdb-v2.sha256").lines() {
         let (expected, name) = line.split_once("  ").unwrap();
         let data = std::fs::read(fixture.join(name))?;
         assert_eq!(format!("{:x}", Sha256::digest(&data)), expected, "{name}");

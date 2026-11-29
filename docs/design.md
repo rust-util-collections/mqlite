@@ -1,6 +1,6 @@
 # mqlite system design
 
-Design version 0.2 · 2026-11-27 · `ktmlm <hui.fan@mail.ru>`
+Design version 0.3 · 2026-11-29 · `ktmlm <hui.fan@mail.ru>`
 
 mqlite provides local relational storage to Rust applications with multiple threads and connections in one process. PostgreSQL 18 is the reference for its supported SQL subset. Linux x86_64 on a local filesystem is the first acceptance platform. [Functional acceptance](research/functional-completion.md) · [Release verification](research/release-verification.md)
 
@@ -12,7 +12,7 @@ The target workload combines primary-key lookups, short index scans and small tr
 |---|---|
 | Synchronous Rust API | Each connection executes one statement at a time. Other threads can use their own connections to the same database. |
 | SQL frontend and logical format | The SQL layer owns binding, planning, constraints and savepoints. MMDB supplies snapshots, ordered keys and atomic writes. |
-| MMDB 6.0.5 | Each database occupies a directory. Optimistic writers overlap and validate reads and writes before a durable WalSync batch. Conflicts return `SerializationFailure`. |
+| MMDB storage engine | Each database occupies a directory managed by published MMDB 6.0.7. Optimistic writers overlap and validate reads and writes before a fused `WalSync` batch and snapshot capture. Conflicts return `SerializationFailure`. |
 
 The [storage decision](decisions/0001-storage-engine.md) describes the SQL/storage boundary.
 
@@ -61,21 +61,20 @@ Use `Error::kind()` and the optional `sqlstate()` to distinguish failed admissio
 
 ## 5. Physical layout and catalog
 
-MMDB stores five logical key spaces in one ordered keyspace. A one-byte prefix identifies each space. DDL updates catalog and data atomically.
+MMDB stores four active logical key spaces in one ordered keyspace (`FORMAT_VERSION = 2`). A one-byte prefix identifies each space, and native SST prefix filters extract the 9-byte `[table_prefix: 1B][object_id: 8B]` prefix for `Rows` and `Indexes`. DDL updates catalog and data atomically.
 
 | Key space and prefix byte | Key suffix | Value |
 |---|---|---|
-| Meta (`00`) | Metadata key | Store identity, logical format version, required features, next object ID and catalog version |
+| Meta (`00`) | Metadata key | Store identity, format version (`2`), required features, next object ID and catalog version |
 | Catalog (`01`) | Object kind plus normalized name or ID | Table and index mappings, column definitions, primary key and constraints |
-| Rows (`02`) | Table ID and primary-key tuple | Row layout version, NULL bitmap and column values |
-| Indexes (`03`) | Index ID, index tuple and primary-key tuple | Empty value. The suffix orders duplicate entries and identifies the row. |
-| Unique (`04`) | Unique index ID and tuple of non-NULL values | Primary key of the owning row. Entries with NULL remain in the ordinary query index. |
+| Rows (`02`) | Table ID and primary-key tuple | Optional compact NULL bitmap, constant-offset fixed fields, variable end-offsets and payloads |
+| Indexes (`03`) | Secondary index ID and index tuple (plus primary-key suffix for non-unique or NULL-containing entries) | Encoded primary-key tuple for non-NULL unique entries; empty value otherwise |
 
-**Key encoding.** Object IDs are big-endian `u64`. Each non-NULL component starts with `00` and NULL with `01`. Flip the sign bit of signed integers before big-endian encoding. BOOL uses one payload byte. TEXT uses UTF-8 byte order and BYTEA uses raw byte order. Escape embedded zero bytes as `00 FF` and terminate variable-length components with `00 00`.
+**Key encoding.** Object IDs are big-endian `u64`. Columns declared `NOT NULL` (including all primary-key columns) omit the nullability tag; nullable columns start with `00` when non-NULL and `01` when NULL. Signed integers flip the sign bit before big-endian encoding. BOOL uses one payload byte. TEXT uses UTF-8 byte order and BYTEA uses raw byte order, escaping embedded zero bytes as `00 FF` and terminating variable-length components with `00 00`. Because nullable non-NULL keys carry `00` and NULL carries `01`, non-NULL unique keys (`[index_id][idx_cols] -> [pk_cols]`) and NULL-containing unique keys (`[index_id][idx_cols][pk_cols] -> b""`) are strictly disjoint within `Indexes` while preserving SQL ordering.
 
 Scans use half-open bounds. To find a prefix's exclusive upper bound, increment its last byte below `FF` and discard the suffix. An all-`FF` prefix has no finite upper bound. Encode every equality-bound component, including variable-length terminators, before computing the bound. [Worked scan example](reference/query-engine.md#verify-a-limit-with-four-index-entries)
 
-**Row encoding.** A big-endian `u32` layout version precedes the NULL bitmap in column order, least significant bit first. A set bit means NULL. The remaining values follow in column order. Integers use big-endian two's complement, BOOL uses 0 or 1, and TEXT/BYTEA use a big-endian `u32` length followed by the payload. [Codec and test vectors](../src/storage/codec.rs)
+**Row encoding.** Format version 2 omits per-row version headers and uses a precomputed per-table `RowLayout`. Tables without nullable columns omit the NULL bitmap; otherwise a bitmap of `ceil(nullable_count / 8)` bytes precedes the column data in nullable-column order, least significant bit first. Fixed-width columns (`BOOLEAN` 1B, `INTEGER` 4B little-endian, `BIGINT` 8B little-endian) occupy constant byte offsets, followed by `u32` little-endian end-offsets and contiguous payloads for variable-width (`TEXT`, `BYTEA`) columns. Validated cached rows support `O(projection)` random-access field projection, column-masked scan decoding (`ColumnMask`) and in-place fixed-column patching. [Codec and test vectors](../src/storage/codec.rs)
 
 **Catalog identity.** Dropping and recreating a committed object assigns a fresh ID. A writer's private DDL and savepoint rollback can change bindings within a transaction. A read snapshot continues to resolve the catalog it opened. Database open validates the native and logical formats independently. [Lifecycle and format checks](reference/lifecycle.md)
 
@@ -93,7 +92,7 @@ The crate implements the following subset through its Rust API. PostgreSQL wire-
 
 WHERE keeps TRUE. CHECK rejects FALSE and accepts UNKNOWN. Primary keys require non-NULL components. Ordinary UNIQUE permits multiple NULL tuples. A NULL component of a composite foreign key skips the parent lookup under MATCH SIMPLE. ORDER BY defaults to NULLS LAST ascending and NULLS FIRST descending. Without ORDER BY the result order is unspecified. [SQL differential tests](../tests/postgres18.rs)
 
-**Reading.** Full primary-key equality can read one row directly. A non-NULL unique lookup can find its owner in the unique-guard key space. A covering scan can satisfy projection, filtering and ordering from an index alone. Count rows toward LIMIT after the applicable filters, joins, grouping and sorting. [Read path and operation counts](reference/query-engine.md#read-path)
+**Reading.** Full primary-key equality can read one row directly. A non-NULL unique lookup resolves its owning primary key directly from the unified `Indexes` entry payload. A covering scan can satisfy projection, filtering and ordering from an index alone, while uncovered scans decode only columns referenced by predicates, joins or projections. Count rows toward LIMIT after the applicable filters, joins, grouping and sorting. [Read path and operation counts](reference/query-engine.md#read-path)
 
 **Writing.** Updates and deletes identify targets from the statement-start view and visit each target at most once. A same-value UPDATE counts its match. A primary-key move updates the row and every associated index entry. Foreign-key checks and index maintenance share the writer's transaction. [Write path](reference/query-engine.md#write-path)
 

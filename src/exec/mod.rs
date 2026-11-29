@@ -13,8 +13,35 @@ use std::sync::Arc;
 
 use crate::plan::PhysicalPlan;
 use crate::txn::TxnView;
+use crate::types::OwnedRow;
 use crate::{Error, ErrorKind, Params, Result, RowRef, Value};
 use query::QueryStream;
+
+// Keep one-shot plans inline on the stack and borrow cached prepared plans
+// without `Arc` refcount churn unless promoted to a streaming cursor.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum PlanHandle<'a> {
+    Owned(PhysicalPlan),
+    Borrowed(std::cell::Ref<'a, Arc<PhysicalPlan>>),
+}
+
+impl PlanHandle<'_> {
+    #[inline]
+    pub(crate) fn as_ref(&self) -> &PhysicalPlan {
+        match self {
+            Self::Owned(plan) => plan,
+            Self::Borrowed(plan) => plan,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_shared(self) -> Arc<PhysicalPlan> {
+        match self {
+            Self::Owned(plan) => Arc::new(plan),
+            Self::Borrowed(plan) => Arc::clone(&*plan),
+        }
+    }
+}
 
 /// Logical data operations performed by a statement, excluding catalog probes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,11 +75,7 @@ pub(crate) fn execute(
     Ok((mutation.affected, mutation.stats))
 }
 
-pub(crate) fn query(
-    plan: Arc<PhysicalPlan>,
-    params: Params<'_>,
-    txn: &mut TxnView,
-) -> Result<Cursor> {
+pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView) -> Result<Cursor> {
     let cursor = match plan.as_ref() {
         PhysicalPlan::Explain(description) => {
             budget(
@@ -67,11 +90,29 @@ pub(crate) fn query(
         PhysicalPlan::Select {
             statement,
             access,
+            source_masks,
             sort,
+            stream_aggregate,
+            hash_joins,
             point_projection,
         } => {
             let (offset, limit) = query::limits(statement, params)?;
-            if *sort
+            if limit == Some(0) {
+                return Ok(Cursor::buffered(Vec::new(), StatementStats::default()));
+            }
+            if *stream_aggregate && !*sort {
+                Cursor {
+                    state: CursorState::StreamAggregate(Box::new(query::StreamAggCursor::new(
+                        plan.into_shared(),
+                        params,
+                        offset,
+                        limit,
+                        txn.statement_limit(),
+                    )?)),
+                    current: Vec::new(),
+                    stats: StatementStats::default(),
+                }
+            } else if *sort
                 || !statement.aggregates.is_empty()
                 || !statement.group.is_empty()
                 || statement.having.is_some()
@@ -80,9 +121,11 @@ pub(crate) fn query(
                 let rows = query::materialize(
                     statement,
                     access,
+                    source_masks,
+                    hash_joins,
                     txn,
                     params,
-                    *sort,
+                    (*sort, *stream_aggregate),
                     (offset, limit),
                     &mut stats,
                 )?;
@@ -102,13 +145,19 @@ pub(crate) fn query(
                         fields,
                         txn,
                         params,
-                        offset,
-                        limit,
+                        (offset, limit),
                     );
                 }
                 let mut stats = StatementStats::default();
                 let row = query::single_point(
-                    statement, &access[0], txn, params, offset, limit, &mut stats,
+                    statement,
+                    &access[0],
+                    &source_masks[0],
+                    txn,
+                    params,
+                    offset,
+                    limit,
+                    &mut stats,
                 )?;
                 Cursor {
                     state: CursorState::Single(row),
@@ -118,7 +167,14 @@ pub(crate) fn query(
             } else if statement.sources.len() == 1 {
                 let mut stats = StatementStats::default();
                 if let Some(rows) = query::short_range(
-                    statement, &access[0], txn, params, offset, limit, &mut stats,
+                    statement,
+                    &access[0],
+                    &source_masks[0],
+                    txn,
+                    params,
+                    offset,
+                    limit,
+                    &mut stats,
                 )? {
                     Cursor {
                         state: CursorState::Flat {
@@ -132,8 +188,12 @@ pub(crate) fn query(
                 } else {
                     Cursor {
                         state: CursorState::Stream(Box::new(QueryStream::new(
-                            plan, params, offset, limit,
-                        ))),
+                            plan.into_shared(),
+                            params,
+                            offset,
+                            limit,
+                            txn.statement_limit(),
+                        )?)),
                         current: Vec::new(),
                         stats,
                     }
@@ -141,19 +201,81 @@ pub(crate) fn query(
             } else {
                 Cursor {
                     state: CursorState::Stream(Box::new(QueryStream::new(
-                        plan, params, offset, limit,
-                    ))),
+                        plan.into_shared(),
+                        params,
+                        offset,
+                        limit,
+                        txn.statement_limit(),
+                    )?)),
                     current: Vec::new(),
                     stats: StatementStats::default(),
                 }
             }
         }
         _ => {
-            let mutation = mutate::run(&plan, params, txn)?;
+            let mutation = mutate::run(plan.as_ref(), params, txn)?;
             Cursor::buffered(mutation.returning, mutation.stats)
         }
     };
     Ok(cursor)
+}
+
+/// Fast path for `query_optional` on an exact primary-key column projection:
+/// borrows `ReadCache` / `COLD_BLOCK_SCRATCH` in place and decodes directly into
+/// `OwnedRow` without constructing a `Cursor` or bumping `Arc` refcounts.
+pub(crate) fn try_query_optional(
+    plan: &PhysicalPlan,
+    params: Params<'_>,
+    txn: &TxnView,
+) -> Option<Result<(Option<OwnedRow>, StatementStats)>> {
+    let PhysicalPlan::Select {
+        statement,
+        access,
+        point_projection: Some(projection),
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    Some((|| {
+        let (offset, limit) = query::limits(statement, params)?;
+        if limit == Some(0) {
+            return Ok((None, StatementStats::default()));
+        }
+        let table = &statement.sources[0].table;
+        let Some(key) = access[0].point_key(table, &[], params)? else {
+            return Ok((None, StatementStats::default()));
+        };
+        let stats = StatementStats {
+            row_gets: 1,
+            ..Default::default()
+        };
+        let cap = txn.statement_limit();
+        let native = txn.native()?;
+        let row = native.with_point_row(table.id, &key, |entry| {
+            let Some((bytes, trusted)) = entry else {
+                return Ok(None);
+            };
+            budget(
+                bytes
+                    .len()
+                    .saturating_add(projection.len().saturating_mul(size_of::<Value>())),
+                cap,
+            )?;
+            let values = crate::storage::codec::project_owned_with_layout(
+                bytes,
+                &table.layout,
+                trusted,
+                projection,
+            )?;
+            if offset != 0 {
+                return Ok(None);
+            }
+            budget(row_size(&values)?, cap)?;
+            Ok(Some(OwnedRow::from_vec(values)))
+        })?;
+        Ok((row, stats))
+    })())
 }
 
 fn encoded_point(
@@ -162,39 +284,47 @@ fn encoded_point(
     projection: &[(usize, usize)],
     txn: &TxnView,
     params: Params<'_>,
-    offset: usize,
-    limit: Option<usize>,
+    limits: (usize, Option<usize>),
 ) -> Result<Cursor> {
+    let (offset, limit) = limits;
     let mut stats = StatementStats::default();
-    let value = if offset == 0
-        && limit != Some(0)
+    let bytes = if limit != Some(0)
         && let Some(key) = access.point_key(table, &[], params)?
     {
         stats.row_gets = 1;
-        let bytes = txn
-            .native()?
-            .read_pinned(crate::storage::PhysicalTable::Rows, &key)?;
-        bytes
-            .map(|bytes| {
-                budget(
-                    bytes.as_slice().len().saturating_add(
-                        projection
-                            .len()
-                            .saturating_mul(size_of::<crate::types::Field>()),
-                    ),
-                    txn.statement_limit(),
-                )?;
-                let fields = crate::storage::codec::project_fields(
-                    bytes.as_slice(),
-                    &table.types,
-                    projection,
-                )?;
-                Ok((bytes, fields))
-            })
-            .transpose()?
+        txn.native()?
+            .read_pinned(crate::storage::PhysicalTable::Rows, &key)?
     } else {
         None
     };
+    let value = bytes
+        .map(|bytes| {
+            budget(
+                bytes.as_slice().len().saturating_add(
+                    projection
+                        .len()
+                        .saturating_mul(size_of::<crate::types::Field>()),
+                ),
+                txn.statement_limit(),
+            )?;
+            let trusted = bytes.is_validated_for(table.id);
+            let fields = crate::storage::codec::project_fields_with_layout(
+                bytes.as_slice(),
+                &table.layout,
+                trusted,
+                projection,
+            )?;
+            if !trusted {
+                bytes.mark_validated_for(table.id);
+            }
+            Ok(if offset == 0 {
+                Some((bytes, fields))
+            } else {
+                None
+            })
+        })
+        .transpose()?
+        .flatten();
     Ok(Cursor {
         state: CursorState::Encoded {
             value,
@@ -223,6 +353,7 @@ enum CursorState {
     },
     Single(Option<Vec<Value>>),
     Stream(Box<QueryStream>),
+    StreamAggregate(Box<query::StreamAggCursor>),
     Buffered(std::vec::IntoIter<Vec<Value>>),
     Finished,
 }
@@ -236,7 +367,7 @@ impl Cursor {
         }
     }
 
-    pub(crate) fn advance(&mut self, txn: Option<&TxnView>) -> Result<bool> {
+    pub(crate) fn next(&mut self, txn: Option<&TxnView>) -> Result<Option<RowRef<'_>>> {
         let result = match &mut self.state {
             CursorState::Encoded { value, emitted } => {
                 if !*emitted && value.is_some() {
@@ -247,6 +378,11 @@ impl Cursor {
                 }
             }
             CursorState::Stream(stream) => stream.advance(
+                txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
+                &mut self.stats,
+                &mut self.current,
+            ),
+            CursorState::StreamAggregate(stream) => stream.advance(
                 txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
                 &mut self.stats,
                 &mut self.current,
@@ -281,13 +417,111 @@ impl Cursor {
             }
             CursorState::Finished => Ok(false),
         };
-        if !matches!(result, Ok(true)) {
-            self.finish();
+        match result {
+            Ok(true) => Ok(Some(self.row())),
+            Ok(false) => {
+                self.finish();
+                Ok(None)
+            }
+            Err(error) => {
+                self.finish();
+                Err(error)
+            }
         }
-        result
     }
 
-    pub(crate) fn row(&self) -> RowRef<'_> {
+    pub(crate) fn take_optional(&mut self, txn: Option<&TxnView>) -> Result<Option<OwnedRow>> {
+        let cardinality_error =
+            || Error::new(ErrorKind::Cardinality, "query returned more than one row");
+        let outcome = match &mut self.state {
+            CursorState::Encoded { value, emitted } => {
+                let row = if !*emitted {
+                    *emitted = true;
+                    if let Some((bytes, fields)) = value.as_ref() {
+                        let prospective =
+                            fields.as_slice().iter().try_fold(0usize, |total, field| {
+                                total.checked_add(field.owned_size()).ok_or_else(|| {
+                                    Error::new(ErrorKind::ResourceLimit, "row memory size overflow")
+                                })
+                            })?;
+                        if let Some(view) = txn {
+                            budget(
+                                bytes.as_slice().len().saturating_add(prospective),
+                                view.statement_limit(),
+                            )?;
+                        }
+                        Some(RowRef::from_encoded(bytes.as_slice(), fields).to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Ok(row)
+            }
+            CursorState::Single(row) => Ok(row.take().map(OwnedRow::from_vec)),
+            CursorState::Flat {
+                values,
+                width,
+                next,
+            } => {
+                debug_assert!(*width > 0);
+                let remaining = values.len().saturating_sub(*next);
+                if remaining == 0 {
+                    Ok(None)
+                } else if remaining > *width {
+                    Err(cardinality_error())
+                } else if *next == 0 {
+                    Ok(Some(OwnedRow::from_vec(std::mem::take(values))))
+                } else {
+                    Ok(Some(OwnedRow::from_vec(values.drain(*next..).collect())))
+                }
+            }
+            CursorState::Buffered(rows) => match rows.next() {
+                None => Ok(None),
+                Some(first) => {
+                    if rows.next().is_some() {
+                        Err(cardinality_error())
+                    } else {
+                        Ok(Some(OwnedRow::from_vec(first)))
+                    }
+                }
+            },
+            CursorState::Stream(stream) => {
+                let view = txn
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
+                if !stream.advance(view, &mut self.stats, &mut self.current)? {
+                    Ok(None)
+                } else {
+                    let first = std::mem::take(&mut self.current);
+                    if stream.advance(view, &mut self.stats, &mut self.current)? {
+                        Err(cardinality_error())
+                    } else {
+                        Ok(Some(OwnedRow::from_vec(first)))
+                    }
+                }
+            }
+            CursorState::StreamAggregate(stream) => {
+                let view = txn
+                    .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
+                if !stream.advance(view, &mut self.stats, &mut self.current)? {
+                    Ok(None)
+                } else {
+                    let first = std::mem::take(&mut self.current);
+                    if stream.advance(view, &mut self.stats, &mut self.current)? {
+                        Err(cardinality_error())
+                    } else {
+                        Ok(Some(OwnedRow::from_vec(first)))
+                    }
+                }
+            }
+            CursorState::Finished => Ok(None),
+        };
+        self.finish();
+        outcome
+    }
+
+    fn row(&self) -> RowRef<'_> {
         match &self.state {
             CursorState::Encoded {
                 value: Some((value, fields)),

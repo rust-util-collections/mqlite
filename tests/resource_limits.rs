@@ -162,3 +162,126 @@ fn grouped_output_keeps_key_and_totals_under_a_small_budget() -> Result<()> {
     assert_eq!(row.get(0), Some(ValueRef::BigInt(64)));
     Ok(())
 }
+
+#[test]
+fn oversized_index_key_leaves_the_database_available_for_a_later_write() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE docs(id BIGINT PRIMARY KEY, label TEXT)", &[])?;
+    connection.execute("CREATE INDEX labels ON docs(label)", &[])?;
+    let insert = connection.prepare("INSERT INTO docs VALUES($1,$2)")?;
+    // The value fits a row. Its secondary index key also needs the object
+    // identifier, type framing and primary-key suffix.
+    let large = "x".repeat(mmdb::MAX_USER_KEY_SIZE);
+    let error = connection
+        .execute(&insert, &[ValueRef::BigInt(1), ValueRef::Text(&large)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    connection.execute(&insert, &[ValueRef::BigInt(2), ValueRef::Text("ok")])?;
+    let report = db.check_integrity()?;
+    assert_eq!((report.rows, report.index_entries), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn fast_paths_and_streaming_params_enforce_statement_memory_limit() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    {
+        let setup_db = Database::create_new(&path, Default::default())?;
+        let mut setup = setup_db.connect()?;
+        setup.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, u TEXT UNIQUE, k TEXT, n INTEGER)",
+            &[],
+        )?;
+        setup.execute("CREATE INDEX idx_k ON t(k)", &[])?;
+        let big = "w".repeat(4_096);
+        setup.execute(
+            "INSERT INTO t VALUES (1, $1, $1, 10), (2, 'small', 'small', 20)",
+            &[ValueRef::Text(&big)],
+        )?;
+        drop(setup);
+        setup_db.close()?;
+    }
+
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 1_024;
+    let db = Database::open(&path, tight)?;
+    let mut conn = db.connect()?;
+    let big = "w".repeat(4_096);
+
+    // Covered unique lookup and covered index range scan over an oversized key.
+    assert_eq!(
+        conn.query_optional("SELECT id FROM t WHERE u = $1", &[ValueRef::Text(&big)])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        conn.query("SELECT id FROM t WHERE k >= 'w' LIMIT 1", &[])
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+
+    // short_range and single_point must enforce row_size before residual predicate / OFFSET.
+    assert_eq!(
+        conn.query("SELECT id FROM t WHERE n = 999 LIMIT 2", &[])
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        conn.query("SELECT id FROM t LIMIT 1 OFFSET 1", &[])
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        conn.query_optional("SELECT id FROM t WHERE id = 1 AND n = 999", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+
+    // modify_rows point and scan paths must enforce row_size before residual predicates.
+    assert_eq!(
+        conn.execute("UPDATE t SET n = 1 WHERE id = 1 AND n = 999", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        conn.execute("DELETE FROM t WHERE n = 999", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+
+    // QueryStream::new and StreamAggCursor::new must reject oversized params before cloning.
+    assert_eq!(
+        conn.query("SELECT $1::TEXT FROM t", &[ValueRef::Text(&big)])
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        conn.query(
+            "SELECT k, COUNT($1::TEXT) FROM t WHERE id = 2 GROUP BY k",
+            &[ValueRef::Text(&big)],
+        )
+        .err()
+        .unwrap()
+        .kind(),
+        ErrorKind::ResourceLimit
+    );
+
+    // Administrative integrity verification remains unaffected by statement_memory_limit.
+    assert_eq!(db.check_integrity()?.rows, 2);
+    Ok(())
+}

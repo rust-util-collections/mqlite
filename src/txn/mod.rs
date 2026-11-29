@@ -25,7 +25,6 @@ pub(crate) struct TxnView {
     // Drop the native transaction before returning its writer permit.
     native: Option<StorageTxn>,
     permit: Option<Permit>,
-    admission: Admission,
     mode: Mode,
     failed: bool,
     catalog_generation: Option<u64>,
@@ -47,12 +46,13 @@ impl TxnView {
         connection: Option<&ConnectionPermit>,
     ) -> Result<Self> {
         let (statement_limit, undo_limit) = limits;
-        let mut permit = match mode {
-            Mode::ReadOnly => match connection {
-                Some(connection) => admission.read_connection(connection)?,
-                None => admission.read()?,
-            },
-            Mode::ReadWrite => admission.write(wait, cancellation)?,
+        let mut permit = match (mode, connection) {
+            (Mode::ReadOnly, Some(connection)) => admission.read_connection(connection)?,
+            (Mode::ReadOnly, None) => admission.read()?,
+            (Mode::ReadWrite, Some(connection)) => {
+                admission.write_connection(connection, wait, cancellation)?
+            }
+            (Mode::ReadWrite, None) => admission.write(wait, cancellation)?,
         };
         let native = match mode {
             Mode::ReadOnly => store.begin_read(),
@@ -64,7 +64,6 @@ impl TxnView {
         Ok(Self {
             native: Some(native),
             permit: Some(permit),
-            admission: admission.clone(),
             mode,
             failed: false,
             catalog_generation,
@@ -88,6 +87,11 @@ impl TxnView {
 
     pub(crate) fn cacheable_catalog_version(&self) -> Option<u64> {
         self.catalog_generation
+    }
+
+    pub(crate) fn catalog_cache(&self) -> Option<&crate::catalog::CatalogCache> {
+        self.catalog_generation?;
+        self.native.as_ref().map(StorageTxn::catalog_cache)
     }
 
     pub(crate) fn is_read_only(&self) -> bool {
@@ -122,7 +126,9 @@ impl TxnView {
             if let Some(native) = &self.native {
                 native.mark_faulted();
             }
-            self.admission.report_error(&error);
+            if let Some(permit) = &self.permit {
+                permit.admission().report_error(&error);
+            }
             let abort = self.finish(false);
             return error.after_rollback(abort);
         }
@@ -138,7 +144,8 @@ impl TxnView {
             ));
         }
         if self.mode == Mode::ReadWrite
-            && let Err(error) = self.admission.check_commit_allowed()
+            && let Some(permit) = &self.permit
+            && let Err(error) = permit.admission().check_commit_allowed()
         {
             let result = self.finish(false);
             return Err(error.after_rollback(result));
@@ -160,25 +167,24 @@ impl TxnView {
             } else {
                 native.rollback()
             };
-            if let Err(error) = &result {
-                self.admission.report_error(error);
+            if let (Err(error), Some(permit)) = (&result, &self.permit) {
+                permit.admission().report_error(error);
             }
             self.permit.take();
             return result;
         }
-        let start = Instant::now();
+        let commit_started = commit.then(Instant::now);
         let result = if commit {
             native.commit()
         } else {
             native.rollback()
         };
-        if let Err(error) = &result {
-            self.admission.report_error(error);
+        if let (Err(error), Some(permit)) = (&result, &self.permit) {
+            permit.admission().report_error(error);
         }
-        if let Some(permit) = &mut self.permit {
-            permit.finish_write(&result, commit, start.elapsed());
+        if let Some(mut permit) = self.permit.take() {
+            permit.finish_and_release_write(&result, commit_started);
         }
-        self.permit.take();
         result
     }
 
@@ -186,6 +192,10 @@ impl TxnView {
         self.native
             .as_ref()
             .ok_or_else(|| Error::new(ErrorKind::FailedTransaction, "transaction has been aborted"))
+    }
+
+    pub(crate) fn exists(&self, table: PhysicalTable, key: &[u8]) -> Result<bool> {
+        self.native()?.exists(table, key)
     }
 
     pub(crate) fn with_value<T>(
@@ -204,13 +214,21 @@ impl TxnView {
 
     pub(crate) fn put(&mut self, table: PhysicalTable, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_write()?;
+        self.native()?.validate_edit(key, Some(value))?;
         self.before_image(table, key)?;
+        if table == PhysicalTable::Catalog {
+            self.catalog_changed();
+        }
         self.native()?.put(table, key, value)
     }
 
     pub(crate) fn delete(&mut self, table: PhysicalTable, key: &[u8]) -> Result<()> {
         self.check_write()?;
+        self.native()?.validate_edit(key, None)?;
         self.before_image(table, key)?;
+        if table == PhysicalTable::Catalog {
+            self.catalog_changed();
+        }
         self.native()?.delete(table, key)
     }
 
@@ -223,7 +241,9 @@ impl TxnView {
         })?;
         let savepoints = &mut self.savepoints;
         let budget = self.undo_limit;
-        native.with_value(table, key, |old| savepoints.record(table, key, old, budget))
+        native.with_overlay_value(table, key, |prior| {
+            savepoints.record(table, key, prior, budget)
+        })
     }
 
     pub(crate) fn savepoint(&mut self, name: &str) -> Result<()> {
@@ -254,11 +274,7 @@ impl TxnView {
                     *remaining -= 1;
                 }
                 let native = self.native()?;
-                let result = match image.value {
-                    Some(value) => native.put(image.table, &image.key, &value),
-                    None => native.delete(image.table, &image.key),
-                };
-                if let Err(error) = result {
+                if let Err(error) = native.restore_overlay(image.table, &image.key, image.prior) {
                     return Err(self.abandon(error));
                 }
             }
@@ -275,7 +291,9 @@ impl TxnView {
 
     fn abandon(&mut self, error: Error) -> Error {
         self.failed = true;
-        self.admission.report_error(&error);
+        if let Some(permit) = &self.permit {
+            permit.admission().report_error(&error);
+        }
         error.after_rollback(self.finish(false))
     }
 

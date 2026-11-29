@@ -13,7 +13,7 @@ fn physical_format_rejection_preserves_metadata_and_existing_rows() -> crate::Re
     fn replace_meta(path: &std::path::Path, key: &[u8], expected: &[u8], replacement: &[u8]) {
         let options = mmdb::DbOptions::default()
             .with_create_if_missing(false)
-            .with_prefix_len(1);
+            .with_adopt_manifest_geometry(true);
         let native = mmdb::DB::open(options, path).unwrap();
         let mut physical = vec![layout::PhysicalTable::Meta as u8];
         physical.extend_from_slice(key);
@@ -316,5 +316,274 @@ fn backup_publication_race_and_parent_sync_failure_preserve_complete_copies()
     drop(connection);
     assert_eq!(db.check_integrity()?.rows, 2);
     db.close()?;
+    Ok(())
+}
+
+#[test]
+fn foreign_mmdb_directory_with_wal_is_rejected_without_mutating_files() -> crate::Result<()> {
+    use crate::{Database, DatabaseOptions, ErrorKind};
+    use std::collections::BTreeMap;
+
+    fn snapshot_dir(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.metadata().unwrap().is_file() {
+                files.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+        }
+        files
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let foreign = dir.path().join("foreign_mmdb");
+    let mut native_opts = mmdb::DbOptions::default();
+    native_opts.create_if_missing = true;
+    native_opts.prefix_len = 2;
+    let native = mmdb::DB::open(native_opts, &foreign).unwrap();
+    let mut batch1 = mmdb::WriteBatch::new();
+    batch1.put(b"ab_sst", b"v1");
+    native
+        .write_with_options(
+            &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            batch1,
+        )
+        .unwrap();
+    native.flush().unwrap();
+    let mut batch2 = mmdb::WriteBatch::new();
+    batch2.put(b"ab_wal", b"v2");
+    native
+        .write_with_options(
+            &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            batch2,
+        )
+        .unwrap();
+    native.close().unwrap();
+
+    let before = snapshot_dir(&foreign);
+    assert!(before.keys().any(|name| name.ends_with(".wal")));
+    assert_eq!(
+        Database::open(&foreign, DatabaseOptions::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidDatabase
+    );
+    let after = snapshot_dir(&foreign);
+    assert_eq!(
+        before, after,
+        "rejected open on foreign MMDB directory must not spill WAL, edit MANIFEST, or touch files"
+    );
+    Ok(())
+}
+
+#[test]
+fn corrupt_null_unique_payload_and_nul_text_bytes_fail_closed() -> crate::Result<()> {
+    use crate::{Database, DatabaseOptions, ErrorKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("corrupt_v2");
+    let db = Database::create_new(&path, DatabaseOptions::default())?;
+    let mut conn = db.connect()?;
+    conn.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, s TEXT NOT NULL)",
+        &[],
+    )?;
+    conn.execute("INSERT INTO items VALUES (1, NULL, 'abc')", &[])?;
+    drop(conn);
+    db.close()?;
+
+    // Corrupt 1 (MQ-0114): find the NULL unique index entry in `Indexes` (whose
+    // value is empty `[]`) and attach a spurious 1-byte payload. Index-only
+    // scan `SELECT id FROM items WHERE u IS NULL` must reject it as `Corrupt`.
+    let mut corrupt_idx_key = None;
+    {
+        let native = mmdb::DB::open(
+            mmdb::DbOptions::default()
+                .with_create_if_missing(false)
+                .with_adopt_manifest_geometry(true),
+            &path,
+        )
+        .unwrap();
+        let mut iter = native
+            .iter_with_prefix(
+                &[layout::PhysicalTable::Indexes as u8],
+                &mmdb::ReadOptions::default(),
+            )
+            .unwrap();
+        iter.seek_to_first();
+        while iter.valid() {
+            let k = iter.key().unwrap().to_vec();
+            let v = iter.value().unwrap().to_vec();
+            if v.is_empty() {
+                corrupt_idx_key = Some(k);
+                break;
+            }
+            iter.next();
+        }
+        drop(iter);
+        let idx_key = corrupt_idx_key.clone().expect("NULL unique index entry");
+        let mut batch = mmdb::WriteBatch::new();
+        batch.put(&idx_key, &[0xFF]);
+        native
+            .write_with_options(
+                &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                batch,
+            )
+            .unwrap();
+        native.close().unwrap();
+    }
+    {
+        let db = Database::open(&path, DatabaseOptions::default())?;
+        let mut conn = db.connect()?;
+        assert_eq!(
+            conn.query("SELECT id FROM items WHERE u IS NULL", &[])
+                .and_then(|mut rows| {
+                    while rows.next()?.is_some() {}
+                    Ok(())
+                })
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        drop(conn);
+        db.close()?;
+    }
+
+    // Repair index entry, then Corrupt 2 (MQ-0115): replace `'abc'` in the base
+    // row with `b"a\0c"`. Even projecting only `id` must reject the row as
+    // `Corrupt` on every lookup and never stamp `validated_table`.
+    {
+        let native = mmdb::DB::open(
+            mmdb::DbOptions::default()
+                .with_create_if_missing(false)
+                .with_adopt_manifest_geometry(true),
+            &path,
+        )
+        .unwrap();
+        let mut batch = mmdb::WriteBatch::new();
+        batch.put(corrupt_idx_key.as_ref().unwrap(), &[]);
+        let mut iter = native
+            .iter_with_prefix(
+                &[layout::PhysicalTable::Rows as u8],
+                &mmdb::ReadOptions::default(),
+            )
+            .unwrap();
+        iter.seek_to_first();
+        let row_key = iter.key().unwrap().to_vec();
+        let mut row_val = iter.value().unwrap().to_vec();
+        drop(iter);
+        let pos = row_val
+            .windows(3)
+            .position(|w| w == b"abc")
+            .expect("text payload in row");
+        row_val[pos + 1] = 0;
+        batch.put(&row_key, &row_val);
+        native
+            .write_with_options(
+                &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                batch,
+            )
+            .unwrap();
+        native.close().unwrap();
+    }
+    for query in [
+        "SELECT id FROM items WHERE id = 1",
+        "SELECT s FROM items WHERE id = 1",
+    ] {
+        let db = Database::open(&path, DatabaseOptions::default())?;
+        let mut conn = db.connect()?;
+        let err = conn.query_optional(query, &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "query: {query}");
+        assert!(err.requires_reopen());
+        assert_eq!(
+            conn.query_optional(query, &[]).unwrap_err().kind(),
+            ErrorKind::Storage
+        );
+        drop(conn);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_v1_and_mismatched_manifest_geometry_fail_cleanly_without_mutating_files()
+-> crate::Result<()> {
+    use crate::{Database, DatabaseOptions, ErrorKind};
+
+    fn snapshot_dir(path: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                files.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+        }
+        files
+    }
+
+    fn write_custom_mmdb(path: &std::path::Path, prefix_len: usize, format_version: u32) {
+        let opts = mmdb::DbOptions::default()
+            .with_create_if_missing(true)
+            .with_error_if_exists(true)
+            .with_prefix_len(prefix_len);
+        let native = mmdb::DB::open(opts, path).unwrap();
+        let mut batch = mmdb::WriteBatch::new();
+        for (name, val) in [
+            (layout::MARKER_KEY, layout::MARKER),
+            (layout::FORMAT_KEY, &format_version.to_be_bytes()),
+            (layout::FEATURES_KEY, &0_u64.to_be_bytes()),
+            (layout::NEXT_OBJECT_ID, &1_u64.to_be_bytes()),
+            (layout::CATALOG_VERSION, &0_u64.to_be_bytes()),
+        ] {
+            let mut k = vec![layout::PhysicalTable::Meta as u8];
+            k.extend_from_slice(name);
+            batch.put(&k, val);
+        }
+        batch.put(
+            &[layout::PhysicalTable::Rows as u8, 0, 0, 0, 1],
+            b"unflushed",
+        );
+        native
+            .write_with_options(
+                &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                batch,
+            )
+            .unwrap();
+        native.close().unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Legacy v1 directory (`prefix_len = 1`, `FORMAT_VERSION = 1`) must return
+    // `UnsupportedFormat` from read-only preflight without touching any file.
+    let v1_path = dir.path().join("legacy-v1");
+    write_custom_mmdb(&v1_path, 1, 1);
+    let before_v1 = snapshot_dir(&v1_path);
+    assert_eq!(
+        Database::open(&v1_path, DatabaseOptions::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnsupportedFormat
+    );
+    assert_eq!(snapshot_dir(&v1_path), before_v1);
+
+    // 2. Directory claiming `FORMAT_VERSION = 2` whose MANIFEST has `prefix_len = 1`
+    // must report `Corrupt` (not `InvalidArgument`) when writable open rejects geometry.
+    let bad_geom_path = dir.path().join("bad-geom-v2");
+    write_custom_mmdb(&bad_geom_path, 1, layout::FORMAT_VERSION);
+    let before_geom = snapshot_dir(&bad_geom_path);
+    assert_eq!(
+        Database::open(&bad_geom_path, DatabaseOptions::default())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(snapshot_dir(&bad_geom_path), before_geom);
     Ok(())
 }

@@ -3,7 +3,7 @@
 use super::Order;
 use crate::catalog::{Index, Table};
 use crate::expr::{Binary, Expr, ExprKind, Is};
-use crate::storage::codec::{KeyBytes, prefix_successor, push_key, push_key_ref};
+use crate::storage::codec::{KeyBytes, prefix_successor, push_col_key_ref};
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
 #[derive(Debug, Clone)]
@@ -44,8 +44,8 @@ pub(crate) enum KeyRange {
     Empty,
     Point(KeyBytes),
     Range {
-        lower: Vec<u8>,
-        upper: Option<Vec<u8>>,
+        lower: KeyBytes,
+        upper: Option<KeyBytes>,
     },
 }
 
@@ -314,6 +314,72 @@ pub(super) fn choose(
 }
 
 impl Access {
+    pub(crate) fn for_each_bound_column(&self, visit: &mut impl FnMut(usize)) {
+        for eq in &self.equality {
+            eq.value.for_each_column(visit);
+        }
+        for interval in &self.intervals {
+            interval.value.for_each_column(visit);
+        }
+    }
+
+    pub(crate) fn is_full_table_scan(&self) -> bool {
+        matches!(self.path, AccessPath::RowRange)
+            && self.equality.is_empty()
+            && self.intervals.is_empty()
+    }
+
+    /// Return `true` when this access path delivers all rows with identical
+    /// `GROUP BY` keys contiguously, allowing streaming aggregation.
+    ///
+    /// Constant group keys (`Literal`, `Parameter`, or equality-fixed columns)
+    /// impose no ordering requirement; the remaining non-constant group columns
+    /// must match a prefix of the access path's non-fixed key columns in any
+    /// permutation.
+    pub(crate) fn streams_group(&self, group: &[Expr]) -> bool {
+        if group.is_empty() {
+            return false;
+        }
+        if matches!(
+            self.path,
+            AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
+        ) {
+            return true;
+        }
+        let fixed = self.equality.len();
+        let fixed_cols = &self.columns[..fixed];
+        let mut needed: Vec<usize> = Vec::new();
+        for expr in group {
+            match &expr.kind {
+                ExprKind::Literal(_) | ExprKind::Parameter(_) => continue,
+                ExprKind::Column(col) => {
+                    if fixed_cols.contains(col) {
+                        continue;
+                    }
+                    if !needed.contains(col) {
+                        needed.push(*col);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if needed.is_empty() {
+            return true;
+        }
+        let mut ordered_prefix: Vec<usize> = Vec::new();
+        for &col in &self.columns[fixed..] {
+            if fixed_cols.contains(&col) || ordered_prefix.contains(&col) {
+                continue;
+            }
+            ordered_prefix.push(col);
+            if ordered_prefix.len() == needed.len() {
+                break;
+            }
+        }
+        ordered_prefix.len() == needed.len()
+            && needed.iter().all(|col| ordered_prefix.contains(col))
+    }
+
     /// Build an exact point key without heap allocation for common fixed-width
     /// keys, and without copying variable-length parameter or literal values.
     pub(crate) fn point_key(
@@ -352,7 +418,8 @@ impl Access {
                     ValueRef::from(&temporary)
                 }
             };
-            if value == ValueRef::Null && !eq.allow_null {
+            let nullable = table.columns[*column].nullable;
+            if value == ValueRef::Null && (!eq.allow_null || !nullable) {
                 return Ok(None);
             }
             let converted = match value.assign(table.types[*column]) {
@@ -360,7 +427,7 @@ impl Access {
                 Err(error) if error.kind() == ErrorKind::NumericOverflow => return Ok(None),
                 Err(error) => return Err(error),
             };
-            push_key_ref(&mut prefix, converted);
+            push_col_key_ref(&mut prefix, converted, nullable);
         }
         Ok(Some(prefix))
     }
@@ -384,30 +451,44 @@ impl Access {
             AccessPath::IndexRange(index) => (index.id, self.equality.len()),
             _ => unreachable!("point access handled above"),
         };
-        let mut prefix = id.to_be_bytes().to_vec();
+        let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
         for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
-            let value = eq.value.eval(outer, params, &[])?;
-            if value == Value::Null && !eq.allow_null {
+            let borrowed = eq.value.eval_borrow(outer, params, &[])?;
+            let value = borrowed.as_ref();
+            let nullable = table.columns[*column].nullable;
+            if value == ValueRef::Null && (!eq.allow_null || !nullable) {
                 return Ok(KeyRange::Empty);
             }
-            let value = match value.assign(table.types[*column]) {
+            let converted = match value.assign(table.types[*column]) {
                 Ok(value) => value,
                 Err(error) if error.kind() == ErrorKind::NumericOverflow => {
                     return Ok(KeyRange::Empty);
                 }
                 Err(error) => return Err(error),
             };
-            push_key(&mut prefix, &value);
+            push_col_key_ref(&mut prefix, converted, nullable);
         }
         let mut lower = prefix.clone();
         let mut upper = prefix_successor(&prefix);
         if let Some(next) = self.columns.get(eq_len) {
+            let next_nullable = table.columns[*next].nullable;
+            if !self.intervals.is_empty() && next_nullable {
+                // Non-NULL nullable values begin with `0x00`, while `NULL` begins
+                // with `0x01`. Every comparison interval excludes `NULL`, so cap
+                // `upper` before the trailing `0x01` NULL run.
+                let mut null_fence = prefix.clone();
+                null_fence.push(1);
+                if upper.as_ref().is_none_or(|old| null_fence < *old) {
+                    upper = Some(null_fence);
+                }
+            }
             for interval in &self.intervals {
-                let value = interval.value.eval(outer, params, &[])?;
-                if value == Value::Null {
+                let borrowed = interval.value.eval_borrow(outer, params, &[])?;
+                let value = borrowed.as_ref();
+                if value == ValueRef::Null {
                     return Ok(KeyRange::Empty);
                 }
-                let value = match value.assign(table.types[*next]) {
+                let converted = match value.assign(table.types[*next]) {
                     Ok(value) => value,
                     // A wider integer bound may lie outside this column's domain.
                     // Scan the equality prefix and allow the residual comparison to decide.
@@ -415,7 +496,7 @@ impl Access {
                     Err(error) => return Err(error),
                 };
                 let mut bound = prefix.clone();
-                push_key(&mut bound, &value);
+                push_col_key_ref(&mut bound, converted, next_nullable);
                 match interval.op {
                     Binary::Ge => {
                         if bound > lower {

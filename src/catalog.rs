@@ -1,11 +1,20 @@
 //! Transaction-scoped logical catalog, independent of native page identities.
 
-use std::{collections::HashSet, ops::Bound, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Bound,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::expr::Expr;
-use crate::storage::{CATALOG_VERSION, NEXT_OBJECT_ID, PhysicalTable, codec::prefix_successor};
+use crate::expr::{Expr, ExprKind};
+use crate::storage::{
+    CATALOG_VERSION, FastBuildHasher, NEXT_OBJECT_ID, PhysicalTable, codec::prefix_successor,
+};
 use crate::txn::TxnView;
 use crate::types::SqlType;
 use crate::{Error, ErrorKind, Result};
@@ -50,9 +59,17 @@ pub(crate) struct Table {
     pub(crate) checks: Vec<Expr>,
     pub(crate) foreign_keys: Vec<ForeignKey>,
     pub(crate) types: Vec<SqlType>,
+    #[serde(skip)]
+    pub(crate) layout: crate::storage::codec::RowLayout,
 }
 
 impl Table {
+    pub(crate) fn refresh_layout(&mut self) {
+        self.layout = crate::storage::codec::RowLayout::new(
+            self.columns.iter().map(|col| (col.ty, col.nullable)),
+        );
+    }
+
     pub(crate) fn column(&self, name: &str) -> Result<usize> {
         self.columns
             .iter()
@@ -101,12 +118,13 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
         return Err(corrupt("invalid catalog descriptor size"));
     }
     // The logical format owns these serialized types; changing their layout requires a migration.
-    let (table, remainder) = postcard::take_from_bytes::<Table>(bytes)
+    let (mut table, remainder) = postcard::take_from_bytes::<Table>(bytes)
         .map_err(|_| corrupt("malformed catalog descriptor"))?;
     if !remainder.is_empty() {
         return Err(corrupt("trailing bytes in catalog descriptor"));
     }
     validate_table(&table)?;
+    table.refresh_layout();
     Ok(table)
 }
 
@@ -170,6 +188,184 @@ fn validate_table(table: &Table) -> Result<()> {
     Ok(())
 }
 
+const MAX_CACHED_TABLES: usize = 4096;
+const DEFAULT_CATALOG_CACHE_LIMIT: usize = 8 * 1024 * 1024;
+const MAP_ENTRY_OVERHEAD: usize = 128;
+
+pub(crate) struct CatalogCache {
+    limit: usize,
+    charged: AtomicU64,
+    inner: RwLock<CatalogCacheInner>,
+}
+
+impl Default for CatalogCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_CATALOG_CACHE_LIMIT)
+    }
+}
+
+#[derive(Default)]
+struct CatalogCacheInner {
+    by_name: HashMap<Box<str>, Arc<Table>, FastBuildHasher>,
+    by_id: HashMap<u64, Arc<Table>, FastBuildHasher>,
+    all_tables: Option<(Arc<[Arc<Table>]>, usize)>,
+    bytes: usize,
+}
+
+fn expr_heap_bytes(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::Literal(val) => val.owned_size().saturating_sub(size_of::<crate::Value>()),
+        ExprKind::Unary(_, child) | ExprKind::Is(_, _, child) | ExprKind::Cast(child, _) => {
+            size_of::<Expr>().saturating_add(expr_heap_bytes(child))
+        }
+        ExprKind::Binary(_, left, right) => size_of::<Expr>()
+            .saturating_mul(2)
+            .saturating_add(expr_heap_bytes(left))
+            .saturating_add(expr_heap_bytes(right)),
+        ExprKind::Parameter(_) | ExprKind::Column(_) | ExprKind::Aggregate(_) => 0,
+    }
+}
+
+fn index_heap_bytes(index: &Index) -> usize {
+    index
+        .name
+        .capacity()
+        .saturating_add(index.columns.capacity().saturating_mul(size_of::<usize>()))
+}
+
+fn descriptor_charge(table: &Table) -> usize {
+    let mut bytes = size_of::<Table>()
+        .saturating_add(MAP_ENTRY_OVERHEAD)
+        .saturating_add(table.name.capacity())
+        .saturating_add(table.name.len())
+        .saturating_add(table.columns.capacity().saturating_mul(size_of::<Column>()))
+        .saturating_add(index_heap_bytes(&table.primary))
+        .saturating_add(table.indexes.capacity().saturating_mul(size_of::<Index>()))
+        .saturating_add(table.checks.capacity().saturating_mul(size_of::<Expr>()))
+        .saturating_add(
+            table
+                .foreign_keys
+                .capacity()
+                .saturating_mul(size_of::<ForeignKey>()),
+        )
+        .saturating_add(table.types.capacity().saturating_mul(size_of::<SqlType>()))
+        .saturating_add(
+            table
+                .columns
+                .len()
+                .saturating_mul(size_of::<usize>() + size_of::<(SqlType, bool)>()),
+        );
+    for col in &table.columns {
+        bytes = bytes.saturating_add(col.name.capacity());
+        if let Some(default) = &col.default {
+            bytes = bytes.saturating_add(expr_heap_bytes(default));
+        }
+    }
+    for index in &table.indexes {
+        bytes = bytes.saturating_add(index_heap_bytes(index));
+    }
+    for check in &table.checks {
+        bytes = bytes.saturating_add(expr_heap_bytes(check));
+    }
+    for fk in &table.foreign_keys {
+        bytes = bytes
+            .saturating_add(
+                fk.child_columns
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(
+                fk.parent_columns
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            );
+    }
+    bytes
+}
+
+impl CatalogCache {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            charged: AtomicU64::new(0),
+            inner: RwLock::new(CatalogCacheInner::default()),
+        }
+    }
+
+    pub(crate) fn charged_bytes(&self) -> u64 {
+        self.charged.load(Ordering::Acquire)
+    }
+
+    fn get_name(&self, name: &str) -> Option<Arc<Table>> {
+        self.inner.read().ok()?.by_name.get(name).cloned()
+    }
+
+    fn get_id(&self, id: u64) -> Option<Arc<Table>> {
+        self.inner.read().ok()?.by_id.get(&id).cloned()
+    }
+
+    fn get_all_tables(&self) -> Option<(Arc<[Arc<Table>]>, usize)> {
+        self.inner.read().ok()?.all_tables.clone()
+    }
+
+    fn set_all_tables(&self, tables: &[Arc<Table>], raw_bytes: usize) {
+        if tables.len() > MAX_CACHED_TABLES {
+            return;
+        }
+        let slice_overhead = tables.len().saturating_mul(size_of::<Arc<Table>>());
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        if guard.all_tables.is_some() {
+            return;
+        }
+        let mut extra = slice_overhead;
+        for table in tables {
+            if !guard.by_id.contains_key(&table.id) {
+                extra = extra.saturating_add(descriptor_charge(table));
+            }
+        }
+        if guard.bytes.saturating_add(extra) > self.limit {
+            return;
+        }
+        for table in tables {
+            guard.by_id.entry(table.id).or_insert_with(|| table.clone());
+        }
+        guard.bytes = guard.bytes.saturating_add(extra);
+        guard.all_tables = Some((Arc::from(tables), raw_bytes));
+        self.charged.store(guard.bytes as u64, Ordering::Release);
+    }
+
+    fn insert_verified(&self, table: Arc<Table>) {
+        let charge = descriptor_charge(&table);
+        if charge > self.limit / 2 {
+            return;
+        }
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        if guard.by_id.contains_key(&table.id) {
+            if !guard.by_name.contains_key(table.name.as_str()) {
+                guard.by_name.insert(table.name.as_str().into(), table);
+            }
+            return;
+        }
+        if guard.by_id.len() >= MAX_CACHED_TABLES || guard.bytes.saturating_add(charge) > self.limit
+        {
+            guard.by_name.clear();
+            guard.by_id.clear();
+            guard.all_tables = None;
+            guard.bytes = 0;
+        }
+        guard.bytes = guard.bytes.saturating_add(charge);
+        guard
+            .by_name
+            .insert(table.name.as_str().into(), table.clone());
+        guard.by_id.insert(table.id, table);
+        self.charged.store(guard.bytes as u64, Ordering::Release);
+    }
+}
+
 pub(crate) struct CatalogView<'txn> {
     txn: &'txn TxnView,
 }
@@ -180,6 +376,9 @@ impl<'txn> CatalogView<'txn> {
     }
 
     pub(crate) fn version(&self) -> Result<u64> {
+        if let Some(version) = self.txn.cacheable_catalog_version() {
+            return Ok(version);
+        }
         self.txn
             .with_value(PhysicalTable::Meta, CATALOG_VERSION, |value| {
                 decode_id(value.ok_or_else(|| corrupt("missing catalog version"))?)
@@ -187,6 +386,11 @@ impl<'txn> CatalogView<'txn> {
     }
 
     pub(crate) fn table_optional(&self, name: &str) -> Result<Option<Arc<Table>>> {
+        if let Some(cache) = self.txn.catalog_cache()
+            && let Some(table) = cache.get_name(name)
+        {
+            return Ok(Some(table));
+        }
         let id = self.txn.with_value(
             PhysicalTable::Catalog,
             &encode_name(TABLE_NAME, name),
@@ -198,6 +402,9 @@ impl<'txn> CatalogView<'txn> {
         let table = self.by_id(id)?;
         if table.name != name {
             return Err(corrupt("table name and descriptor do not agree"));
+        }
+        if let Some(cache) = self.txn.catalog_cache() {
+            cache.insert_verified(table.clone());
         }
         Ok(Some(table))
     }
@@ -211,7 +418,12 @@ impl<'txn> CatalogView<'txn> {
         })
     }
 
-    pub(crate) fn by_id(&self, id: u64) -> Result<Arc<Table>> {
+    fn by_id(&self, id: u64) -> Result<Arc<Table>> {
+        if let Some(cache) = self.txn.catalog_cache()
+            && let Some(table) = cache.get_id(id)
+        {
+            return Ok(table);
+        }
         let table = self
             .txn
             .with_value(PhysicalTable::Catalog, &id_key(id), |value| {
@@ -224,6 +436,17 @@ impl<'txn> CatalogView<'txn> {
     }
 
     pub(crate) fn tables(&self) -> Result<Vec<Arc<Table>>> {
+        if let Some(cache) = self.txn.catalog_cache()
+            && let Some((cached, raw_bytes)) = cache.get_all_tables()
+        {
+            if raw_bytes > self.txn.statement_limit() {
+                return Err(Error::new(
+                    ErrorKind::ResourceLimit,
+                    "catalog exceeds statement budget",
+                ));
+            }
+            return Ok(cached.to_vec());
+        }
         let mut tables = Vec::new();
         let mut bytes_seen = 0usize;
         self.txn.visit(
@@ -251,6 +474,9 @@ impl<'txn> CatalogView<'txn> {
                 Ok(true)
             },
         )?;
+        if let Some(cache) = self.txn.catalog_cache() {
+            cache.set_all_tables(&tables, bytes_seen);
+        }
         Ok(tables)
     }
 
@@ -345,9 +571,8 @@ pub(crate) fn drop_table(txn: &mut TxnView, table: &Table) -> Result<()> {
             PhysicalTable::Catalog,
             &encode_name(INDEX_NAME, &index.name),
         )?;
-        // Primary entries live in the rows key space; secondary query and uniqueness entries are separate.
+        // Primary entries live in the rows key space; secondary query and uniqueness entries share Indexes.
         delete_prefix(txn, PhysicalTable::Indexes, &index.id.to_be_bytes())?;
-        delete_prefix(txn, PhysicalTable::Unique, &index.id.to_be_bytes())?;
     }
     delete_prefix(txn, PhysicalTable::Rows, &table.id.to_be_bytes())?;
     txn.delete(

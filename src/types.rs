@@ -82,6 +82,27 @@ impl<'a> ValueRef<'a> {
         }
         Ok(value)
     }
+
+    #[inline]
+    pub(crate) fn integer(self) -> Result<i64> {
+        match self {
+            Self::Integer(value) => Ok(i64::from(value)),
+            Self::BigInt(value) => Ok(value),
+            _ => Err(Error::new(ErrorKind::TypeMismatch, "expected an integer")),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn truth(self) -> Result<Option<bool>> {
+        match self {
+            Self::Null => Ok(None),
+            Self::Boolean(value) => Ok(Some(value)),
+            _ => Err(Error::new(
+                ErrorKind::TypeMismatch,
+                "expected a Boolean expression",
+            )),
+        }
+    }
 }
 
 impl Value {
@@ -98,23 +119,14 @@ impl Value {
             }
     }
 
+    #[inline]
     pub(crate) fn integer(&self) -> Result<i64> {
-        match self {
-            Self::Integer(value) => Ok(i64::from(*value)),
-            Self::BigInt(value) => Ok(*value),
-            _ => Err(Error::new(ErrorKind::TypeMismatch, "expected an integer")),
-        }
+        ValueRef::from(self).integer()
     }
 
+    #[inline]
     pub(crate) fn truth(&self) -> Result<Option<bool>> {
-        match self {
-            Self::Null => Ok(None),
-            Self::Boolean(value) => Ok(Some(*value)),
-            _ => Err(Error::new(
-                ErrorKind::TypeMismatch,
-                "expected a Boolean expression",
-            )),
-        }
+        ValueRef::from(self).truth()
     }
 
     /// Assignment conversion permits lossless or checked integer-width changes.
@@ -166,6 +178,14 @@ pub(crate) enum Field {
 }
 
 impl Field {
+    pub(crate) fn owned_size(self) -> usize {
+        std::mem::size_of::<Value>()
+            + match self {
+                Self::Text { len, .. } | Self::Bytea { len, .. } => len,
+                _ => 0,
+            }
+    }
+
     fn value(self, bytes: &[u8]) -> ValueRef<'_> {
         match self {
             Self::Null => ValueRef::Null,
@@ -303,6 +323,10 @@ pub struct OwnedRow {
 }
 
 impl OwnedRow {
+    pub(crate) fn from_vec(values: Vec<Value>) -> Self {
+        Self { values }
+    }
+
     pub fn get(&self, index: usize) -> Option<ValueRef<'_>> {
         self.values.get(index).map(ValueRef::from)
     }

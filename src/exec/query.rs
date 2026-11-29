@@ -1,4 +1,4 @@
-//! Streaming input rows, nested loops, grouping, sorting and projection.
+//! Streaming input rows, hash/nested-loop joins, streaming & hash grouping, sorting and projection.
 
 use std::{
     cmp::Ordering,
@@ -6,12 +6,32 @@ use std::{
     sync::Arc,
 };
 
-use super::scan::SourceScan;
+use super::scan::{SourceScan, VisitStep};
 use super::{StatementStats, budget, row_size};
 use crate::expr::compare;
-use crate::plan::{Access, Aggregate, Order, PhysicalPlan, Select};
+use crate::plan::{Access, Aggregate, HashJoinSpec, Order, PhysicalPlan, Select};
+use crate::storage::{FastBuildHasher, codec::ColumnMask};
 use crate::txn::TxnView;
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
+
+fn clone_params_bounded(params: Params<'_>, cap: usize) -> Result<Vec<Value>> {
+    let total = params.iter().try_fold(0usize, |acc, param| {
+        let payload = match *param {
+            ValueRef::Text(text) => text.len(),
+            ValueRef::Bytea(bytes) => bytes.len(),
+            _ => 0,
+        };
+        acc.checked_add(size_of::<Value>().saturating_add(payload))
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))
+    })?;
+    budget(total, cap)?;
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(params.len())
+        .map_err(|error| Error::caused_by(ErrorKind::ResourceLimit, error))?;
+    owned.extend(params.iter().copied().map(Value::from));
+    Ok(owned)
+}
 
 pub(super) struct QueryStream {
     plan: Arc<PhysicalPlan>,
@@ -28,15 +48,17 @@ impl QueryStream {
         params: Params<'_>,
         offset: usize,
         limit: Option<usize>,
-    ) -> Self {
-        Self {
+        cap: usize,
+    ) -> Result<Self> {
+        let owned = clone_params_bounded(params, cap)?;
+        Ok(Self {
             plan,
-            params: params.iter().copied().map(Value::from).collect(),
+            params: owned,
             input: InputRows::default(),
             offset,
             limit,
             produced: 0,
-        }
+        })
     }
 
     pub(super) fn advance(
@@ -49,28 +71,274 @@ impl QueryStream {
             return Ok(false);
         }
         let PhysicalPlan::Select {
-            statement, access, ..
+            statement,
+            access,
+            source_masks,
+            hash_joins,
+            ..
         } = self.plan.as_ref()
         else {
             unreachable!()
         };
+        let cap = txn.statement_limit();
+        let params_bytes = row_size(&self.params)?;
         with_params(&self.params, |params| {
-            while let Some(row) = self.input.next(statement, access, txn, params, stats)? {
+            loop {
+                // Recompute remaining before every pull so consuming OFFSET across
+                // a batch boundary never over-requests keys on subsequent refills.
+                let remaining = self
+                    .limit
+                    .and_then(|limit| (limit - self.produced).checked_add(self.offset));
+                let Some(row) = self.input.next(
+                    statement,
+                    access,
+                    source_masks,
+                    hash_joins,
+                    txn,
+                    params,
+                    stats,
+                    remaining,
+                )?
+                else {
+                    return Ok(false);
+                };
                 if self.offset > 0 {
                     self.offset -= 1;
                     continue;
                 }
                 output.clear();
+                let base_live = row_size(row)?.saturating_add(params_bytes);
+                budget(base_live, cap)?;
+                let mut output_bytes = 0usize;
                 for expression in &statement.projection {
-                    output.push(expression.eval(row, params, &[])?);
+                    let value = expression.eval(row, params, &[])?;
+                    output_bytes =
+                        output_bytes
+                            .checked_add(value.owned_size())
+                            .ok_or_else(|| {
+                                Error::new(ErrorKind::ResourceLimit, "row memory size overflow")
+                            })?;
+                    budget(base_live.saturating_add(output_bytes), cap)?;
+                    output.push(value);
                 }
-                budget(row_size(output)?, txn.statement_limit())?;
+                budget(
+                    base_live
+                        .saturating_add(output_bytes)
+                        .saturating_add(self.input.total_hash_bytes()),
+                    cap,
+                )?;
                 self.produced += 1;
                 return Ok(true);
             }
-            Ok(false)
         })
     }
+}
+
+/// Streaming grouped aggregation over an access path that delivers identical
+/// group keys contiguously. Retains only O(1) group state and stops early on LIMIT.
+pub(super) struct StreamAggCursor {
+    plan: Arc<PhysicalPlan>,
+    params: Vec<Value>,
+    input: InputRows,
+    offset: usize,
+    limit: Option<usize>,
+    produced: usize,
+    pending_key: Option<Vec<Value>>,
+    pending_group: Option<Group>,
+    /// The first row of the next group stays in the single-source input
+    /// buffer until this key is consumed, even across separate cursor calls.
+    boundary_key: Option<Vec<Value>>,
+    exhausted: bool,
+}
+
+impl StreamAggCursor {
+    pub(super) fn new(
+        plan: Arc<PhysicalPlan>,
+        params: Params<'_>,
+        offset: usize,
+        limit: Option<usize>,
+        cap: usize,
+    ) -> Result<Self> {
+        let owned = clone_params_bounded(params, cap)?;
+        Ok(Self {
+            plan,
+            params: owned,
+            input: InputRows::default(),
+            offset,
+            limit,
+            produced: 0,
+            pending_key: None,
+            pending_group: None,
+            boundary_key: None,
+            exhausted: false,
+        })
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        txn: &TxnView,
+        stats: &mut StatementStats,
+        output: &mut Vec<Value>,
+    ) -> Result<bool> {
+        if self.exhausted || self.limit.is_some_and(|limit| self.produced >= limit) {
+            self.exhausted = true;
+            return Ok(false);
+        }
+        let PhysicalPlan::Select {
+            statement,
+            access,
+            source_masks,
+            hash_joins,
+            ..
+        } = self.plan.as_ref()
+        else {
+            unreachable!()
+        };
+        let cap = txn.statement_limit();
+        let params_bytes = row_size(&self.params)?;
+        with_params(&self.params, |params| {
+            loop {
+                if let Some(bkey) = self.boundary_key.take() {
+                    let row = &self.input.row;
+                    let mut next_group = Group::new(statement);
+                    next_group.add(statement, row, params)?;
+                    let live = params_bytes
+                        .saturating_add(group_cost(&bkey, &next_group)?)
+                        .saturating_add(row_size(row)?)
+                        .saturating_add(self.input.total_hash_bytes());
+                    budget(live, cap)?;
+                    self.pending_key = Some(bkey);
+                    self.pending_group = Some(next_group);
+                }
+                match self.input.next(
+                    statement,
+                    access,
+                    source_masks,
+                    hash_joins,
+                    txn,
+                    params,
+                    stats,
+                    None,
+                )? {
+                    Some(row) => {
+                        if let Some(pkey) = self.pending_key.as_ref()
+                            && group_key_matches(&statement.group, pkey, row, params)?
+                        {
+                            let group = self.pending_group.as_mut().unwrap();
+                            group.add(statement, row, params)?;
+                            let live = params_bytes
+                                .saturating_add(group_cost(
+                                    self.pending_key.as_ref().unwrap(),
+                                    group,
+                                )?)
+                                .saturating_add(row_size(row)?)
+                                .saturating_add(self.input.total_hash_bytes());
+                            budget(live, cap)?;
+                            continue;
+                        }
+                        let key = eval_group_key(&statement.group, row, params)?;
+                        if self.pending_group.is_none() {
+                            let mut next_group = Group::new(statement);
+                            next_group.add(statement, row, params)?;
+                            let live = params_bytes
+                                .saturating_add(group_cost(&key, &next_group)?)
+                                .saturating_add(row_size(row)?)
+                                .saturating_add(self.input.total_hash_bytes());
+                            budget(live, cap)?;
+                            self.pending_key = Some(key);
+                            self.pending_group = Some(next_group);
+                            continue;
+                        }
+                        let fkey = self.pending_key.take().unwrap();
+                        let fgroup = self.pending_group.take().unwrap();
+                        let boundary_bytes = row_size(&key)?
+                            .saturating_add(row_size(row)?)
+                            .saturating_add(2 * size_of::<Vec<Value>>());
+                        let fgroup_bytes = group_cost(&fkey, &fgroup)?;
+                        let base_live = params_bytes
+                            .saturating_add(fgroup_bytes)
+                            .saturating_add(boundary_bytes)
+                            .saturating_add(self.input.total_hash_bytes());
+                        budget(base_live, cap)?;
+                        self.boundary_key = Some(key);
+                        if let Some(having) = &statement.having
+                            && having.eval_truth(&fkey, params, &fgroup.totals)? != Some(true)
+                        {
+                            continue;
+                        }
+                        if self.offset > 0 {
+                            self.offset -= 1;
+                            continue;
+                        }
+                        output.clear();
+                        for expression in &statement.projection {
+                            output.push(expression.eval(&fkey, params, &fgroup.totals)?);
+                        }
+                        budget(base_live.saturating_add(row_size(output)?), cap)?;
+                        self.produced += 1;
+                        return Ok(true);
+                    }
+                    None => {
+                        self.exhausted = true;
+                        let Some((fkey, fgroup)) =
+                            self.pending_key.take().zip(self.pending_group.take())
+                        else {
+                            return Ok(false);
+                        };
+                        if let Some(having) = &statement.having
+                            && having.eval_truth(&fkey, params, &fgroup.totals)? != Some(true)
+                        {
+                            return Ok(false);
+                        }
+                        if self.offset > 0 {
+                            self.offset -= 1;
+                            return Ok(false);
+                        }
+                        output.clear();
+                        for expression in &statement.projection {
+                            output.push(expression.eval(&fkey, params, &fgroup.totals)?);
+                        }
+                        let live = params_bytes
+                            .saturating_add(group_cost(&fkey, &fgroup)?)
+                            .saturating_add(row_size(output)?)
+                            .saturating_add(self.input.total_hash_bytes());
+                        budget(live, cap)?;
+                        self.produced += 1;
+                        return Ok(true);
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn group_key_matches(
+    exprs: &[crate::expr::Expr],
+    current: &[Value],
+    row: &[Value],
+    params: Params<'_>,
+) -> Result<bool> {
+    if exprs.len() != current.len() {
+        return Ok(false);
+    }
+    for (expr, cur) in exprs.iter().zip(current) {
+        let val = expr.eval_borrow(row, params, &[])?;
+        if ValueRef::from(cur) != val.as_ref() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn eval_group_key(
+    exprs: &[crate::expr::Expr],
+    row: &[Value],
+    params: Params<'_>,
+) -> Result<Vec<Value>> {
+    exprs
+        .iter()
+        .map(|expr| expr.eval(row, params, &[]))
+        .collect()
 }
 
 fn with_params<T>(owned: &[Value], run: impl FnOnce(Params<'_>) -> T) -> T {
@@ -86,27 +354,44 @@ fn with_params<T>(owned: &[Value], run: impl FnOnce(Params<'_>) -> T) -> T {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn single_point(
     select: &Select,
     access: &Access,
+    mask: &ColumnMask,
     txn: &TxnView,
     params: Params<'_>,
     offset: usize,
     limit: Option<usize>,
     stats: &mut StatementStats,
 ) -> Result<Option<Vec<Value>>> {
-    if offset != 0 || limit == Some(0) {
+    if limit == Some(0) {
         return Ok(None);
     }
     let table = &select.sources[0].table;
     let mut scan = SourceScan::new(txn, table, access, &[], params, stats)?;
-    let Some(mut row) = scan.next(txn, table, access, txn.statement_limit(), stats)? else {
-        return Ok(None);
-    };
-    if !access.exact_predicate && !matches_predicate(select, &row, params)? {
+    let mut row = Vec::new();
+    if !scan.next_into(
+        txn,
+        table,
+        access,
+        mask,
+        txn.statement_limit(),
+        stats,
+        &mut row,
+    )? {
         return Ok(None);
     }
     budget(row_size(&row)?, txn.statement_limit())?;
+    if !access.exact_predicate && !matches_predicate(select, &row, params)? {
+        return Ok(None);
+    }
+    for term in &select.order {
+        let _ = term.expr.eval(&row, params, &[])?;
+    }
+    if offset != 0 {
+        return Ok(None);
+    }
     let mut output = Vec::with_capacity(select.projection.len());
     if select.projection.iter().enumerate().all(|(i, expr)| {
         matches!(expr.kind, crate::expr::ExprKind::Column(column)
@@ -114,34 +399,165 @@ pub(super) fn single_point(
     }) {
         // A simple distinct-column projection can transfer the decoded fields.
         for expr in &select.projection {
-            let crate::expr::ExprKind::Column(column) = expr.kind else { unreachable!() };
+            let crate::expr::ExprKind::Column(column) = expr.kind else {
+                unreachable!()
+            };
             output.push(std::mem::replace(&mut row[column], Value::Null));
         }
+        budget(row_size(&output)?, txn.statement_limit())?;
     } else {
-        for expr in &select.projection { output.push(expr.eval(&row, params, &[])?); }
+        let row_bytes = row_size(&row)?;
+        let mut output_bytes = 0usize;
+        for expr in &select.projection {
+            let value = expr.eval(&row, params, &[])?;
+            output_bytes = output_bytes
+                .checked_add(value.owned_size())
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            budget(
+                row_bytes.saturating_add(output_bytes),
+                txn.statement_limit(),
+            )?;
+            output.push(value);
+        }
     }
-    budget(row_size(&output)?, txn.statement_limit())?;
     Ok(Some(output))
+}
+
+/// Canonical join-key atom where `INTEGER` and `BIGINT` share one numeric
+/// representation (`Int(i64)`), matching `expr::compare` cross-width equality.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum JoinKeyAtom {
+    Boolean(bool),
+    Int(i64),
+    Text(String),
+    Bytea(Vec<u8>),
+}
+
+impl JoinKeyAtom {
+    fn from_value(value: &Value) -> Option<Self> {
+        Some(match value {
+            Value::Null => return None,
+            Value::Boolean(b) => Self::Boolean(*b),
+            Value::Integer(v) => Self::Int(i64::from(*v)),
+            Value::BigInt(v) => Self::Int(*v),
+            Value::Text(s) => Self::Text(s.clone()),
+            Value::Bytea(b) => Self::Bytea(b.clone()),
+        })
+    }
+
+    fn owned_size(&self) -> usize {
+        size_of::<Self>()
+            + match self {
+                Self::Text(s) => s.capacity(),
+                Self::Bytea(b) => b.capacity(),
+                _ => 0,
+            }
+    }
+}
+
+type JoinKey = smallvec::SmallVec<[JoinKeyAtom; 2]>;
+
+fn extract_join_key(row: &[Value], cols: &[usize]) -> Option<JoinKey> {
+    let mut key = JoinKey::with_capacity(cols.len());
+    for &col in cols {
+        key.push(JoinKeyAtom::from_value(row.get(col)?)?);
+    }
+    Some(key)
+}
+
+fn join_key_size(key: &JoinKey) -> usize {
+    key.iter().fold(size_of::<JoinKey>(), |acc, atom| {
+        acc.saturating_add(atom.owned_size())
+    })
+}
+
+struct HashBuild {
+    map: HashMap<JoinKey, Vec<Vec<Value>>, FastBuildHasher>,
+    bytes: usize,
+}
+
+enum JoinLevel {
+    Scan(Option<SourceScan>),
+    Hash {
+        table: Option<HashBuild>,
+        fallback: bool,
+        fallback_scan: Option<SourceScan>,
+        probe_key: Option<JoinKey>,
+        match_index: usize,
+        probing: bool,
+    },
+}
+
+impl JoinLevel {
+    fn hash_bytes(&self) -> usize {
+        match self {
+            Self::Hash {
+                table: Some(build), ..
+            } => build.bytes,
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Default)]
 struct InputRows {
     single: Option<SourceScan>,
-    levels: Vec<Option<SourceScan>>,
+    levels: Vec<JoinLevel>,
     row: Vec<Value>,
+    scratch: Vec<Value>,
     depth: usize,
     done: bool,
     started: bool,
 }
 
 impl InputRows {
+    fn total_hash_bytes(&self) -> usize {
+        self.levels
+            .iter()
+            .fold(0usize, |acc, lvl| acc.saturating_add(lvl.hash_bytes()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_with_hash_bytes<'a>(
+        &'a mut self,
+        select: &Select,
+        access: &[Access],
+        source_masks: &[ColumnMask],
+        hash_joins: &[Option<HashJoinSpec>],
+        txn: &TxnView,
+        params: Params<'_>,
+        stats: &mut StatementStats,
+    ) -> Result<Option<(&'a [Value], usize)>> {
+        if self
+            .next(
+                select,
+                access,
+                source_masks,
+                hash_joins,
+                txn,
+                params,
+                stats,
+                None,
+            )?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let hb = self.total_hash_bytes();
+        Ok(Some((&self.row, hb)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn next<'a>(
         &'a mut self,
         select: &Select,
         access: &[Access],
+        source_masks: &[ColumnMask],
+        hash_joins: &[Option<HashJoinSpec>],
         txn: &TxnView,
         params: Params<'_>,
         stats: &mut StatementStats,
+        remaining: Option<usize>,
     ) -> Result<Option<&'a [Value]>> {
         if self.done {
             return Ok(None);
@@ -168,7 +584,16 @@ impl InputRows {
                     stats,
                 )?)
             };
-            if scan.next_matching(txn, select, access, params, stats, &mut self.row)? {
+            if scan.next_matching(
+                txn,
+                select,
+                access,
+                &source_masks[0],
+                params,
+                stats,
+                remaining,
+                &mut self.row,
+            )? {
                 return Ok(Some(&self.row));
             }
             self.done = true;
@@ -176,42 +601,232 @@ impl InputRows {
             return Ok(None);
         }
         if !self.started {
-            self.levels.resize_with(select.sources.len(), || None);
+            self.levels = (0..select.sources.len())
+                .map(|depth| {
+                    if hash_joins.get(depth).is_some_and(Option::is_some) {
+                        JoinLevel::Hash {
+                            table: None,
+                            fallback: false,
+                            fallback_scan: None,
+                            probe_key: None,
+                            match_index: 0,
+                            probing: false,
+                        }
+                    } else {
+                        JoinLevel::Scan(None)
+                    }
+                })
+                .collect();
             self.started = true;
         }
-        let scan_budget = (txn.statement_limit() / select.sources.len()).max(1);
+        let hash_level_count = hash_joins.iter().filter(|h| h.is_some()).count().max(1);
+        let cap = txn.statement_limit();
+        let hash_budget = (cap / 2 / hash_level_count).max(1);
+        let scan_budget = (cap / select.sources.len()).max(1);
         loop {
-            let source = &select.sources[self.depth];
-            let access = &access[self.depth];
+            let depth = self.depth;
+            let source = &select.sources[depth];
+            let access = &access[depth];
+            let mask = &source_masks[depth];
             self.row.truncate(source.offset);
-            let scan = if let Some(scan) = &mut self.levels[self.depth] {
-                scan
-            } else {
-                self.levels[self.depth].insert(SourceScan::new(
-                    txn,
-                    &source.table,
-                    access,
-                    &self.row,
-                    params,
-                    stats,
-                )?)
-            };
-            if let Some(row) = scan.next(txn, &source.table, access, scan_budget, stats)? {
-                self.row.extend(row);
-                budget(row_size(&self.row)?, txn.statement_limit())?;
+            let outer_live = row_size(&self.row)?;
+            let other_hash = self.total_hash_bytes();
+            let mut matched = false;
+            match &mut self.levels[depth] {
+                JoinLevel::Scan(slot) => {
+                    let scan = if let Some(scan) = slot {
+                        scan
+                    } else {
+                        slot.insert(SourceScan::new(
+                            txn,
+                            &source.table,
+                            access,
+                            &self.row,
+                            params,
+                            stats,
+                        )?)
+                    };
+                    if scan.next_into(
+                        txn,
+                        &source.table,
+                        access,
+                        mask,
+                        scan_budget,
+                        stats,
+                        &mut self.scratch,
+                    )? {
+                        self.row.append(&mut self.scratch);
+                        matched = true;
+                    } else {
+                        *slot = None;
+                    }
+                }
+                JoinLevel::Hash {
+                    table,
+                    fallback,
+                    fallback_scan,
+                    probe_key,
+                    match_index,
+                    probing,
+                } => {
+                    let spec = hash_joins[depth].as_ref().expect("hash join spec");
+                    // An equality join cannot match a NULL key component. Wait for
+                    // a viable outer row before opening the inner scan or building
+                    // its hash table, including after a budget fallback.
+                    if !*probing
+                        && fallback_scan.is_none()
+                        && spec
+                            .outer_cols
+                            .iter()
+                            .any(|&column| self.row[column] == Value::Null)
+                    {
+                        self.depth -= 1;
+                        continue;
+                    }
+                    if !*fallback && table.is_none() {
+                        // Lazily build the inner hash table on first probe. Account for
+                        // the live outer row and any existing hash tables so the build
+                        // falls back cleanly before emitting any row if space is tight.
+                        let level_cap = hash_budget.min(
+                            cap.saturating_sub(other_hash)
+                                .saturating_sub(outer_live)
+                                .saturating_sub(scan_budget),
+                        );
+                        if level_cap == 0 {
+                            *fallback = true;
+                        } else {
+                            let mut build_scan =
+                                SourceScan::new(txn, &source.table, access, &[], params, stats)?;
+                            let mut map: HashMap<JoinKey, Vec<Vec<Value>>, FastBuildHasher> =
+                                HashMap::default();
+                            let mut used = 0usize;
+                            let mut exceeded = false;
+                            while build_scan.next_into(
+                                txn,
+                                &source.table,
+                                access,
+                                mask,
+                                scan_budget,
+                                stats,
+                                &mut self.scratch,
+                            )? {
+                                let Some(key) = extract_join_key(&self.scratch, &spec.inner_cols)
+                                else {
+                                    continue;
+                                };
+                                let inner_row = std::mem::take(&mut self.scratch);
+                                let bucket = map.entry(key);
+                                let entry_cost = row_size(&inner_row)?
+                                    .saturating_add(size_of::<Vec<Value>>())
+                                    .saturating_add(match &bucket {
+                                        std::collections::hash_map::Entry::Occupied(_) => 0,
+                                        std::collections::hash_map::Entry::Vacant(entry) => {
+                                            join_key_size(entry.key()).saturating_add(64)
+                                        }
+                                    });
+                                used = used.saturating_add(entry_cost);
+                                if used > level_cap {
+                                    exceeded = true;
+                                    break;
+                                }
+                                bucket.or_default().push(inner_row);
+                            }
+                            drop(build_scan);
+                            if exceeded {
+                                drop(map);
+                                *fallback = true;
+                            } else {
+                                *table = Some(HashBuild { map, bytes: used });
+                            }
+                        }
+                    }
+                    if *fallback {
+                        let scan = if let Some(scan) = fallback_scan {
+                            scan
+                        } else {
+                            fallback_scan.insert(SourceScan::new(
+                                txn,
+                                &source.table,
+                                access,
+                                &self.row,
+                                params,
+                                stats,
+                            )?)
+                        };
+                        if scan.next_into(
+                            txn,
+                            &source.table,
+                            access,
+                            mask,
+                            scan_budget,
+                            stats,
+                            &mut self.scratch,
+                        )? {
+                            self.row.append(&mut self.scratch);
+                            matched = true;
+                        } else {
+                            *fallback_scan = None;
+                        }
+                    } else {
+                        if !*probing {
+                            *probe_key = extract_join_key(&self.row, &spec.outer_cols);
+                            *match_index = 0;
+                            *probing = true;
+                        }
+                        let build = table.as_ref().expect("hash table built");
+                        if let Some(key) = probe_key.as_ref()
+                            && let Some(rows) = build.map.get(key)
+                            && *match_index < rows.len()
+                        {
+                            self.row.extend(rows[*match_index].iter().cloned());
+                            *match_index += 1;
+                            matched = true;
+                        } else {
+                            *probing = false;
+                            *probe_key = None;
+                            *match_index = 0;
+                        }
+                    }
+                }
+            }
+            if matched {
+                let row_bytes = row_size(&self.row)?;
+                let total_hash = self.total_hash_bytes();
+                if row_bytes.saturating_add(total_hash) > cap
+                    && let JoinLevel::Hash {
+                        table,
+                        fallback,
+                        probe_key,
+                        match_index,
+                        probing,
+                        ..
+                    } = &mut self.levels[depth]
+                    && !*fallback
+                    && *match_index == 1
+                {
+                    // Before any match has been emitted for this outer row, release
+                    // the hash table and replay the probe as a nested-loop scan so
+                    // wider outer rows do not hit ResourceLimit unnecessarily.
+                    *table = None;
+                    *fallback = true;
+                    *probing = false;
+                    *probe_key = None;
+                    *match_index = 0;
+                    continue;
+                }
+                budget(row_bytes.saturating_add(total_hash), cap)?;
                 if let Some(on) = &source.on
-                    && on.eval(&self.row, params, &[])?.truth()? != Some(true)
+                    && on.eval_truth(&self.row, params, &[])? != Some(true)
                 {
                     continue;
                 }
-                if self.depth + 1 < select.sources.len() {
+                if depth + 1 < select.sources.len() {
                     self.depth += 1;
                 } else if matches_predicate(select, &self.row, params)? {
                     return Ok(Some(&self.row));
                 }
             } else {
-                self.levels[self.depth] = None;
-                if self.depth == 0 {
+                if depth == 0 {
                     self.done = true;
                     return Ok(None);
                 }
@@ -227,7 +842,7 @@ pub(super) fn matches_predicate(
     params: Params<'_>,
 ) -> Result<bool> {
     select.predicate.as_ref().map_or(Ok(true), |predicate| {
-        Ok(predicate.eval(row, params, &[])?.truth()? == Some(true))
+        Ok(predicate.eval_truth(row, params, &[])? == Some(true))
     })
 }
 
@@ -246,11 +861,10 @@ fn project(
 
 pub(super) fn limits(select: &Select, params: Params<'_>) -> Result<(usize, Option<usize>)> {
     let number = |expr: &crate::expr::Expr| {
-        let value = expr.eval(&[], params, &[])?;
-        if value == Value::Null {
+        let Some(value) = expr.eval_i64(&[], params, &[])? else {
             return Ok(None);
-        }
-        let n = usize::try_from(value.integer()?).map_err(|_| {
+        };
+        let n = usize::try_from(value).map_err(|_| {
             Error::new(
                 ErrorKind::InvalidParameter,
                 "negative or out-of-range LIMIT or OFFSET",
@@ -300,8 +914,8 @@ fn output_size(row: &OutputRow) -> Result<usize> {
         .saturating_add(size_of::<OutputRow>()))
 }
 
-fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
-    for ((a, b), term) in a.order.iter().zip(&b.order).zip(terms) {
+fn compare_order_slices(a: &[Value], b: &[Value], terms: &[Order]) -> Ordering {
+    for ((a, b), term) in a.iter().zip(b).zip(terms) {
         let cmp = compare(a, b);
         let reverse = if *a == Value::Null || *b == Value::Null {
             term.nulls_first
@@ -313,6 +927,20 @@ fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
         }
     }
     Ordering::Equal
+}
+
+fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
+    compare_order_slices(&a.order, &b.order, terms)
+}
+
+#[inline]
+fn param_owned_size(param: ValueRef<'_>) -> usize {
+    let extra = match param {
+        ValueRef::Text(s) => s.len(),
+        ValueRef::Bytea(b) => b.len(),
+        _ => 0,
+    };
+    size_of::<Value>().saturating_add(extra)
 }
 
 struct RankedRow<'a> {
@@ -344,9 +972,12 @@ impl Eq for RankedRow<'_> {}
 
 /// Retain the best OFFSET + LIMIT rows. Even discarded rows must evaluate all
 /// expressions, so projection and sort errors remain observable.
+#[allow(clippy::too_many_arguments)]
 fn top_n(
     select: &Select,
     access: &[Access],
+    source_masks: &[ColumnMask],
+    hash_joins: &[Option<HashJoinSpec>],
     txn: &TxnView,
     params: Params<'_>,
     keep: usize,
@@ -359,31 +990,75 @@ fn top_n(
     let mut ordinal = 0usize;
     let slot = size_of::<RankedRow>();
     let cap = txn.statement_limit();
-    while let Some(values) = input.next(select, access, txn, params, stats)? {
+    let mut order_buf: Vec<Value> = Vec::with_capacity(select.order.len());
+    let mut computed_buf: smallvec::SmallVec<[(usize, Value); 4]> = smallvec::SmallVec::new();
+    while let Some((values, hash_bytes)) =
+        input.next_with_hash_bytes(select, access, source_masks, hash_joins, txn, params, stats)?
+    {
         let working = row_size(values)?;
-        let row = output_row(select, values, params, &[], true)?;
-        let payload = output_size(&row)? - size_of::<OutputRow>();
-        let candidate = RankedRow {
-            row,
-            terms: &select.order,
-            ordinal,
-        };
+        order_buf.clear();
+        let mut order_bytes = 0usize;
+        for term in &select.order {
+            let v = term.expr.eval(values, params, &[])?;
+            order_bytes = order_bytes
+                .checked_add(v.owned_size())
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            order_buf.push(v);
+        }
+        computed_buf.clear();
+        let mut proj_bytes = 0usize;
+        for (idx, expr) in select.projection.iter().enumerate() {
+            let elem_size = match &expr.kind {
+                crate::expr::ExprKind::Literal(v) => v.owned_size(),
+                crate::expr::ExprKind::Column(c) if *c < values.len() => values[*c].owned_size(),
+                crate::expr::ExprKind::Parameter(p) if *p < params.len() => {
+                    param_owned_size(params[*p])
+                }
+                _ => {
+                    let v = expr.eval(values, params, &[])?;
+                    let sz = v.owned_size();
+                    computed_buf.push((idx, v));
+                    sz
+                }
+            };
+            proj_bytes = proj_bytes
+                .checked_add(elem_size)
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+        }
+        let payload = proj_bytes.saturating_add(order_bytes);
+        let cur_ordinal = ordinal;
         ordinal += 1;
         let live = retained
             .saturating_add(working)
             .saturating_add(payload)
+            .saturating_add(hash_bytes)
             .saturating_add(slot);
         budget(
             live.saturating_add(heap.capacity().saturating_mul(slot)),
             cap,
         )?;
         if heap.len() == keep {
-            let mut worst = heap.peek_mut().unwrap();
-            if candidate < *worst {
-                retained -= output_size(&worst.row)? - size_of::<OutputRow>();
-                *worst = candidate;
-                retained += payload;
+            // `cur_ordinal > worst.ordinal`, so ties always sort after `worst`.
+            if !compare_order_slices(&order_buf, &heap.peek().unwrap().row.order, &select.order)
+                .is_lt()
+            {
+                continue;
             }
+            let mut proj_vals = Vec::with_capacity(select.projection.len());
+            let mut comp_iter = computed_buf.drain(..).peekable();
+            for (idx, expr) in select.projection.iter().enumerate() {
+                if comp_iter.peek().is_some_and(|(ci, _)| *ci == idx) {
+                    proj_vals.push(comp_iter.next().unwrap().1);
+                } else {
+                    proj_vals.push(expr.eval(values, params, &[])?);
+                }
+            }
+            let mut worst = heap.peek_mut().unwrap();
+            retained -= output_size(&worst.row)? - size_of::<OutputRow>();
+            std::mem::swap(&mut worst.row.order, &mut order_buf);
+            worst.row.values = proj_vals;
+            worst.ordinal = cur_ordinal;
+            retained += payload;
         } else {
             if heap.len() == heap.capacity() {
                 // Reserve geometrically, bounded by the actual inputs, K and free bytes.
@@ -401,7 +1076,25 @@ fn top_n(
                 }
                 heap.reserve_exact(capacity - heap.len());
             }
-            heap.push(candidate);
+            let mut proj_vals = Vec::with_capacity(select.projection.len());
+            let mut comp_iter = computed_buf.drain(..).peekable();
+            for (idx, expr) in select.projection.iter().enumerate() {
+                if comp_iter.peek().is_some_and(|(ci, _)| *ci == idx) {
+                    proj_vals.push(comp_iter.next().unwrap().1);
+                } else {
+                    proj_vals.push(expr.eval(values, params, &[])?);
+                }
+            }
+            let candidate_order =
+                std::mem::replace(&mut order_buf, Vec::with_capacity(select.order.len()));
+            heap.push(RankedRow {
+                row: OutputRow {
+                    values: proj_vals,
+                    order: candidate_order,
+                },
+                terms: &select.order,
+                ordinal: cur_ordinal,
+            });
             retained += payload;
         }
     }
@@ -448,17 +1141,16 @@ impl Group {
             let increment = match aggregate {
                 Aggregate::Count(None) => 1,
                 Aggregate::Count(Some(value)) => {
-                    if value.eval(row, params, &[])? == Value::Null {
+                    if value.eval_is_null(row, params, &[])? {
                         continue;
                     }
                     1
                 }
                 Aggregate::Sum(value) => {
-                    let value = value.eval(row, params, &[])?;
-                    if value == Value::Null {
+                    let Some(val) = value.eval_i64(row, params, &[])? else {
                         continue;
-                    }
-                    value.integer()?
+                    };
+                    val
                 }
             };
             let old = if *total == Value::Null {
@@ -475,15 +1167,19 @@ impl Group {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn materialize(
     select: &Select,
     access: &[Access],
+    source_masks: &[ColumnMask],
+    hash_joins: &[Option<HashJoinSpec>],
     txn: &TxnView,
     params: Params<'_>,
-    sort: bool,
+    flags: (bool, bool),
     limits: (usize, Option<usize>),
     stats: &mut StatementStats,
 ) -> Result<Vec<Vec<Value>>> {
+    let (sort, stream_aggregate) = flags;
     let (offset, limit) = limits;
     if limit == Some(0) {
         return Ok(Vec::new());
@@ -499,38 +1195,170 @@ pub(super) fn materialize(
         && let Some(keep) = limit.and_then(|n| n.checked_add(offset))
         && keep <= cap / size_of::<RankedRow>()
     {
-        return top_n(select, access, txn, params, keep, offset, stats);
+        return top_n(
+            select,
+            access,
+            source_masks,
+            hash_joins,
+            txn,
+            params,
+            keep,
+            offset,
+            stats,
+        );
     }
-    if grouped {
-        let mut groups: HashMap<Vec<Value>, Group> = HashMap::new();
-        if select.group.is_empty() {
-            let group = Group::new(select);
-            used = group_cost(&[], &group)?;
-            budget(used, cap)?;
-            groups.insert(Vec::new(), group);
-        }
-        while let Some(row) = input.next(select, access, txn, params, stats)? {
-            let key = select
-                .group
-                .iter()
-                .map(|expr| expr.eval(row, params, &[]))
-                .collect::<Result<Vec<_>>>()?;
-            use std::collections::hash_map::Entry;
-            let group = match groups.entry(key) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let group = Group::new(select);
-                    used = used.saturating_add(group_cost(entry.key(), &group)?);
-                    budget(used, cap)?;
-                    entry.insert(group)
-                }
-            };
+    if grouped && select.group.is_empty() {
+        // Ungrouped aggregate (e.g. SELECT COUNT(*), SUM(x)): always produces one
+        // group even on empty input, without allocating a HashMap.
+        let mut group = Group::new(select);
+        budget(group_cost(&[], &group)?, cap)?;
+        while let Some(row) = input.next(
+            select,
+            access,
+            source_masks,
+            hash_joins,
+            txn,
+            params,
+            stats,
+            None,
+        )? {
             group.add(select, row, params)?;
+            budget(
+                group_cost(&[], &group)?
+                    .saturating_add(row_size(row)?)
+                    .saturating_add(input.total_hash_bytes()),
+                cap,
+            )?;
+        }
+        drop(input);
+        let passes = match &select.having {
+            Some(having) => having.eval_truth(&[], params, &group.totals)? == Some(true),
+            None => true,
+        };
+        if passes {
+            let group_bytes = group_cost(&[], &group)?;
+            let row = output_row(select, &[], params, &group.totals, sort)?;
+            budget(group_bytes.saturating_add(output_size(&row)?), cap)?;
+            rows.push(row);
+        }
+    } else if grouped && stream_aggregate {
+        // Ordered streaming aggregate followed by a post-aggregate sort (e.g. ORDER BY COUNT(*)):
+        // only O(1) active group state is held during the scan.
+        let mut current_key: Option<Vec<Value>> = None;
+        let mut current_group: Option<Group> = None;
+        let emit_group = |key: Vec<Value>,
+                          group: Group,
+                          extra_live: usize,
+                          used: &mut usize,
+                          rows: &mut Vec<OutputRow>|
+         -> Result<()> {
+            if let Some(having) = &select.having
+                && having.eval_truth(&key, params, &group.totals)? != Some(true)
+            {
+                return Ok(());
+            }
+            let group_bytes = group_cost(&key, &group)?;
+            let row = output_row(select, &key, params, &group.totals, sort)?;
+            let row_bytes = output_size(&row)?;
+            budget(
+                used.saturating_add(row_bytes)
+                    .saturating_add(group_bytes)
+                    .saturating_add(extra_live),
+                cap,
+            )?;
+            *used = used.saturating_add(row_bytes);
+            rows.push(row);
+            Ok(())
+        };
+        while let Some(row) = input.next(
+            select,
+            access,
+            source_masks,
+            hash_joins,
+            txn,
+            params,
+            stats,
+            None,
+        )? {
+            if let Some(ckey) = current_key.as_ref()
+                && group_key_matches(&select.group, ckey, row, params)?
+            {
+                let group = current_group.as_mut().unwrap();
+                group.add(select, row, params)?;
+                let cur_bytes = group_cost(current_key.as_ref().unwrap(), group)?;
+                budget(
+                    used.saturating_add(cur_bytes)
+                        .saturating_add(row_size(row)?)
+                        .saturating_add(input.total_hash_bytes()),
+                    cap,
+                )?;
+                continue;
+            }
+            let key = eval_group_key(&select.group, row, params)?;
+            let mut next_group = Group::new(select);
+            next_group.add(select, row, params)?;
+            let row_bytes = row_size(row)?;
+            let next_bytes = group_cost(&key, &next_group)?;
+            let prev_bytes = match (current_key.as_ref(), current_group.as_ref()) {
+                (Some(pk), Some(pg)) => group_cost(pk, pg)?,
+                _ => 0,
+            };
+            let hash_bytes = input.total_hash_bytes();
+            budget(
+                used.saturating_add(prev_bytes)
+                    .saturating_add(next_bytes)
+                    .saturating_add(row_bytes)
+                    .saturating_add(hash_bytes),
+                cap,
+            )?;
+            if let (Some(prev_key), Some(prev_group)) =
+                (current_key.replace(key), current_group.replace(next_group))
+            {
+                emit_group(
+                    prev_key,
+                    prev_group,
+                    next_bytes.saturating_add(hash_bytes),
+                    &mut used,
+                    &mut rows,
+                )?;
+            }
+        }
+        drop(input);
+        if let (Some(last_key), Some(last_group)) = (current_key.take(), current_group.take()) {
+            emit_group(last_key, last_group, 0, &mut used, &mut rows)?;
+        }
+    } else if grouped {
+        let mut groups: HashMap<Vec<Value>, Group, FastBuildHasher> = HashMap::default();
+        let mut key_buf: Vec<Value> = Vec::with_capacity(select.group.len());
+        while let Some(row) = input.next(
+            select,
+            access,
+            source_masks,
+            hash_joins,
+            txn,
+            params,
+            stats,
+            None,
+        )? {
+            key_buf.clear();
+            for expr in &select.group {
+                key_buf.push(expr.eval(row, params, &[])?);
+            }
+            if let Some(group) = groups.get_mut(key_buf.as_slice()) {
+                group.add(select, row, params)?;
+                continue;
+            }
+            let mut group = Group::new(select);
+            used = used.saturating_add(group_cost(&key_buf, &group)?);
+            group.add(select, row, params)?;
+            let owned_key = std::mem::replace(&mut key_buf, Vec::with_capacity(select.group.len()));
+            groups.insert(owned_key, group);
+            budget(used.saturating_add(input.total_hash_bytes()), cap)?;
         }
         drop(input);
         for (key, group) in groups {
             if let Some(having) = &select.having
-                && having.eval(&key, params, &group.totals)?.truth()? != Some(true)
+                && having.eval_truth(&key, params, &group.totals)? != Some(true)
             {
                 continue;
             }
@@ -540,10 +1368,19 @@ pub(super) fn materialize(
             rows.push(row);
         }
     } else {
-        while let Some(row) = input.next(select, access, txn, params, stats)? {
+        while let Some(row) = input.next(
+            select,
+            access,
+            source_masks,
+            hash_joins,
+            txn,
+            params,
+            stats,
+            None,
+        )? {
             let row = output_row(select, row, params, &[], sort)?;
             used = used.saturating_add(output_size(&row)?);
-            budget(used, cap)?;
+            budget(used.saturating_add(input.total_hash_bytes()), cap)?;
             rows.push(row);
         }
     }
@@ -565,9 +1402,11 @@ fn group_cost(key: &[Value], group: &Group) -> Result<usize> {
 }
 
 /// Materialize a short, fixed-width result in a single reusable flat buffer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn short_range(
     select: &Select,
     access: &Access,
+    mask: &ColumnMask,
     txn: &TxnView,
     params: Params<'_>,
     mut offset: usize,
@@ -581,7 +1420,8 @@ pub(super) fn short_range(
     let max_bytes = limit
         .saturating_mul(width)
         .saturating_mul(size_of::<Value>());
-    if limit > 256
+    if width == 0
+        || limit > 256
         || max_bytes > txn.statement_limit() / 2
         || select.projection.iter().any(|expr| {
             matches!(
@@ -597,30 +1437,82 @@ pub(super) fn short_range(
         return Ok(Some(output));
     }
     let mut produced = 0;
+    let qualifying_limit = offset.checked_add(limit);
     let physical_limit = (access.covered && access.exact_predicate)
-        .then(|| offset.checked_add(limit))
+        .then_some(qualifying_limit)
         .flatten();
+    let direct_cols: Option<smallvec::SmallVec<[usize; 8]>> = select
+        .projection
+        .iter()
+        .map(|expr| match expr.kind {
+            crate::expr::ExprKind::Column(col) => Some(col),
+            _ => None,
+        })
+        .collect();
+    let row_limit = txn.statement_limit().saturating_sub(max_bytes);
+    let fixed_covered = access.covered
+        && match &access.path {
+            crate::plan::AccessPath::IndexRange(index) => {
+                let table = &select.sources[0].table;
+                index
+                    .columns
+                    .iter()
+                    .chain(&table.primary.columns)
+                    .all(|&c| {
+                        !matches!(
+                            table.types[c],
+                            crate::types::SqlType::Text | crate::types::SqlType::Bytea
+                        )
+                    })
+            }
+            _ => false,
+        };
+    let mut checked_fixed = false;
     // The plan guarantees the native scan order, while the residual determines
     // whether a candidate contributes to LIMIT.
-    super::scan::visit_range(txn, select, access, params, stats, physical_limit, |row| {
-        if !(access.exact_predicate || (access.index_residual && txn.is_read_only()))
-            && !matches_predicate(select, row, params)?
-        {
-            return Ok(true);
-        }
-        if offset > 0 {
-            offset -= 1;
-            return Ok(true);
-        }
-        budget(
-            row_size(row)?,
-            txn.statement_limit().saturating_sub(max_bytes),
-        )?;
-        for expr in &select.projection {
-            output.push(expr.eval(row, params, &[])?);
-        }
-        produced += 1;
-        Ok(produced < limit)
-    })?;
+    super::scan::visit_range(
+        txn,
+        select,
+        access,
+        mask,
+        params,
+        stats,
+        physical_limit,
+        qualifying_limit,
+        |row| {
+            if fixed_covered {
+                if !checked_fixed {
+                    budget(row.len().saturating_mul(size_of::<Value>()), row_limit)?;
+                    checked_fixed = true;
+                }
+            } else {
+                budget(row_size(row)?, row_limit)?;
+            }
+            if !(access.exact_predicate || (access.index_residual && txn.is_read_only()))
+                && !matches_predicate(select, row, params)?
+            {
+                return Ok(VisitStep::Skip);
+            }
+            if offset > 0 {
+                offset -= 1;
+                return Ok(VisitStep::Accepted);
+            }
+            if let Some(cols) = &direct_cols {
+                for &col in cols {
+                    output.push(row[col].clone());
+                }
+            } else {
+                for expr in &select.projection {
+                    output.push(expr.eval(row, params, &[])?);
+                }
+            }
+            produced += 1;
+            Ok(if produced < limit {
+                VisitStep::Accepted
+            } else {
+                VisitStep::Stop
+            })
+        },
+    )?;
     Ok(Some(output))
 }

@@ -126,3 +126,52 @@ fn a_read_lease_keeps_lifecycle_registration_until_it_is_released() {
     assert_eq!(admission.stats().connections, 0);
     assert!(admission.start_close().is_ok());
 }
+
+#[test]
+fn pre_wal_commit_rejections_preserve_writer_accounting_invariant() {
+    use std::time::Instant;
+    let admission = Admission::default();
+    let conn = admission.register_connection().unwrap();
+
+    // Connection-backed writer rejected with ResourceLimit during commit.
+    let mut cw = admission
+        .write_connection(&conn, WriteWait::NoWait, None)
+        .unwrap();
+    cw.started();
+    cw.finish_and_release_write(
+        &Err(crate::Error::new(ErrorKind::ResourceLimit, "batch limit")),
+        Some(Instant::now()),
+    );
+    drop(cw);
+
+    // Standalone writer rejected with ResourceLimit, plus one CommitUnknown.
+    let mut w1 = admission.write(WriteWait::NoWait, None).unwrap();
+    w1.started();
+    w1.finish_and_release_write(
+        &Err(crate::Error::new(
+            ErrorKind::ResourceLimit,
+            "same-key limit",
+        )),
+        Some(Instant::now()),
+    );
+    drop(w1);
+
+    let mut w2 = admission.write(WriteWait::NoWait, None).unwrap();
+    w2.started();
+    w2.finish_and_release_write(
+        &Err(crate::Error::new(ErrorKind::CommitUnknown, "uncertain")),
+        Some(Instant::now()),
+    );
+    drop(w2);
+
+    let stats = admission.stats();
+    assert_eq!(stats.admitted_writers, 3);
+    assert_eq!(stats.active_writers, 0);
+    assert_eq!(stats.committed_writes, 0);
+    assert_eq!(stats.rolled_back_writes, 2);
+    assert_eq!(stats.unknown_commits, 1);
+    assert_eq!(
+        stats.admitted_writers,
+        stats.committed_writes + stats.rolled_back_writes + stats.unknown_commits
+    );
+}
