@@ -440,37 +440,56 @@ struct Request {
 }
 
 impl Request {
-    fn conflicts<'a>(&self, keys: impl Iterator<Item = &'a Key>) -> bool {
-        keys.into_iter()
-            .any(|key| self.overlay.changes.contains_key(key) || self.dependencies.observes(key))
-    }
-
-    /// Symmetric conflict check against a sorted packed `History`: probes the
-    /// smaller side into the larger side to keep work O(min(R, H) log max(R, H)).
-    fn conflicts_history(&self, history: &History) -> bool {
-        let req_work = self
+    // Both the retained history and earlier writes in this group are sorted.
+    // Probe the smaller input and keep range dependencies half-open.
+    fn conflicts<'a>(
+        &self,
+        key_count: usize,
+        mut keys: impl Iterator<Item = &'a [u8]>,
+        contains: impl Fn(&[u8]) -> bool,
+        overlaps: impl Fn(&Interval) -> bool,
+    ) -> bool {
+        let request_keys = self
             .overlay
             .changes
             .len()
             .saturating_add(self.dependencies.points.len())
             .saturating_add(self.dependencies.intervals.len());
-        if req_work < history.len() {
-            self.overlay.changes.keys().any(|key| history.contains(key))
-                || self
-                    .dependencies
-                    .points
-                    .iter()
-                    .any(|key| history.contains(key))
-                || self
-                    .dependencies
-                    .intervals
-                    .iter()
-                    .any(|interval| history.has_key_in_interval(interval))
+        if request_keys < key_count {
+            self.overlay.changes.keys().any(|key| contains(key))
+                || self.dependencies.points.iter().any(|key| contains(key))
+                || self.dependencies.intervals.iter().any(overlaps)
         } else {
-            history.iter().any(|key| {
+            keys.any(|key| {
                 self.overlay.changes.contains_key(key) || self.dependencies.observes(key)
             })
         }
+    }
+
+    fn conflicts_history(&self, history: &History) -> bool {
+        self.conflicts(
+            history.len(),
+            history.iter(),
+            |key| history.contains(key),
+            |interval| history.has_key_in_interval(interval),
+        )
+    }
+
+    fn conflicts_written(&self, written: &BTreeSet<Key>) -> bool {
+        self.conflicts(
+            written.len(),
+            written.iter().map(Vec::as_slice),
+            |key| written.contains(key),
+            |interval| {
+                written
+                    .range::<[u8], _>((
+                        Bound::Included(interval.lower.as_slice()),
+                        Bound::Excluded(interval.upper.as_slice()),
+                    ))
+                    .next()
+                    .is_some()
+            },
+        )
     }
 }
 
@@ -760,9 +779,10 @@ impl Core {
                         || state
                             .history
                             .iter()
-                            .filter(|r| r.epoch > request.epoch)
+                            .rev()
+                            .take_while(|r| r.epoch > request.epoch)
                             .any(|r| request.conflicts_history(r))
-                        || request.conflicts(written.iter());
+                        || request.conflicts_written(&written);
                     if conflicting {
                         rejected_replies.push(request.reply.take());
                         continue;
@@ -1941,6 +1961,81 @@ impl RangeCursor {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_small_writer_probes_only_its_dependencies_and_edits() -> Result<()> {
+        use std::cell::Cell;
+        let written: BTreeSet<_> = (0..8192u32).map(|n| n.to_be_bytes().to_vec()).collect();
+        let mut dependencies = Dependencies::default();
+        dependencies.point(
+            &key(PhysicalTable::Meta, layout::CATALOG_VERSION),
+            usize::MAX,
+        )?;
+        let mut overlay = Overlay::default();
+        overlay.put(
+            key(PhysicalTable::Rows, b"next"),
+            Some(b"value"),
+            usize::MAX,
+        )?;
+        let request = Request {
+            epoch: 0,
+            overlay,
+            dependencies,
+            reply: None,
+        };
+        let probes = Cell::new(0);
+        assert!(!request.conflicts(
+            written.len(),
+            written.iter().map(|_| panic!("walked the group write set")),
+            |key| {
+                probes.set(probes.get() + 1);
+                written.contains(key)
+            },
+            |_| panic!("unexpected range probe"),
+        ));
+        assert_eq!(probes.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn group_and_history_probes_match_point_write_and_range_dependencies() -> Result<()> {
+        let mut dependencies = Dependencies::default();
+        dependencies.point(b"point", usize::MAX)?;
+        dependencies.range(
+            &Interval {
+                lower: b"range-a".to_vec(),
+                upper: b"range-c".to_vec(),
+            },
+            usize::MAX,
+        )?;
+        let mut overlay = Overlay::default();
+        overlay.put(b"write".to_vec(), None, usize::MAX)?;
+        let request = Request {
+            epoch: 0,
+            overlay,
+            dependencies,
+            reply: None,
+        };
+        for (key, conflict) in [
+            (b"point".as_slice(), true),
+            (b"write", true),
+            (b"range-a", true),
+            (b"range-b", true),
+            (b"range-c", false),
+            (b"absent", false),
+        ] {
+            for padding in [0, 32] {
+                let mut written: BTreeSet<_> = (0..padding)
+                    .map(|i: u32| i.to_be_bytes().to_vec())
+                    .collect();
+                written.insert(key.to_vec());
+                assert_eq!(request.conflicts_written(&written), conflict);
+                let history = History::from_sorted_keys(1, written);
+                assert_eq!(request.conflicts_history(&history), conflict);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn published_read_guard_can_move_and_keeps_its_old_snapshot() -> Result<()> {
