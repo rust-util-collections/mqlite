@@ -25,7 +25,7 @@ sequenceDiagram
     end
 ```
 
-A lone writer can execute the same commit path directly. Bounded history and private memory limits protect the process. A writer older than retained history may be rejected. Admission cancellation and positive timeouts apply before a writer starts. Maintenance separately waits for connections and transactions to drain. [Coordinator and snapshot publication](../../src/storage/mmdb_store.rs)
+A lone writer executes the commit path directly on its calling thread, and concurrent followers queue behind the active leader and take over inline via `BecomeLeader` without a background worker hop. The leader commits the combined `WriteBatch` and captures the resulting `ArcSnapshot` atomically through `DB::write_and_snapshot`, invalidating sharded `ReadCache` entries and carrying forward `CatalogCache` across non-DDL commits before publishing the next `Published` root. Per-connection atomic counters track reader/writer activity without taking the global admission mutex on normal read/write entry. Bounded history and private memory limits protect the process. A writer older than retained history may be rejected. Admission cancellation and positive timeouts apply before a writer starts. Maintenance separately waits for connections and transactions to drain. [Coordinator and snapshot publication](../../src/storage/mmdb_store.rs)
 
 ## Session state and result delivery
 

@@ -4,8 +4,8 @@ A SQL primary-key lookup can reach MMDB after a logical row-cache miss. A native
 
 | Read path | Proposal and verified scope |
 |---|---|
-| Cold index leaf | Probe the leaf cache once. A cold scalar hit needs one leaf probe and one data probe. Index admission remains independent of data admission. |
-| Uncached scalar value | Small matches can use reusable scratch. When the read already owns a large decoded buffer, retain the matching slice without making another full value copy where that fits the native ownership policy. Verify compressed and uncompressed data and use the pin after closing the store. |
-| Ordinary SQL point query | The proposed mqlite adapter requests data-cache admission on its published-snapshot scalar path. It benefits from a removed duplicate leaf probe on a miss. The native no-admission allocation result applies to calls that actually disable data admission. |
+| Cold index leaf | Probe the 64-shard Clock leaf cache once, with lock-free `verified_slot` ordered-bound caching. A cold scalar hit needs one leaf probe and one data probe. Index admission remains independent of data admission. |
+| Uncached scalar value | `DB::with_value` / `Snapshot::with_value` borrow memtable, cached SST or thread-local `COLD_BLOCK_SCRATCH` slices with zero heap allocation; `get_many_pinned_into` reuses caller buffers across grouped index-to-row lookups. |
+| Ordinary SQL point query | The mqlite adapter probes its sharded Clock `ReadCache` first, uses `DB::with_value` for uncached/writer scalar reads without double-caching row blocks (`fill_cache = false` when `ReadCache` admits the row), and uses `read_pinned` for zero-copy point cursors. |
 
 Compare returned values at identical snapshots, including missing keys, empty values, deletes and versions across block boundaries. Validate cold, warm and independent index-admission paths. Translate an engine operation count into a SQL latency or throughput claim only after measuring that SQL workload. [SQL review](sql-mmdb-review.md) · [Comparison protocol](../reference/performance-acceptance.md)

@@ -66,12 +66,12 @@ flowchart LR
     P --> R["Reopen target"]
 ```
 
-| v1 stream field | Encoding |
+| Stream field | Encoding |
 |---|---|
-| Identity and format version | 17 ASCII bytes `mqlite-logical-v1` followed by a big-endian `u32` |
+| Identity and format version | 17 ASCII bytes `mqlite-logical-v1` followed by a big-endian `u32` logical format version (`2`) |
 | Source allocator, catalog generation, table descriptor count | Three big-endian `u64` values |
-| Catalog descriptors | Canonical v1 catalog descriptors in increasing table ID order, each prefixed with a big-endian `u32` byte length |
-| Rows | Tag 1, length-prefixed logical primary key and length-prefixed typed row, in strictly increasing key order |
+| Catalog descriptors | Canonical v2 catalog descriptors in increasing table ID order, each prefixed with a big-endian `u32` byte length |
+| Rows | Tag 1, length-prefixed logical primary key and length-prefixed v2 row bytes, in strictly increasing key order |
 | End and digest | Tag 0, big-endian `u64` row count and the 32-byte SHA-256 of all preceding fields. Reject trailing data. |
 
 Import preserves catalog IDs and the allocator high-water mark. It rebuilds indexes and unique guards in bounded batches and checks foreign keys once all tables are loaded. A malformed stream or failed verification leaves the final target unpublished. If reopen fails after publication, the target remains available for inspection. The digest detects accidental damage. [Logical round trips and corruption cases](../../tests/logical_migration.rs)
