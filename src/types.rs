@@ -221,6 +221,10 @@ impl Fields {
 #[derive(Clone, Copy)]
 enum RowRepr<'a> {
     Owned(&'a [Value]),
+    Inline {
+        values: [ValueRef<'a>; 4],
+        len: usize,
+    },
     Encoded {
         bytes: &'a [u8],
         fields: &'a [Field],
@@ -231,6 +235,7 @@ impl<'a> RowRepr<'a> {
     fn len(self) -> usize {
         match self {
             Self::Owned(values) => values.len(),
+            Self::Inline { len, .. } => len,
             Self::Encoded { fields, .. } => fields.len(),
         }
     }
@@ -238,6 +243,7 @@ impl<'a> RowRepr<'a> {
     fn get(self, index: usize) -> Option<ValueRef<'a>> {
         match self {
             Self::Owned(values) => values.get(index).map(ValueRef::from),
+            Self::Inline { values, len } => (index < len).then(|| values[index]),
             Self::Encoded { bytes, fields } => fields.get(index).map(|field| field.value(bytes)),
         }
     }
@@ -257,6 +263,13 @@ impl<'a> From<&'a [Value]> for RowRef<'a> {
 }
 
 impl<'a> RowRef<'a> {
+    pub(crate) fn from_inline(values: [ValueRef<'a>; 4], len: usize) -> Self {
+        debug_assert!(len <= values.len());
+        Self {
+            repr: RowRepr::Inline { values, len },
+        }
+    }
+
     pub(crate) fn from_encoded(bytes: &'a [u8], fields: &'a Fields) -> Self {
         Self {
             repr: RowRepr::Encoded {

@@ -314,6 +314,63 @@ pub(super) fn choose(
 }
 
 impl Access {
+    pub(crate) fn is_full_table_scan(&self) -> bool {
+        matches!(self.path, AccessPath::RowRange)
+            && self.equality.is_empty()
+            && self.intervals.is_empty()
+    }
+
+    /// Return `true` when this access path delivers all rows with identical
+    /// `GROUP BY` keys contiguously, allowing streaming aggregation.
+    ///
+    /// Constant group keys (`Literal`, `Parameter`, or equality-fixed columns)
+    /// impose no ordering requirement; the remaining non-constant group columns
+    /// must match a prefix of the access path's non-fixed key columns in any
+    /// permutation.
+    pub(crate) fn streams_group(&self, group: &[Expr]) -> bool {
+        if group.is_empty() {
+            return false;
+        }
+        if matches!(
+            self.path,
+            AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
+        ) {
+            return true;
+        }
+        let fixed = self.equality.len();
+        let fixed_cols = &self.columns[..fixed];
+        let mut needed: Vec<usize> = Vec::new();
+        for expr in group {
+            match &expr.kind {
+                ExprKind::Literal(_) | ExprKind::Parameter(_) => continue,
+                ExprKind::Column(col) => {
+                    if fixed_cols.contains(col) {
+                        continue;
+                    }
+                    if !needed.contains(col) {
+                        needed.push(*col);
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if needed.is_empty() {
+            return true;
+        }
+        let mut ordered_prefix: Vec<usize> = Vec::new();
+        for &col in &self.columns[fixed..] {
+            if fixed_cols.contains(&col) || ordered_prefix.contains(&col) {
+                continue;
+            }
+            ordered_prefix.push(col);
+            if ordered_prefix.len() == needed.len() {
+                break;
+            }
+        }
+        ordered_prefix.len() == needed.len()
+            && needed.iter().all(|col| ordered_prefix.contains(col))
+    }
+
     /// Build an exact point key without heap allocation for common fixed-width
     /// keys, and without copying variable-length parameter or literal values.
     pub(crate) fn point_key(

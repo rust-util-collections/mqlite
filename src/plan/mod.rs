@@ -82,6 +82,12 @@ pub(crate) enum BoundStatement {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct HashJoinSpec {
+    pub(crate) outer_cols: Vec<usize>,
+    pub(crate) inner_cols: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum PhysicalPlan {
     Noop,
     CreateTable(Table),
@@ -96,6 +102,8 @@ pub(crate) enum PhysicalPlan {
         statement: Select,
         access: Vec<Access>,
         sort: bool,
+        stream_aggregate: bool,
+        hash_joins: Vec<Option<HashJoinSpec>>,
         /// (source column, output slot) sorted by source column for one-pass decoding.
         point_projection: Option<Box<[(usize, usize)]>>,
     },
@@ -192,6 +200,48 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                     .collect()
             };
             covered_inputs.extend(statement.predicate.iter());
+            let group_order: Option<Vec<Order>> =
+                if single && grouped && !statement.group.is_empty() {
+                    if !statement.order.is_empty() {
+                        statement
+                            .order
+                            .iter()
+                            .map(|term| match term.expr.kind {
+                                crate::expr::ExprKind::Column(g_idx) => {
+                                    let group_expr = statement.group.get(g_idx)?;
+                                    if matches!(group_expr.kind, crate::expr::ExprKind::Column(_)) {
+                                        Some(Order {
+                                            expr: group_expr.clone(),
+                                            ascending: term.ascending,
+                                            nulls_first: term.nulls_first,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        let cols: Option<Vec<Order>> = statement
+                            .group
+                            .iter()
+                            .filter_map(|expr| match expr.kind {
+                                crate::expr::ExprKind::Literal(_)
+                                | crate::expr::ExprKind::Parameter(_) => None,
+                                crate::expr::ExprKind::Column(_) => Some(Some(Order {
+                                    expr: expr.clone(),
+                                    ascending: true,
+                                    nulls_first: false,
+                                })),
+                                _ => Some(None),
+                            })
+                            .collect();
+                        cols.filter(|v| !v.is_empty())
+                    }
+                } else {
+                    None
+                };
             for source in &statement.sources {
                 let (predicate, order) = if single {
                     (
@@ -199,7 +249,7 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                         if !grouped {
                             statement.order.as_slice()
                         } else {
-                            &[]
+                            group_order.as_deref().unwrap_or(&[])
                         },
                     )
                 } else {
@@ -215,7 +265,33 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                     !single,
                 ));
             }
-            let sort = !statement.order.is_empty() && (grouped || !single || !access[0].ordered);
+            let stream_aggregate = single
+                && grouped
+                && !statement.group.is_empty()
+                && access[0].streams_group(&statement.group);
+            let grouped_order_satisfied =
+                stream_aggregate && group_order.is_some() && access[0].ordered;
+            let sort = !statement.order.is_empty()
+                && if grouped {
+                    !grouped_order_satisfied
+                } else {
+                    !single || !access[0].ordered
+                };
+            let hash_joins = if statement.sources.len() >= 2 {
+                statement
+                    .sources
+                    .iter()
+                    .enumerate()
+                    .map(|(depth, _)| {
+                        if depth == 0 || !access[depth].is_full_table_scan() {
+                            return None;
+                        }
+                        extract_hash_join(&statement.sources, depth, statement.predicate.as_ref())
+                    })
+                    .collect()
+            } else {
+                vec![None; statement.sources.len()]
+            };
             let point_projection = if single
                 && !grouped
                 && access[0].exact_predicate
@@ -241,6 +317,8 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                 statement,
                 access,
                 sort,
+                stream_aggregate,
+                hash_joins,
                 point_projection,
             }
         }
@@ -250,6 +328,100 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
     })
 }
 
+fn extract_hash_join(
+    sources: &[Source],
+    depth: usize,
+    predicate: Option<&Expr>,
+) -> Option<HashJoinSpec> {
+    let source = &sources[depth];
+    // Never prune pairs before evaluating a fallible ON expression (e.g. 1/d > 0).
+    if source.on.as_ref().is_some_and(|on| !is_infallible_expr(on)) {
+        return None;
+    }
+    let start = source.offset;
+    let end = start + source.table.columns.len();
+    let mut outer_cols = Vec::new();
+    let mut inner_cols = Vec::new();
+    let mut collect = |expr: &Expr| {
+        fn walk(
+            expr: &Expr,
+            start: usize,
+            end: usize,
+            outer_cols: &mut Vec<usize>,
+            inner_cols: &mut Vec<usize>,
+        ) {
+            use crate::expr::{Binary, ExprKind};
+            match &expr.kind {
+                ExprKind::Binary(Binary::And, left, right) => {
+                    walk(left, start, end, outer_cols, inner_cols);
+                    walk(right, start, end, outer_cols, inner_cols);
+                }
+                ExprKind::Binary(Binary::Eq, left, right) => {
+                    if let (ExprKind::Column(a), ExprKind::Column(b)) = (&left.kind, &right.kind) {
+                        let pair = if *a < start && *b >= start && *b < end {
+                            Some((*a, *b - start))
+                        } else if *b < start && *a >= start && *a < end {
+                            Some((*b, *a - start))
+                        } else {
+                            None
+                        };
+                        if let Some((outer, inner)) = pair
+                            && !outer_cols
+                                .iter()
+                                .zip(inner_cols.iter())
+                                .any(|(&o, &i)| o == outer && i == inner)
+                        {
+                            outer_cols.push(outer);
+                            inner_cols.push(inner);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk(expr, start, end, &mut outer_cols, &mut inner_cols);
+    };
+    if let Some(on) = &source.on {
+        collect(on);
+    }
+    // Only pull equi-join predicates from WHERE when WHERE and every remaining
+    // join's ON clause are infallible so pruning cannot suppress a runtime error.
+    if let Some(pred) = predicate
+        && is_infallible_expr(pred)
+        && sources[depth..]
+            .iter()
+            .all(|s| s.on.as_ref().is_none_or(is_infallible_expr))
+    {
+        collect(pred);
+    }
+    (!outer_cols.is_empty()).then_some(HashJoinSpec {
+        outer_cols,
+        inner_cols,
+    })
+}
+
+fn is_infallible_expr(expr: &Expr) -> bool {
+    use crate::expr::{Binary, ExprKind};
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Column(_) => true,
+        ExprKind::Is(_, _, child) => is_infallible_expr(child),
+        ExprKind::Unary(crate::expr::Unary::Not, child) => is_infallible_expr(child),
+        ExprKind::Binary(
+            Binary::And
+            | Binary::Or
+            | Binary::Eq
+            | Binary::Ne
+            | Binary::Lt
+            | Binary::Le
+            | Binary::Gt
+            | Binary::Ge,
+            left,
+            right,
+        ) => is_infallible_expr(left) && is_infallible_expr(right),
+        _ => false,
+    }
+}
+
 impl PhysicalPlan {
     pub(crate) fn description(&self) -> String {
         match self {
@@ -257,6 +429,8 @@ impl PhysicalPlan {
                 statement,
                 access,
                 sort,
+                stream_aggregate,
+                hash_joins,
                 ..
             } => {
                 let mut parts = Vec::new();
@@ -267,7 +441,12 @@ impl PhysicalPlan {
                     parts.push("Constant".to_owned());
                 }
                 if parts.len() > 1 {
-                    parts.push("NestedLoop".into());
+                    let has_hash = hash_joins.iter().any(Option::is_some);
+                    parts.push(if has_hash {
+                        "HashJoin".into()
+                    } else {
+                        "NestedLoop".into()
+                    });
                     if statement.sources.iter().any(|source| source.on.is_some()) {
                         parts.push("JoinFilter".into());
                     }
@@ -285,7 +464,11 @@ impl PhysicalPlan {
                     || !statement.group.is_empty()
                     || statement.having.is_some();
                 if grouped {
-                    parts.push("Aggregate".into());
+                    parts.push(if *stream_aggregate {
+                        "StreamAggregate".into()
+                    } else {
+                        "Aggregate".into()
+                    });
                 }
                 if statement.having.is_some() {
                     parts.push("HavingFilter".into());
@@ -301,7 +484,7 @@ impl PhysicalPlan {
                     parts.push("Offset".into());
                 }
                 if statement.limit.is_some() {
-                    parts.push(if grouped || *sort {
+                    parts.push(if (grouped && !*stream_aggregate) || *sort {
                         "Limit[after_materialization]".into()
                     } else {
                         "Limit[stop_after_qualifying_output]".into()

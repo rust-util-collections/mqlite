@@ -246,6 +246,7 @@ pub(super) enum Permit {
         ticket: u64,
         granted: Instant,
         finished: bool,
+        released: bool,
         started: bool,
         ddl: bool,
     },
@@ -264,21 +265,34 @@ impl Permit {
         }
     }
 
-    pub(super) fn finish_write(&mut self, result: &Result<()>, commit: bool, duration: Duration) {
-        let (admission, finished, ddl) = match self {
-            Self::Write {
-                admission,
-                finished,
-                ddl,
-                ..
-            } => (admission, finished, *ddl),
-            _ => return,
+    /// Record write commit/rollback metrics and release the writer ticket in a
+    /// single admission lock acquisition, avoiding a second lock in `Drop`.
+    pub(super) fn finish_and_release_write(
+        &mut self,
+        result: &Result<()>,
+        commit: bool,
+        duration: Duration,
+    ) {
+        let Self::Write {
+            admission,
+            ticket,
+            granted,
+            finished,
+            released,
+            ddl,
+            ..
+        } = self
+        else {
+            return;
         };
+        if *released {
+            return;
+        }
         let mut state = admission.0.state.lock().unwrap();
         if commit {
             state.stats.writer_commit += duration;
             state.stats.writer_commit_times.observe(duration);
-            if ddl {
+            if *ddl {
                 state.stats.ddl_writer_commit += duration;
                 state.stats.ddl_writer_commit_times.observe(duration);
             }
@@ -299,7 +313,11 @@ impl Permit {
             }
             Err(_) => {}
         }
+        state.writers.remove(ticket);
+        state.stats.record_hold(granted.elapsed(), *ddl);
         *finished = true;
+        *released = true;
+        admission.0.changed.notify_all();
     }
 }
 
@@ -320,9 +338,13 @@ impl Drop for Permit {
                 ticket,
                 granted,
                 finished,
+                released,
                 started,
                 ddl,
             } => {
+                if *released {
+                    return;
+                }
                 let mut state = admission.0.state.lock().unwrap();
                 state.writers.remove(ticket);
                 state.stats.record_hold(granted.elapsed(), *ddl);
@@ -444,17 +466,20 @@ impl Admission {
             ticket,
             granted,
             finished: false,
+            released: false,
             started: false,
             ddl: false,
         })
     }
 
     pub(super) fn check_commit_allowed(&self) -> Result<()> {
-        let state = self.0.state.lock().unwrap();
-        if state.lifecycle == Lifecycle::Maintenance {
+        let lifecycle = self.0.lifecycle.load(Ordering::Acquire);
+        if lifecycle == Lifecycle::Open as u8 || lifecycle == Lifecycle::Maintenance as u8 {
             Ok(())
+        } else if lifecycle == Lifecycle::Faulted as u8 {
+            ready_phase(Lifecycle::Faulted)
         } else {
-            ready(&state)
+            ready_phase(Lifecycle::Closed)
         }
     }
 

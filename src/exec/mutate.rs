@@ -117,7 +117,10 @@ fn create_index(
     let limit = txn.statement_limit();
     while let Some((row, primary)) = scan.next(txn.native()?, limit, |key, value| {
         stats.row_visits += 1;
-        Ok((decode_row(value, &table.types)?, key.to_vec()))
+        budget(key.len().saturating_add(value.len()), limit)?;
+        let decoded = decode_row(value, &table.types)?;
+        budget(row_size(&decoded)?.saturating_add(key.len()), limit)?;
+        Ok((decoded, key.to_vec()))
     })? {
         let entry = index_prefix(&index, &row);
         if index.unique && !has_null(&row, &index.columns) {
@@ -362,9 +365,13 @@ fn modify_rows(
     result: &mut Mutation,
 ) -> Result<()> {
     let table = &statement.target;
-    if statement.key_preserving
-        && matches!(access.path, AccessPath::PrimaryPoint)
+    if matches!(access.path, AccessPath::PrimaryPoint)
         && let Some(assignments) = &statement.assignments
+        && table
+            .primary
+            .columns
+            .iter()
+            .all(|pk_col| assignments.iter().all(|(col, _)| col != pk_col))
     {
         let Some(key) = access.point_key(table, &[], params)? else {
             return Ok(());
@@ -378,10 +385,22 @@ fn modify_rows(
         {
             return Ok(());
         }
-        // A primary point can produce at most one target. Every assigned
-        // expression observes the same old row, and no assignment can alter
-        // an index key or a foreign-key dependency.
-        return modify_key_preserving_point(txn, statement, assignments, &key, row, params, result);
+        // A primary point can produce at most one target and does not move its
+        // primary key. Evaluate every assigned expression against the old row
+        // and swap only changed columns in place without cloning untouched
+        // variable-length fields.
+        if statement.key_preserving {
+            return modify_key_preserving_point(
+                txn,
+                statement,
+                assignments,
+                &key,
+                row,
+                params,
+                result,
+            );
+        }
+        return modify_primary_point(txn, statement, assignments, &key, row, params, result);
     }
     let mut scan = SourceScan::new(txn, table, access, &[], params, &mut result.stats)?;
     let limit = txn.statement_limit();
@@ -514,6 +533,140 @@ fn modify_key_preserving_point(
         budget(row_size(&row)?.saturating_add(encoded_bytes), limit)?;
         txn.put(PhysicalTable::Rows, key, &encoded)?;
         result.stats.row_writes += 1;
+    }
+    result.record(
+        &statement.returning,
+        &row,
+        params,
+        limit.saturating_sub(row_size(&row)?.saturating_add(size_of::<Vec<Value>>())),
+    )
+}
+
+fn modify_primary_point(
+    txn: &mut TxnView,
+    statement: &Modify,
+    assignments: &[(usize, Expr)],
+    key: &[u8],
+    mut row: Vec<Value>,
+    params: Params<'_>,
+    result: &mut Mutation,
+) -> Result<()> {
+    let table = &statement.target;
+    let limit = txn.statement_limit();
+    if row_key(table, &row).as_slice() != key {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "row key disagrees with primary key values",
+        ));
+    }
+    let mut bytes = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
+    budget(bytes, limit)?;
+    let mut replacements = smallvec::SmallVec::<[(usize, Value); 4]>::new();
+    for (column, expr) in assignments {
+        let value = expr.eval(&row, params, &[])?.assign(table.types[*column])?;
+        bytes = bytes
+            .saturating_add(size_of::<usize>())
+            .saturating_add(value.owned_size());
+        budget(bytes, limit)?;
+        replacements.push((*column, value));
+    }
+    let mut old_changed = smallvec::SmallVec::<[(usize, Value); 4]>::new();
+    for (column, value) in replacements {
+        if row[column] != value {
+            let old = std::mem::replace(&mut row[column], value);
+            old_changed.push((column, old));
+        }
+    }
+    validate_row(table, &row)?;
+    if !old_changed.is_empty() {
+        let column_changed = |col: usize| old_changed.iter().any(|(c, _)| *c == col);
+        let old_value = |col: usize| -> &Value {
+            old_changed
+                .iter()
+                .find_map(|(c, v)| (*c == col).then_some(v))
+                .unwrap_or(&row[col])
+        };
+        for fk in &table.foreign_keys {
+            if has_null(&row, &fk.child_columns)
+                || !fk.child_columns.iter().any(|&c| column_changed(c))
+            {
+                continue;
+            }
+            let mut parent =
+                crate::storage::codec::KeyBytes::from_slice(&fk.parent_table.to_be_bytes());
+            for &column in &fk.child_columns {
+                push_key(&mut parent, &row[column]);
+            }
+            result.stats.row_gets += 1;
+            if !exists(txn, PhysicalTable::Rows, &parent)? {
+                return Err(Error::new(
+                    ErrorKind::ForeignKeyViolation,
+                    format!("missing parent row for {:?}", table.name),
+                ));
+            }
+        }
+        for index in table.indexes.iter().filter(|idx| idx.unique) {
+            if has_null(&row, &index.columns) || !index.columns.iter().any(|&c| column_changed(c)) {
+                continue;
+            }
+            result.stats.unique_gets += 1;
+            if exists(txn, PhysicalTable::Unique, &index_prefix(index, &row))? {
+                return Err(unique_error(index));
+            }
+        }
+        for index in &table.indexes {
+            if !index.columns.iter().any(|&c| column_changed(c)) {
+                continue;
+            }
+            let mut old_prefix =
+                crate::storage::codec::KeyBytes::from_slice(&index.id.to_be_bytes());
+            let mut old_has_null = false;
+            for &column in &index.columns {
+                let value = old_value(column);
+                old_has_null |= *value == Value::Null;
+                push_key(&mut old_prefix, value);
+            }
+            let mut old_idx_key = old_prefix.clone();
+            old_idx_key.extend_from_slice(&key[8..]);
+            budget(
+                bytes
+                    .saturating_add(old_prefix.len())
+                    .saturating_add(old_idx_key.len()),
+                limit,
+            )?;
+            txn.delete(PhysicalTable::Indexes, &old_idx_key)?;
+            result.stats.index_writes += 1;
+            if index.unique && !old_has_null {
+                txn.delete(PhysicalTable::Unique, &old_prefix)?;
+                result.stats.unique_writes += 1;
+            }
+            drop(old_idx_key);
+            drop(old_prefix);
+            let new_idx_key = index_key(index, &row, key);
+            budget(bytes.saturating_add(new_idx_key.len()), limit)?;
+            txn.put(PhysicalTable::Indexes, &new_idx_key, b"")?;
+            result.stats.index_writes += 1;
+            drop(new_idx_key);
+            if index.unique && !has_null(&row, &index.columns) {
+                let new_prefix = index_prefix(index, &row);
+                budget(bytes.saturating_add(new_prefix.len()), limit)?;
+                txn.put(PhysicalTable::Unique, &new_prefix, &key[8..])?;
+                result.stats.unique_writes += 1;
+            }
+        }
+        // Release replaced column values before allocating the encoded row buffer.
+        drop(old_changed);
+        let encoded = encode_row(&row)?;
+        let encoded_bytes = if encoded.spilled() {
+            encoded.capacity()
+        } else {
+            encoded.len()
+        };
+        budget(row_size(&row)?.saturating_add(encoded_bytes), limit)?;
+        txn.put(PhysicalTable::Rows, key, &encoded)?;
+        result.stats.row_writes += 1;
+    } else {
+        drop(old_changed);
     }
     result.record(
         &statement.returning,
