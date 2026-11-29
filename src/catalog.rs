@@ -208,6 +208,7 @@ impl Default for CatalogCache {
 struct CatalogCacheInner {
     by_name: HashMap<Box<str>, Arc<Table>, FastBuildHasher>,
     by_id: HashMap<u64, Arc<Table>, FastBuildHasher>,
+    all_tables: Option<(Arc<[Arc<Table>]>, usize)>,
     bytes: usize,
 }
 
@@ -303,6 +304,38 @@ impl CatalogCache {
         self.inner.read().ok()?.by_id.get(&id).cloned()
     }
 
+    fn get_all_tables(&self) -> Option<(Arc<[Arc<Table>]>, usize)> {
+        self.inner.read().ok()?.all_tables.clone()
+    }
+
+    fn set_all_tables(&self, tables: &[Arc<Table>], raw_bytes: usize) {
+        if tables.len() > MAX_CACHED_TABLES {
+            return;
+        }
+        let slice_overhead = tables.len().saturating_mul(size_of::<Arc<Table>>());
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        if guard.all_tables.is_some() {
+            return;
+        }
+        let mut extra = slice_overhead;
+        for table in tables {
+            if !guard.by_id.contains_key(&table.id) {
+                extra = extra.saturating_add(descriptor_charge(table));
+            }
+        }
+        if guard.bytes.saturating_add(extra) > self.limit {
+            return;
+        }
+        for table in tables {
+            guard.by_id.entry(table.id).or_insert_with(|| table.clone());
+        }
+        guard.bytes = guard.bytes.saturating_add(extra);
+        guard.all_tables = Some((Arc::from(tables), raw_bytes));
+        self.charged.store(guard.bytes as u64, Ordering::Release);
+    }
+
     fn insert_verified(&self, table: Arc<Table>) {
         let charge = descriptor_charge(&table);
         if charge > self.limit / 2 {
@@ -312,12 +345,16 @@ impl CatalogCache {
             return;
         };
         if guard.by_id.contains_key(&table.id) {
+            if !guard.by_name.contains_key(table.name.as_str()) {
+                guard.by_name.insert(table.name.as_str().into(), table);
+            }
             return;
         }
         if guard.by_id.len() >= MAX_CACHED_TABLES || guard.bytes.saturating_add(charge) > self.limit
         {
             guard.by_name.clear();
             guard.by_id.clear();
+            guard.all_tables = None;
             guard.bytes = 0;
         }
         guard.bytes = guard.bytes.saturating_add(charge);
@@ -399,6 +436,17 @@ impl<'txn> CatalogView<'txn> {
     }
 
     pub(crate) fn tables(&self) -> Result<Vec<Arc<Table>>> {
+        if let Some(cache) = self.txn.catalog_cache()
+            && let Some((cached, raw_bytes)) = cache.get_all_tables()
+        {
+            if raw_bytes > self.txn.statement_limit() {
+                return Err(Error::new(
+                    ErrorKind::ResourceLimit,
+                    "catalog exceeds statement budget",
+                ));
+            }
+            return Ok(cached.to_vec());
+        }
         let mut tables = Vec::new();
         let mut bytes_seen = 0usize;
         self.txn.visit(
@@ -426,6 +474,9 @@ impl<'txn> CatalogView<'txn> {
                 Ok(true)
             },
         )?;
+        if let Some(cache) = self.txn.catalog_cache() {
+            cache.set_all_tables(&tables, bytes_seen);
+        }
         Ok(tables)
     }
 

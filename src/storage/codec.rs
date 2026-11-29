@@ -117,30 +117,101 @@ pub(crate) fn read_non_null_key(data: &mut &[u8], ty: SqlType) -> Result<Value> 
         BigInt => Value::BigInt(
             (u64::from_be_bytes(take(data, 8)?.try_into().unwrap()) ^ (1 << 63)) as i64,
         ),
-        Text | Bytea => {
-            let mut decoded = Vec::new();
-            loop {
-                let byte = take(data, 1)?[0];
-                if byte != 0 {
-                    decoded.push(byte);
-                    continue;
-                }
-                match take(data, 1)?[0] {
-                    0 => break,
-                    0xff => decoded.push(0),
-                    _ => return Err(corrupt()),
-                }
+        Text => {
+            let pos = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
+            if *data.get(pos + 1).ok_or_else(corrupt)? != 0 {
+                return Err(corrupt());
             }
-            if ty == Text {
-                if decoded.contains(&0) {
-                    return Err(corrupt());
+            let text = std::str::from_utf8(&data[..pos]).map_err(|_| corrupt())?;
+            *data = &data[pos + 2..];
+            Value::Text(text.to_owned())
+        }
+        Bytea => {
+            let first_zero = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
+            match *data.get(first_zero + 1).ok_or_else(corrupt)? {
+                0 => {
+                    let out = data[..first_zero].to_vec();
+                    *data = &data[first_zero + 2..];
+                    Value::Bytea(out)
                 }
-                Value::Text(String::from_utf8(decoded).map_err(|_| corrupt())?)
-            } else {
-                Value::Bytea(decoded)
+                0xff => {
+                    let mut decoded = Vec::with_capacity(first_zero + 16);
+                    decoded.extend_from_slice(&data[..first_zero]);
+                    decoded.push(0);
+                    *data = &data[first_zero + 2..];
+                    loop {
+                        let chunk_end = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
+                        decoded.extend_from_slice(&data[..chunk_end]);
+                        match *data.get(chunk_end + 1).ok_or_else(corrupt)? {
+                            0 => {
+                                *data = &data[chunk_end + 2..];
+                                break;
+                            }
+                            0xff => {
+                                decoded.push(0);
+                                *data = &data[chunk_end + 2..];
+                            }
+                            _ => return Err(corrupt()),
+                        }
+                    }
+                    Value::Bytea(decoded)
+                }
+                _ => return Err(corrupt()),
             }
         }
     })
+}
+
+/// Validate one encoded key component in place and return `(canonical_bytes, is_null)`
+/// without allocating heap `String` or `Vec<u8>` values.
+pub(crate) fn validate_col_key_slice<'a>(
+    data: &mut &'a [u8],
+    ty: SqlType,
+    nullable: bool,
+) -> Result<(&'a [u8], bool)> {
+    let start = *data;
+    if nullable {
+        match take(data, 1)?[0] {
+            1 => return Ok((&start[..1], true)),
+            0 => {}
+            _ => return Err(corrupt()),
+        }
+    }
+    match ty {
+        SqlType::Boolean => {
+            let _ = read_bool(data)?;
+        }
+        SqlType::Integer => {
+            let _ = take(data, 4)?;
+        }
+        SqlType::BigInt => {
+            let _ = take(data, 8)?;
+        }
+        SqlType::Text => {
+            let pos = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
+            if *data.get(pos + 1).ok_or_else(corrupt)? != 0
+                || std::str::from_utf8(&data[..pos]).is_err()
+            {
+                return Err(corrupt());
+            }
+            *data = &data[pos + 2..];
+        }
+        SqlType::Bytea => loop {
+            let pos = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
+            match *data.get(pos + 1).ok_or_else(corrupt)? {
+                0 => {
+                    *data = &data[pos + 2..];
+                    break;
+                }
+                0xff => {
+                    *data = &data[pos + 2..];
+                }
+                _ => return Err(corrupt()),
+            }
+        },
+    }
+    let consumed = start.len() - data.len();
+    Ok((&start[..consumed], false))
 }
 
 pub(crate) fn read_key(data: &mut &[u8], ty: SqlType) -> Result<Value> {
@@ -622,6 +693,28 @@ pub(crate) fn project_fields_with_layout(
         };
     }
     Ok(fields)
+}
+
+/// Validate (unless already `trusted`) and decode only requested columns directly
+/// into an owned `Vec<Value>` in `O(projection.len())`.
+pub(crate) fn project_owned_with_layout(
+    bytes: &[u8],
+    layout: &RowLayout,
+    trusted: bool,
+    projection: &[(usize, usize)],
+) -> Result<Vec<Value>> {
+    if !trusted {
+        validate_row_bytes(bytes, layout)?;
+    }
+    let count = layout.slots.len();
+    let mut out = vec![Value::Null; projection.len()];
+    for &(source, slot_idx) in projection {
+        if source >= count || slot_idx >= out.len() {
+            return Err(corrupt());
+        }
+        out[slot_idx] = decode_col_trusted(bytes, layout, source);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

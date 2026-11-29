@@ -17,19 +17,20 @@ use crate::types::OwnedRow;
 use crate::{Error, ErrorKind, Params, Result, RowRef, Value};
 use query::QueryStream;
 
-// Keep one-shot plans inline on the stack unless promoted to a streaming cursor.
+// Keep one-shot plans inline on the stack and borrow cached prepared plans
+// without `Arc` refcount churn unless promoted to a streaming cursor.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum PlanHandle {
+pub(crate) enum PlanHandle<'a> {
     Owned(PhysicalPlan),
-    Shared(Arc<PhysicalPlan>),
+    Borrowed(std::cell::Ref<'a, Arc<PhysicalPlan>>),
 }
 
-impl PlanHandle {
+impl PlanHandle<'_> {
     #[inline]
     pub(crate) fn as_ref(&self) -> &PhysicalPlan {
         match self {
             Self::Owned(plan) => plan,
-            Self::Shared(plan) => plan,
+            Self::Borrowed(plan) => plan,
         }
     }
 
@@ -37,7 +38,7 @@ impl PlanHandle {
     pub(crate) fn into_shared(self) -> Arc<PhysicalPlan> {
         match self {
             Self::Owned(plan) => Arc::new(plan),
-            Self::Shared(plan) => plan,
+            Self::Borrowed(plan) => Arc::clone(&*plan),
         }
     }
 }
@@ -74,7 +75,7 @@ pub(crate) fn execute(
     Ok((mutation.affected, mutation.stats))
 }
 
-pub(crate) fn query(plan: PlanHandle, params: Params<'_>, txn: &mut TxnView) -> Result<Cursor> {
+pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView) -> Result<Cursor> {
     let cursor = match plan.as_ref() {
         PhysicalPlan::Explain(description) => {
             budget(
@@ -217,6 +218,64 @@ pub(crate) fn query(plan: PlanHandle, params: Params<'_>, txn: &mut TxnView) -> 
         }
     };
     Ok(cursor)
+}
+
+/// Fast path for `query_optional` on an exact primary-key column projection:
+/// borrows `ReadCache` / `COLD_BLOCK_SCRATCH` in place and decodes directly into
+/// `OwnedRow` without constructing a `Cursor` or bumping `Arc` refcounts.
+pub(crate) fn try_query_optional(
+    plan: &PhysicalPlan,
+    params: Params<'_>,
+    txn: &TxnView,
+) -> Option<Result<(Option<OwnedRow>, StatementStats)>> {
+    let PhysicalPlan::Select {
+        statement,
+        access,
+        point_projection: Some(projection),
+        ..
+    } = plan
+    else {
+        return None;
+    };
+    Some((|| {
+        let (offset, limit) = query::limits(statement, params)?;
+        if limit == Some(0) {
+            return Ok((None, StatementStats::default()));
+        }
+        let table = &statement.sources[0].table;
+        let Some(key) = access[0].point_key(table, &[], params)? else {
+            return Ok((None, StatementStats::default()));
+        };
+        let stats = StatementStats {
+            row_gets: 1,
+            ..Default::default()
+        };
+        let cap = txn.statement_limit();
+        let native = txn.native()?;
+        let row = native.with_point_row(table.id, &key, |entry| {
+            let Some((bytes, trusted)) = entry else {
+                return Ok(None);
+            };
+            budget(
+                bytes
+                    .len()
+                    .saturating_add(projection.len().saturating_mul(size_of::<Value>())),
+                cap,
+            )?;
+            let values = crate::storage::codec::project_owned_with_layout(
+                bytes,
+                &table.layout,
+                trusted,
+                projection,
+            )?;
+            if offset != 0 {
+                return Ok(None);
+            }
+            budget(row_size(&values)?, cap)?;
+            Ok(Some(OwnedRow::from_vec(values)))
+        })?;
+        Ok((row, stats))
+    })())
 }
 
 fn encoded_point(

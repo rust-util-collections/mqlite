@@ -92,9 +92,13 @@ struct CachedInner {
 
 impl CachedValue {
     pub(crate) fn new(bytes: &[u8]) -> Self {
+        Self::new_validated(bytes, 0)
+    }
+
+    pub(crate) fn new_validated(bytes: &[u8], validated_table: u64) -> Self {
         Self(Arc::new(CachedInner {
             bytes: Box::from(bytes),
-            validated_table: AtomicU64::new(0),
+            validated_table: AtomicU64::new(validated_table),
         }))
     }
 
@@ -298,6 +302,38 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             slot.referenced.store(true, Ordering::Relaxed);
         }
         true
+    }
+
+    /// Borrow `slot.value` in place under the shard read lock without cloning `V`.
+    /// `hit` MUST NOT re-enter any `Cache` method on the same `ReadCache`.
+    fn with_hashed<Q: Hash + Eq + ?Sized, R>(
+        &self,
+        key: &Q,
+        hash: u64,
+        min_charge: usize,
+        valid: impl FnOnce() -> bool,
+        hit: impl FnOnce(&V) -> R,
+    ) -> Result<R, bool>
+    where
+        K: Borrow<Q>,
+    {
+        let Ok(shard) = self.shard_by_hash(hash).read() else {
+            return Err(false);
+        };
+        if !valid() {
+            return Err(false);
+        }
+        if let Some(&idx) = shard.index.get(key) {
+            let slot = &shard.slots[idx];
+            if !slot.referenced.load(Ordering::Relaxed) {
+                slot.referenced.store(true, Ordering::Relaxed);
+            }
+            return Ok(hit(&slot.value));
+        }
+        let free = self.shard_limit > 0
+            && min_charge <= self.shard_limit / 2
+            && shard.bytes.saturating_add(min_charge) <= self.shard_limit;
+        Err(free)
     }
 
     /// Probe `key` under a single read lock, returning `Ok(value)` on hit or
@@ -658,6 +694,37 @@ impl ReadCache {
             .contains_hashed(key, hash, || self.current(epoch))
     }
 
+    /// Borrow a cached point entry under the shard read lock without `Arc`
+    /// refcount atomic operations. `hit` must be a pure slice consumer and must
+    /// not call back into `ReadCache`.
+    pub(super) fn with_point_non_reentrant<R>(
+        &self,
+        epoch: u64,
+        key: &[u8],
+        hit: impl FnOnce(&CachedValue) -> R,
+    ) -> Result<R, bool> {
+        if !self.current(epoch) {
+            return Err(false);
+        }
+        let hash = self.points.hash_key(key);
+        let min_charge = key.len().saturating_add(96);
+        match self
+            .points
+            .with_hashed(key, hash, min_charge, || self.current(epoch), hit)
+        {
+            Ok(out) => Ok(out),
+            Err(true) => Err(self.current(epoch)),
+            Err(false) => {
+                if !self.current(epoch) {
+                    return Err(false);
+                }
+                let bucket = &self.seen[(hash as usize) & self.seen_mask];
+                let repeated = seen_observe(bucket, hint_tag(hash));
+                Err(repeated && self.current(epoch))
+            }
+        }
+    }
+
     pub(super) fn probe_point(&self, epoch: u64, key: &[u8]) -> (Option<CachedValue>, bool) {
         if !self.current(epoch) {
             return (None, false);
@@ -690,12 +757,22 @@ impl ReadCache {
     }
 
     pub(super) fn insert_point(&self, epoch: u64, key: &[u8], data: &[u8]) -> Option<CachedValue> {
+        self.insert_point_validated(epoch, key, data, 0)
+    }
+
+    pub(super) fn insert_point_validated(
+        &self,
+        epoch: u64,
+        key: &[u8],
+        data: &[u8],
+        validated_table: u64,
+    ) -> Option<CachedValue> {
         let charge = key.len().saturating_add(data.len()).saturating_add(96);
         if !self.current(epoch) || charge > self.points.shard_limit / 2 {
             return None;
         }
         let hash = self.points.hash_key(key);
-        let cached = CachedValue::new(data);
+        let cached = CachedValue::new_validated(data, validated_table);
         self.points
             .insert_hashed(Arc::from(key), hash, cached.clone(), charge, || {
                 self.current(epoch)

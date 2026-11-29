@@ -147,7 +147,7 @@ impl Expr {
     }
 
     #[inline]
-    fn eval_borrow<'a>(
+    pub(crate) fn eval_borrow<'a>(
         &'a self,
         row: &'a [Value],
         params: Params<'a>,
@@ -414,14 +414,14 @@ impl Expr {
     }
 }
 
-enum EvalBorrow<'a> {
+pub(crate) enum EvalBorrow<'a> {
     Ref(ValueRef<'a>),
     Owned(Value),
 }
 
 impl EvalBorrow<'_> {
     #[inline]
-    fn as_ref(&self) -> ValueRef<'_> {
+    pub(crate) fn as_ref(&self) -> ValueRef<'_> {
         match self {
             Self::Ref(r) => *r,
             Self::Owned(v) => ValueRef::from(v),

@@ -221,12 +221,9 @@ impl StreamAggCursor {
                     None,
                 )? {
                     Some(row) => {
-                        let key = statement
-                            .group
-                            .iter()
-                            .map(|expr| expr.eval(row, params, &[]))
-                            .collect::<Result<Vec<_>>>()?;
-                        if self.pending_key.as_ref() == Some(&key) {
+                        if let Some(pkey) = self.pending_key.as_ref()
+                            && group_key_matches(&statement.group, pkey, row, params)?
+                        {
                             let group = self.pending_group.as_mut().unwrap();
                             group.add(statement, row, params)?;
                             let live = params_bytes
@@ -239,6 +236,7 @@ impl StreamAggCursor {
                             budget(live, cap)?;
                             continue;
                         }
+                        let key = eval_group_key(&statement.group, row, params)?;
                         if self.pending_group.is_none() {
                             let mut next_group = Group::new(statement);
                             next_group.add(statement, row, params)?;
@@ -312,6 +310,35 @@ impl StreamAggCursor {
             }
         })
     }
+}
+
+fn group_key_matches(
+    exprs: &[crate::expr::Expr],
+    current: &[Value],
+    row: &[Value],
+    params: Params<'_>,
+) -> Result<bool> {
+    if exprs.len() != current.len() {
+        return Ok(false);
+    }
+    for (expr, cur) in exprs.iter().zip(current) {
+        let val = expr.eval_borrow(row, params, &[])?;
+        if ValueRef::from(cur) != val.as_ref() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn eval_group_key(
+    exprs: &[crate::expr::Expr],
+    row: &[Value],
+    params: Params<'_>,
+) -> Result<Vec<Value>> {
+    exprs
+        .iter()
+        .map(|expr| expr.eval(row, params, &[]))
+        .collect()
 }
 
 fn with_params<T>(owned: &[Value], run: impl FnOnce(Params<'_>) -> T) -> T {
@@ -488,6 +515,36 @@ impl InputRows {
         self.levels
             .iter()
             .fold(0usize, |acc, lvl| acc.saturating_add(lvl.hash_bytes()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_with_hash_bytes<'a>(
+        &'a mut self,
+        select: &Select,
+        access: &[Access],
+        source_masks: &[ColumnMask],
+        hash_joins: &[Option<HashJoinSpec>],
+        txn: &TxnView,
+        params: Params<'_>,
+        stats: &mut StatementStats,
+    ) -> Result<Option<(&'a [Value], usize)>> {
+        if self
+            .next(
+                select,
+                access,
+                source_masks,
+                hash_joins,
+                txn,
+                params,
+                stats,
+                None,
+            )?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let hb = self.total_hash_bytes();
+        Ok(Some((&self.row, hb)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -857,8 +914,8 @@ fn output_size(row: &OutputRow) -> Result<usize> {
         .saturating_add(size_of::<OutputRow>()))
 }
 
-fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
-    for ((a, b), term) in a.order.iter().zip(&b.order).zip(terms) {
+fn compare_order_slices(a: &[Value], b: &[Value], terms: &[Order]) -> Ordering {
+    for ((a, b), term) in a.iter().zip(b).zip(terms) {
         let cmp = compare(a, b);
         let reverse = if *a == Value::Null || *b == Value::Null {
             term.nulls_first
@@ -870,6 +927,20 @@ fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
         }
     }
     Ordering::Equal
+}
+
+fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
+    compare_order_slices(&a.order, &b.order, terms)
+}
+
+#[inline]
+fn param_owned_size(param: ValueRef<'_>) -> usize {
+    let extra = match param {
+        ValueRef::Text(s) => s.len(),
+        ValueRef::Bytea(b) => b.len(),
+        _ => 0,
+    };
+    size_of::<Value>().saturating_add(extra)
 }
 
 struct RankedRow<'a> {
@@ -919,25 +990,43 @@ fn top_n(
     let mut ordinal = 0usize;
     let slot = size_of::<RankedRow>();
     let cap = txn.statement_limit();
-    while let Some(values) = input.next(
-        select,
-        access,
-        source_masks,
-        hash_joins,
-        txn,
-        params,
-        stats,
-        None,
-    )? {
+    let mut order_buf: Vec<Value> = Vec::with_capacity(select.order.len());
+    let mut computed_buf: smallvec::SmallVec<[(usize, Value); 4]> = smallvec::SmallVec::new();
+    while let Some((values, hash_bytes)) =
+        input.next_with_hash_bytes(select, access, source_masks, hash_joins, txn, params, stats)?
+    {
         let working = row_size(values)?;
-        let row = output_row(select, values, params, &[], true)?;
-        let payload = output_size(&row)? - size_of::<OutputRow>();
-        let hash_bytes = input.total_hash_bytes();
-        let candidate = RankedRow {
-            row,
-            terms: &select.order,
-            ordinal,
-        };
+        order_buf.clear();
+        let mut order_bytes = 0usize;
+        for term in &select.order {
+            let v = term.expr.eval(values, params, &[])?;
+            order_bytes = order_bytes
+                .checked_add(v.owned_size())
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            order_buf.push(v);
+        }
+        computed_buf.clear();
+        let mut proj_bytes = 0usize;
+        for (idx, expr) in select.projection.iter().enumerate() {
+            let elem_size = match &expr.kind {
+                crate::expr::ExprKind::Literal(v) => v.owned_size(),
+                crate::expr::ExprKind::Column(c) if *c < values.len() => values[*c].owned_size(),
+                crate::expr::ExprKind::Parameter(p) if *p < params.len() => {
+                    param_owned_size(params[*p])
+                }
+                _ => {
+                    let v = expr.eval(values, params, &[])?;
+                    let sz = v.owned_size();
+                    computed_buf.push((idx, v));
+                    sz
+                }
+            };
+            proj_bytes = proj_bytes
+                .checked_add(elem_size)
+                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+        }
+        let payload = proj_bytes.saturating_add(order_bytes);
+        let cur_ordinal = ordinal;
         ordinal += 1;
         let live = retained
             .saturating_add(working)
@@ -949,12 +1038,27 @@ fn top_n(
             cap,
         )?;
         if heap.len() == keep {
-            let mut worst = heap.peek_mut().unwrap();
-            if candidate < *worst {
-                retained -= output_size(&worst.row)? - size_of::<OutputRow>();
-                *worst = candidate;
-                retained += payload;
+            // `cur_ordinal > worst.ordinal`, so ties always sort after `worst`.
+            if !compare_order_slices(&order_buf, &heap.peek().unwrap().row.order, &select.order)
+                .is_lt()
+            {
+                continue;
             }
+            let mut proj_vals = Vec::with_capacity(select.projection.len());
+            let mut comp_iter = computed_buf.drain(..).peekable();
+            for (idx, expr) in select.projection.iter().enumerate() {
+                if comp_iter.peek().is_some_and(|(ci, _)| *ci == idx) {
+                    proj_vals.push(comp_iter.next().unwrap().1);
+                } else {
+                    proj_vals.push(expr.eval(values, params, &[])?);
+                }
+            }
+            let mut worst = heap.peek_mut().unwrap();
+            retained -= output_size(&worst.row)? - size_of::<OutputRow>();
+            std::mem::swap(&mut worst.row.order, &mut order_buf);
+            worst.row.values = proj_vals;
+            worst.ordinal = cur_ordinal;
+            retained += payload;
         } else {
             if heap.len() == heap.capacity() {
                 // Reserve geometrically, bounded by the actual inputs, K and free bytes.
@@ -972,7 +1076,25 @@ fn top_n(
                 }
                 heap.reserve_exact(capacity - heap.len());
             }
-            heap.push(candidate);
+            let mut proj_vals = Vec::with_capacity(select.projection.len());
+            let mut comp_iter = computed_buf.drain(..).peekable();
+            for (idx, expr) in select.projection.iter().enumerate() {
+                if comp_iter.peek().is_some_and(|(ci, _)| *ci == idx) {
+                    proj_vals.push(comp_iter.next().unwrap().1);
+                } else {
+                    proj_vals.push(expr.eval(values, params, &[])?);
+                }
+            }
+            let candidate_order =
+                std::mem::replace(&mut order_buf, Vec::with_capacity(select.order.len()));
+            heap.push(RankedRow {
+                row: OutputRow {
+                    values: proj_vals,
+                    order: candidate_order,
+                },
+                terms: &select.order,
+                ordinal: cur_ordinal,
+            });
             retained += payload;
         }
     }
@@ -1158,12 +1280,9 @@ pub(super) fn materialize(
             stats,
             None,
         )? {
-            let key = select
-                .group
-                .iter()
-                .map(|expr| expr.eval(row, params, &[]))
-                .collect::<Result<Vec<_>>>()?;
-            if current_key.as_ref() == Some(&key) {
+            if let Some(ckey) = current_key.as_ref()
+                && group_key_matches(&select.group, ckey, row, params)?
+            {
                 let group = current_group.as_mut().unwrap();
                 group.add(select, row, params)?;
                 let cur_bytes = group_cost(current_key.as_ref().unwrap(), group)?;
@@ -1175,6 +1294,7 @@ pub(super) fn materialize(
                 )?;
                 continue;
             }
+            let key = eval_group_key(&select.group, row, params)?;
             let mut next_group = Group::new(select);
             next_group.add(select, row, params)?;
             let row_bytes = row_size(row)?;
@@ -1209,6 +1329,7 @@ pub(super) fn materialize(
         }
     } else if grouped {
         let mut groups: HashMap<Vec<Value>, Group, FastBuildHasher> = HashMap::default();
+        let mut key_buf: Vec<Value> = Vec::with_capacity(select.group.len());
         while let Some(row) = input.next(
             select,
             access,
@@ -1219,24 +1340,20 @@ pub(super) fn materialize(
             stats,
             None,
         )? {
-            let key = select
-                .group
-                .iter()
-                .map(|expr| expr.eval(row, params, &[]))
-                .collect::<Result<Vec<_>>>()?;
-            use std::collections::hash_map::Entry;
-            let (is_new, group) = match groups.entry(key) {
-                Entry::Occupied(entry) => (false, entry.into_mut()),
-                Entry::Vacant(entry) => {
-                    let group = Group::new(select);
-                    used = used.saturating_add(group_cost(entry.key(), &group)?);
-                    (true, entry.insert(group))
-                }
-            };
-            group.add(select, row, params)?;
-            if is_new {
-                budget(used.saturating_add(input.total_hash_bytes()), cap)?;
+            key_buf.clear();
+            for expr in &select.group {
+                key_buf.push(expr.eval(row, params, &[])?);
             }
+            if let Some(group) = groups.get_mut(key_buf.as_slice()) {
+                group.add(select, row, params)?;
+                continue;
+            }
+            let mut group = Group::new(select);
+            used = used.saturating_add(group_cost(&key_buf, &group)?);
+            group.add(select, row, params)?;
+            let owned_key = std::mem::replace(&mut key_buf, Vec::with_capacity(select.group.len()));
+            groups.insert(owned_key, group);
+            budget(used.saturating_add(input.total_hash_bytes()), cap)?;
         }
         drop(input);
         for (key, group) in groups {

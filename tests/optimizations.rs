@@ -1176,5 +1176,35 @@ fn codex_review_regressions_hold() -> mqlite::Result<()> {
     drop(nc);
     db_nulls.close()?;
 
+    // 6. Nullable index interval upper bound (`prefix ++ [0x01]`) skips trailing NULL entries
+    // in both ascending and descending index scans.
+    let db_nb = Database::create_new(&dir.path().join("null_bound"), DatabaseOptions::default())?;
+    let mut nbc = db_nb.connect()?;
+    nbc.execute("CREATE TABLE nb (id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+    nbc.execute("CREATE INDEX idx_nb_k ON nb(k)", &[])?;
+    nbc.with_transaction(Mode::ReadWrite, |tx| {
+        tx.execute("INSERT INTO nb VALUES (1, 10), (2, 20)", &[])?;
+        let ins = tx.prepare("INSERT INTO nb VALUES ($1, NULL)")?;
+        for id in 3..=102 {
+            tx.execute(&ins, &[ValueRef::Integer(id)])?;
+        }
+        Ok(())
+    })?;
+    {
+        let mut asc = nbc.query("SELECT id FROM nb WHERE k > 15 ORDER BY k ASC", &[])?;
+        assert_eq!(asc.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(asc.next()?.is_none());
+        assert_eq!(asc.stats().index_visits, 1);
+    }
+    {
+        let mut desc = nbc.query("SELECT id FROM nb WHERE k >= 10 ORDER BY k DESC", &[])?;
+        assert_eq!(desc.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert_eq!(desc.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(desc.next()?.is_none());
+        assert_eq!(desc.stats().index_visits, 2);
+    }
+    drop(nbc);
+    db_nb.close()?;
+
     Ok(())
 }

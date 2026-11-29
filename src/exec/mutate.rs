@@ -239,8 +239,9 @@ fn insert_rows(
 ) -> Result<()> {
     let table = &insert.target;
     let limit = txn.statement_limit();
+    let mut row = vec![Value::Null; table.columns.len()];
     for expressions in &insert.rows {
-        let mut row = vec![Value::Null; table.columns.len()];
+        row.fill(Value::Null);
         for (expr, &column) in expressions.iter().zip(&insert.columns) {
             row[column] = expr.eval(&[], params, &[])?.assign(table.types[column])?;
         }
@@ -393,24 +394,11 @@ fn can_raw_patch_point(
     access: &Access,
     assignments: &[(usize, Expr)],
 ) -> bool {
-    if !statement.key_preserving
-        || !access.exact_predicate
-        || !statement.returning.is_empty()
-        || !table.checks.is_empty()
-    {
+    if !access.exact_predicate || !statement.returning.is_empty() || !table.checks.is_empty() {
         return false;
     }
-    let mut fixed_only = true;
-    for &(col, ref expr) in assignments {
+    for &(col, _) in assignments {
         if !is_fixed_type(table.types[col]) {
-            return false;
-        }
-        expr.for_each_column(&mut |ref_col| {
-            if ref_col >= table.types.len() || !is_fixed_type(table.types[ref_col]) {
-                fixed_only = false;
-            }
-        });
-        if !fixed_only {
             return false;
         }
     }
@@ -426,13 +414,34 @@ fn modify_fixed_point_in_place(
     result: &mut Mutation,
 ) -> Result<()> {
     let limit = txn.statement_limit();
+    let touches_col = |c: usize| assignments.iter().any(|(ac, _)| *ac == c);
     let mut needed = ColumnMask::empty();
     for &(col, ref expr) in assignments {
         needed.add(col);
         expr.for_each_column(&mut |ref_col| needed.add(ref_col));
     }
+    for fk in &table.foreign_keys {
+        if fk.child_columns.iter().any(|&c| touches_col(c)) {
+            for &c in &fk.child_columns {
+                needed.add(c);
+            }
+        }
+    }
+    for index in &table.indexes {
+        if index.columns.iter().any(|&c| touches_col(c)) {
+            for &c in &index.columns {
+                needed.add(c);
+            }
+        }
+    }
+    type PatchStep = (
+        smallvec::SmallVec<[Value; 16]>,
+        smallvec::SmallVec<[(usize, Value); 4]>,
+        Option<RowBytes>,
+        usize,
+    );
     result.stats.row_gets += 1;
-    let outcome: Option<Option<RowBytes>> = txn.with_value(PhysicalTable::Rows, key, |raw| {
+    let outcome: Option<PatchStep> = txn.with_value(PhysicalTable::Rows, key, |raw| {
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -479,15 +488,15 @@ fn modify_fixed_point_in_place(
             budget(bytes, limit)?;
             replacements.push((*col, value));
         }
-        let mut changed = false;
-        for (col, val) in &replacements {
-            if row_vals[*col] != *val {
-                changed = true;
-                row_vals[*col] = val.clone();
+        let mut old_changed = smallvec::SmallVec::<[(usize, Value); 4]>::new();
+        for (col, val) in replacements {
+            if row_vals[col] != val {
+                let old = std::mem::replace(&mut row_vals[col], val);
+                old_changed.push((col, old));
             }
         }
-        if !changed {
-            return Ok(Some(None));
+        if old_changed.is_empty() {
+            return Ok(Some((row_vals, old_changed, None, bytes)));
         }
         let mut patched = RowBytes::from_slice(raw);
         let patched_bytes = if patched.spilled() {
@@ -495,16 +504,93 @@ fn modify_fixed_point_in_place(
         } else {
             patched.len()
         };
-        budget(bytes.saturating_add(patched_bytes), limit)?;
-        for (col, val) in replacements {
-            patch_fixed_col(&mut patched, &table.layout, col, &val);
+        let total_bytes = bytes.saturating_add(patched_bytes);
+        budget(total_bytes, limit)?;
+        for &(col, _) in &old_changed {
+            patch_fixed_col(&mut patched, &table.layout, col, &row_vals[col]);
         }
-        Ok(Some(Some(patched)))
+        Ok(Some((row_vals, old_changed, Some(patched), total_bytes)))
     })?;
-    let Some(maybe_patched) = outcome else {
+    let Some((row_vals, old_changed, maybe_patched, bytes)) = outcome else {
         return Ok(());
     };
     if let Some(patched) = maybe_patched {
+        let column_changed = |col: usize| old_changed.iter().any(|(c, _)| *c == col);
+        let old_value = |col: usize| -> &Value {
+            old_changed
+                .iter()
+                .find_map(|(c, v)| (*c == col).then_some(v))
+                .unwrap_or(&row_vals[col])
+        };
+        for fk in &table.foreign_keys {
+            if has_null(&row_vals, &fk.child_columns)
+                || !fk.child_columns.iter().any(|&c| column_changed(c))
+            {
+                continue;
+            }
+            let mut parent = KeyBytes::from_slice(&fk.parent_table.to_be_bytes());
+            for &column in &fk.child_columns {
+                push_col_key(&mut parent, &row_vals[column], false);
+            }
+            result.stats.row_gets += 1;
+            if !exists(txn, PhysicalTable::Rows, &parent)? {
+                return Err(Error::new(
+                    ErrorKind::ForeignKeyViolation,
+                    format!("missing parent row for {:?}", table.name),
+                ));
+            }
+        }
+        for index in table.indexes.iter().filter(|idx| idx.unique) {
+            if has_null(&row_vals, &index.columns)
+                || !index.columns.iter().any(|&c| column_changed(c))
+            {
+                continue;
+            }
+            result.stats.unique_gets += 1;
+            if exists(
+                txn,
+                PhysicalTable::Indexes,
+                &index_prefix(table, index, &row_vals),
+            )? {
+                return Err(unique_error(index));
+            }
+        }
+        for index in &table.indexes {
+            if !index.columns.iter().any(|&c| column_changed(c)) {
+                continue;
+            }
+            let mut old_prefix = KeyBytes::from_slice(&index.id.to_be_bytes());
+            let mut old_has_null = false;
+            for &column in &index.columns {
+                let value = old_value(column);
+                old_has_null |= *value == Value::Null;
+                push_col_key(&mut old_prefix, value, table.columns[column].nullable);
+            }
+            if index.unique && !old_has_null {
+                budget(bytes.saturating_add(old_prefix.len()), limit)?;
+                txn.delete(PhysicalTable::Indexes, &old_prefix)?;
+                result.stats.index_writes += 1;
+                result.stats.unique_writes += 1;
+            } else {
+                let mut old_idx_key = old_prefix;
+                old_idx_key.extend_from_slice(&key[8..]);
+                budget(bytes.saturating_add(old_idx_key.len()), limit)?;
+                txn.delete(PhysicalTable::Indexes, &old_idx_key)?;
+                result.stats.index_writes += 1;
+            }
+            if index.unique && !has_null(&row_vals, &index.columns) {
+                let new_prefix = index_prefix(table, index, &row_vals);
+                budget(bytes.saturating_add(new_prefix.len()), limit)?;
+                txn.put(PhysicalTable::Indexes, &new_prefix, &key[8..])?;
+                result.stats.index_writes += 1;
+                result.stats.unique_writes += 1;
+            } else {
+                let new_idx_key = index_key(table, index, &row_vals, key);
+                budget(bytes.saturating_add(new_idx_key.len()), limit)?;
+                txn.put(PhysicalTable::Indexes, &new_idx_key, b"")?;
+                result.stats.index_writes += 1;
+            }
+        }
         txn.put(PhysicalTable::Rows, key, &patched)?;
         result.stats.row_writes += 1;
     }

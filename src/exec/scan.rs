@@ -8,7 +8,8 @@ use crate::plan::{Access, AccessPath, KeyRange, Select};
 use crate::storage::{
     PhysicalTable, RangeCursor, StorageBytes,
     codec::{
-        ColumnMask, KeyBytes, decode_row_masked, decode_row_with_layout, push_col_key, read_col_key,
+        ColumnMask, KeyBytes, decode_row_masked, decode_row_with_layout, push_col_key,
+        read_col_key, validate_col_key_slice,
     },
 };
 use crate::txn::TxnView;
@@ -48,23 +49,155 @@ fn missing_row() -> Error {
     Error::new(ErrorKind::Corrupt, "index entry refers to a missing row")
 }
 
-fn decode_components(
-    bytes: &mut &[u8],
+fn decode_components<'a>(
+    bytes: &mut &'a [u8],
     table: &Table,
     columns: &[usize],
+    mask: &ColumnMask,
+    seen: &mut smallvec::SmallVec<[(usize, &'a [u8]); 8]>,
     row: &mut [Value],
-) -> Result<()> {
+) -> Result<bool> {
+    let mut has_null = false;
     for &column in columns {
-        let value = read_col_key(bytes, table.types[column], table.columns[column].nullable)?;
-        if row[column] != Value::Null && row[column] != value {
+        let start = *bytes;
+        let nullable = table.columns[column].nullable;
+        let is_null = if mask.contains(column) {
+            let value = read_col_key(bytes, table.types[column], nullable)?;
+            let consumed = &start[..start.len() - bytes.len()];
+            let is_null = value == Value::Null;
+            if !is_null {
+                if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column) {
+                    if *prev != consumed {
+                        return Err(Error::new(
+                            ErrorKind::Corrupt,
+                            "index key repeats a column with different values",
+                        ));
+                    }
+                } else {
+                    seen.push((column, consumed));
+                }
+            }
+            row[column] = value;
+            is_null
+        } else {
+            let (consumed, is_null) = validate_col_key_slice(bytes, table.types[column], nullable)?;
+            if !is_null {
+                if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column) {
+                    if *prev != consumed {
+                        return Err(Error::new(
+                            ErrorKind::Corrupt,
+                            "index key repeats a column with different values",
+                        ));
+                    }
+                } else {
+                    seen.push((column, consumed));
+                }
+            }
+            is_null
+        };
+        has_null |= is_null;
+    }
+    Ok(has_null)
+}
+
+/// Validate an index entry's framing, UTF-8, repeated columns, and primary key
+/// in place and return the encoded primary-key suffix without heap allocations.
+fn validate_and_extract_pk<'a>(
+    table: &Table,
+    index: &Index,
+    key: &'a [u8],
+    value: &'a [u8],
+) -> Result<&'a [u8]> {
+    let primary = if index.unique && !value.is_empty() {
+        Some(value)
+    } else {
+        if !index.unique && !value.is_empty() {
+            return Err(Error::new(ErrorKind::Corrupt, "index payload is not empty"));
+        }
+        None
+    };
+    validate_and_extract_pk_parts(table, index, key, primary, index.unique)
+}
+
+fn validate_and_extract_pk_parts<'a>(
+    table: &Table,
+    index: &Index,
+    bytes: &'a [u8],
+    primary: Option<&'a [u8]>,
+    enforce_unique_null_split: bool,
+) -> Result<&'a [u8]> {
+    let Some(mut suffix) = bytes.strip_prefix(index.id.to_be_bytes().as_slice()) else {
+        return Err(Error::new(ErrorKind::Corrupt, "invalid index identifier"));
+    };
+    let mut seen = smallvec::SmallVec::<[(usize, &[u8]); 8]>::new();
+    let mut idx_has_null = false;
+    for &column in &index.columns {
+        let (consumed, is_null) = validate_col_key_slice(
+            &mut suffix,
+            table.types[column],
+            table.columns[column].nullable,
+        )?;
+        idx_has_null |= is_null;
+        if !is_null {
+            if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column) {
+                if *prev != consumed {
+                    return Err(Error::new(
+                        ErrorKind::Corrupt,
+                        "index key repeats a column with different values",
+                    ));
+                }
+            } else {
+                seen.push((column, consumed));
+            }
+        }
+    }
+    if primary.is_some() && !suffix.is_empty() {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "trailing bytes in unique guard",
+        ));
+    }
+    if enforce_unique_null_split {
+        if primary.is_none() && !idx_has_null {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "non-null unique index entry missing primary payload",
+            ));
+        }
+        if primary.is_some() && idx_has_null {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "null unique index entry has unexpected primary payload",
+            ));
+        }
+    }
+    let pk = primary.unwrap_or(suffix);
+    let mut input = pk;
+    for &column in &table.primary.columns {
+        let (consumed, is_null) = validate_col_key_slice(&mut input, table.types[column], false)?;
+        if is_null {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "malformed primary key in index entry",
+            ));
+        }
+        if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column)
+            && *prev != consumed
+        {
             return Err(Error::new(
                 ErrorKind::Corrupt,
                 "index key repeats a column with different values",
             ));
         }
-        row[column] = value;
+        seen.push((column, consumed));
     }
-    Ok(())
+    if !input.is_empty() {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "malformed primary key in index entry",
+        ));
+    }
+    Ok(pk)
 }
 
 pub(super) fn decode_index_entry(
@@ -74,17 +207,19 @@ pub(super) fn decode_index_entry(
     value: &[u8],
 ) -> Result<(Vec<Value>, Vec<u8>)> {
     let mut row = Vec::new();
-    let primary = decode_index_entry_into(table, index, key, value, &mut row)?;
+    let primary =
+        decode_index_entry_masked(table, index, key, value, &ColumnMask::all(), &mut row)?;
     let mut row_id = table.id.to_be_bytes().to_vec();
     row_id.extend_from_slice(primary);
     Ok((row, row_id))
 }
 
-fn decode_index_entry_into<'a>(
+fn decode_index_entry_masked<'a>(
     table: &Table,
     index: &Index,
     key: &'a [u8],
     value: &'a [u8],
+    mask: &ColumnMask,
     row: &mut Vec<Value>,
 ) -> Result<&'a [u8]> {
     let primary = if index.unique && !value.is_empty() {
@@ -95,9 +230,8 @@ fn decode_index_entry_into<'a>(
         }
         None
     };
-    let pk = decode_index_into(table, index, key, primary, row)?;
+    let (pk, has_null) = decode_index_masked(table, index, key, primary, mask, row)?;
     if index.unique {
-        let has_null = super::mutate::has_null(row, &index.columns);
         if primary.is_none() && !has_null {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -114,13 +248,14 @@ fn decode_index_entry_into<'a>(
     Ok(pk)
 }
 
-fn decode_index_into<'a>(
+fn decode_index_masked<'a>(
     table: &Table,
     index: &Index,
     bytes: &'a [u8],
     primary: Option<&'a [u8]>,
+    mask: &ColumnMask,
     row: &mut Vec<Value>,
-) -> Result<&'a [u8]> {
+) -> Result<(&'a [u8], bool)> {
     let Some(mut suffix) = bytes.strip_prefix(index.id.to_be_bytes().as_slice()) else {
         return Err(Error::new(ErrorKind::Corrupt, "invalid index identifier"));
     };
@@ -135,7 +270,8 @@ fn decode_index_into<'a>(
         row.clear();
         row.resize(table.columns.len(), Value::Null);
     }
-    decode_components(&mut suffix, table, &index.columns, row)?;
+    let mut seen = smallvec::SmallVec::<[(usize, &[u8]); 8]>::new();
+    let idx_has_null = decode_components(&mut suffix, table, &index.columns, mask, &mut seen, row)?;
     if primary.is_some() && !suffix.is_empty() {
         return Err(Error::new(
             ErrorKind::Corrupt,
@@ -144,14 +280,21 @@ fn decode_index_into<'a>(
     }
     let pk = primary.unwrap_or(suffix);
     let mut input = pk;
-    decode_components(&mut input, table, &table.primary.columns, row)?;
-    if !input.is_empty() || table.primary.columns.iter().any(|i| row[*i] == Value::Null) {
+    let pk_has_null = decode_components(
+        &mut input,
+        table,
+        &table.primary.columns,
+        mask,
+        &mut seen,
+        row,
+    )?;
+    if !input.is_empty() || pk_has_null {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "malformed primary key in index entry",
         ));
     }
-    Ok(pk)
+    Ok((pk, idx_has_null))
 }
 
 pub(super) fn get_row(
@@ -433,10 +576,17 @@ impl SourceScan {
                                 return Ok(false);
                             };
                             super::budget(key.len().saturating_add(primary.len()), budget)?;
-                            let pk = decode_index_into(table, index, &key, Some(primary), row)?;
                             if access.covered {
+                                decode_index_masked(table, index, &key, Some(primary), mask, row)?;
                                 super::budget(super::row_size(row)?, budget)?;
                             } else {
+                                let pk = validate_and_extract_pk_parts(
+                                    table,
+                                    index,
+                                    &key,
+                                    Some(primary),
+                                    false,
+                                )?;
                                 fetch_primary(txn, table, pk, mask, budget, row, stats)?;
                             }
                             Ok(true)
@@ -516,10 +666,11 @@ impl SourceScan {
                         range.next(txn.native()?, budget, |key, value| {
                             stats.index_visits += 1;
                             super::budget(key.len().saturating_add(value.len()), budget)?;
-                            let pk = decode_index_entry_into(table, index, key, value, row)?;
                             if access.covered {
+                                decode_index_entry_masked(table, index, key, value, mask, row)?;
                                 super::budget(super::row_size(row)?, budget)?;
                             } else {
+                                let pk = validate_and_extract_pk(table, index, key, value)?;
                                 fetch_primary(txn, table, pk, mask, budget, row, stats)?;
                             }
                             Ok(())
@@ -561,13 +712,23 @@ fn refill_batched_index(
         let step = range.next(txn.native()?, budget, |key, value| {
             stats.index_visits += 1;
             super::budget(key.len().saturating_add(value.len()), budget)?;
-            let pk = decode_index_entry_into(table, index, key, value, scratch)?;
-            if let Some((select, params)) = filter {
+            let pk = if let Some((select, params)) = filter {
+                let pk = decode_index_entry_masked(
+                    table,
+                    index,
+                    key,
+                    value,
+                    &ColumnMask::all(),
+                    scratch,
+                )?;
                 super::budget(super::row_size(scratch)?, budget)?;
                 if !super::query::matches_predicate(select, scratch, params)? {
                     return Ok(None);
                 }
-            }
+                pk
+            } else {
+                validate_and_extract_pk(table, index, key, value)?
+            };
             let mut row_id = KeyBytes::from_slice(&table_prefix);
             row_id.extend_from_slice(pk);
             Ok(Some(row_id))
@@ -671,7 +832,7 @@ fn filtered_index_row(
     super::budget(key.len().saturating_add(value.len()), limit)?;
     // Clear non-index fields from any prior base row before charging index scratch.
     row.fill(Value::Null);
-    let primary = decode_index_entry_into(table, index, key, value, row)?;
+    let primary = decode_index_entry_masked(table, index, key, value, &ColumnMask::all(), row)?;
     super::budget(super::row_size(row)?, limit)?;
     if !super::query::matches_predicate(select, row, params)? {
         return Ok(false);
@@ -829,10 +990,11 @@ pub(super) fn visit_range(
             let read = |key: &[u8], value: &[u8]| {
                 stats.index_visits += 1;
                 super::budget(key.len().saturating_add(value.len()), limit)?;
-                let primary = decode_index_entry_into(table, index, key, value, &mut row)?;
                 if access.covered {
+                    decode_index_entry_masked(table, index, key, value, mask, &mut row)?;
                     super::budget(super::row_size(&row)?, limit)?;
                 } else {
+                    let primary = validate_and_extract_pk(table, index, key, value)?;
                     fetch_primary(txn, table, primary, mask, limit, &mut row, stats)?;
                 }
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))

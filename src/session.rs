@@ -67,36 +67,56 @@ impl PreparedStatement {
         &self.sql
     }
 
-    fn plan(&self, txn: &mut TxnView, args: Params<'_>) -> Result<Arc<PhysicalPlan>> {
+    fn plan_ref(
+        &self,
+        txn: &mut TxnView,
+        args: Params<'_>,
+    ) -> Result<std::cell::Ref<'_, Arc<PhysicalPlan>>> {
         let version = txn.cacheable_catalog_version();
         if let Some(version) = version {
             let cache = self.cache.borrow();
-            if let Some(hit) = cache.iter().find(|entry| {
-                entry.version == version
-                    && entry.types.len() == args.len()
-                    && entry
-                        .types
-                        .iter()
-                        .copied()
-                        .eq(args.iter().map(|value| value.sql_type()))
+            if let Ok(hit) = std::cell::Ref::filter_map(cache, |entries| {
+                entries
+                    .iter()
+                    .find(|entry| {
+                        entry.version == version
+                            && entry.types.len() == args.len()
+                            && entry
+                                .types
+                                .iter()
+                                .copied()
+                                .eq(args.iter().map(|value| value.sql_type()))
+                    })
+                    .map(|entry| &entry.plan)
             }) {
-                return Ok(hit.plan.clone());
+                return Ok(hit);
             }
-        }
-        let plan = Arc::new(physical_plan(&self.parsed, args, txn)?);
-        if let Some(version) = version {
-            let mut cache = self.cache.borrow_mut();
-            cache.retain(|entry| entry.version == version);
-            if cache.len() >= 4 {
-                cache.remove(0);
+            let plan = Arc::new(physical_plan(&self.parsed, args, txn)?);
+            {
+                let mut cache = self.cache.borrow_mut();
+                cache.retain(|entry| entry.version == version);
+                if cache.len() >= 4 {
+                    cache.remove(0);
+                }
+                cache.push(CachedPlan {
+                    version,
+                    types: args.iter().map(|value| value.sql_type()).collect(),
+                    plan,
+                });
             }
-            cache.push(CachedPlan {
-                version,
-                types: args.iter().map(|value| value.sql_type()).collect(),
-                plan: plan.clone(),
-            });
+            return Ok(std::cell::Ref::map(self.cache.borrow(), |entries| {
+                &entries.last().unwrap().plan
+            }));
         }
-        Ok(plan)
+        Err(Error::new(ErrorKind::InvalidState, "uncacheable catalog"))
+    }
+
+    fn plan_handle(&self, txn: &mut TxnView, args: Params<'_>) -> Result<PlanHandle<'_>> {
+        if txn.cacheable_catalog_version().is_some() {
+            Ok(PlanHandle::Borrowed(self.plan_ref(txn, args)?))
+        } else {
+            Ok(PlanHandle::Owned(physical_plan(&self.parsed, args, txn)?))
+        }
     }
 }
 
@@ -144,10 +164,10 @@ impl<'a> Resolved<'a> {
         }
     }
 
-    fn plan_handle(&self, txn: &mut TxnView, args: Params<'_>) -> Result<PlanHandle> {
+    fn plan_handle(&self, txn: &mut TxnView, args: Params<'_>) -> Result<PlanHandle<'_>> {
         match self {
             Self::Direct(parsed) => Ok(PlanHandle::Owned(physical_plan(parsed, args, txn)?)),
-            Self::Prepared(prepared) => Ok(PlanHandle::Shared(prepared.plan(txn, args)?)),
+            Self::Prepared(prepared) => prepared.plan_handle(txn, args),
         }
     }
 }
@@ -385,8 +405,102 @@ impl Connection {
         input: impl Into<Input<'q>>,
         args: Params<'_>,
     ) -> Result<Option<OwnedRow>> {
-        let mut rows = self.query_internal(input.into(), args, true)?;
-        rows.take_optional()
+        let input = input.into();
+        self.last_completion = None;
+        self.last_stats = StatementStats::default();
+        let statement = self.resolve(input, args)?;
+        let mode = match statement.parsed().class() {
+            StatementClass::Data {
+                mode,
+                returns_rows: true,
+            } if *mode == Mode::ReadOnly => *mode,
+            _ => {
+                return Err(self.statement_error(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "query_optional requires a read-only query",
+                )));
+            }
+        };
+        let Self {
+            active,
+            database,
+            write_wait,
+            cancellation,
+            last_stats,
+            _registration,
+            ..
+        } = self;
+        match active {
+            Some(txn) => {
+                if let Err(error) = validate_mode(txn, mode) {
+                    return Err(txn.fail(error));
+                }
+                let plan = match statement.plan_handle(txn, args) {
+                    Ok(plan) => plan,
+                    Err(error) => return Err(txn.fail(error)),
+                };
+                if let Some(outcome) = exec::try_query_optional(plan.as_ref(), args, txn) {
+                    return match outcome {
+                        Ok((row, stats)) => {
+                            *last_stats = stats;
+                            Ok(row)
+                        }
+                        Err(error) => Err(txn.fail(error)),
+                    };
+                }
+                let cursor = match exec::query(plan, args, txn) {
+                    Ok(cursor) => cursor,
+                    Err(error) => return Err(txn.fail(error)),
+                };
+                let mut rows = Rows {
+                    cursor,
+                    owner: CursorOwner::Transaction(txn),
+                    last_stats,
+                };
+                rows.take_optional()
+            }
+            None => {
+                let mut txn = database.begin(
+                    mode,
+                    *write_wait,
+                    cancellation.as_ref(),
+                    Some(_registration),
+                )?;
+                let plan = match statement.plan_handle(&mut txn, args) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        let error = txn.fail(error);
+                        return Err(error.after_rollback(txn.rollback()));
+                    }
+                };
+                if let Some(outcome) = exec::try_query_optional(plan.as_ref(), args, &txn) {
+                    return match outcome {
+                        Ok((row, stats)) => {
+                            txn.commit()?;
+                            *last_stats = stats;
+                            Ok(row)
+                        }
+                        Err(error) => {
+                            let error = txn.fail(error);
+                            Err(error.after_rollback(txn.rollback()))
+                        }
+                    };
+                }
+                let cursor = match exec::query(plan, args, &mut txn) {
+                    Ok(cursor) => cursor,
+                    Err(error) => {
+                        let error = txn.fail(error);
+                        return Err(error.after_rollback(txn.rollback()));
+                    }
+                };
+                let mut rows = Rows {
+                    cursor,
+                    owner: CursorOwner::Snapshot(txn),
+                    last_stats,
+                };
+                rows.take_optional()
+            }
+        }
     }
 
     fn control(&mut self, control: Control, guarded: bool) -> Result<()> {
@@ -556,16 +670,8 @@ fn execute_in(
     view: &mut TxnView,
 ) -> Result<(u64, StatementStats)> {
     validate_mode(view, mode)?;
-    match statement {
-        Resolved::Direct(parsed) => {
-            let plan = physical_plan(parsed, args, view)?;
-            exec::execute(&plan, args, view)
-        }
-        Resolved::Prepared(prepared) => {
-            let plan = prepared.plan(view, args)?;
-            exec::execute(&plan, args, view)
-        }
-    }
+    let plan = statement.plan_handle(view, args)?;
+    exec::execute(plan.as_ref(), args, view)
 }
 
 fn query_in(

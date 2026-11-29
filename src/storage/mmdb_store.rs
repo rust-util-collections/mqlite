@@ -2094,6 +2094,65 @@ impl StorageTxn {
         }
     }
 
+    /// Zero-refcount-bounce row point lookup for non-reentrant row decoders.
+    /// Passes `Some((bytes, trusted))` when the row exists. `read` must not
+    /// perform nested `StorageTxn` / `ReadCache` accesses.
+    pub(crate) fn with_point_row<T>(
+        &self,
+        table_id: u64,
+        suffix: &[u8],
+        read: impl FnOnce(Option<(&[u8], bool)>) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Read(published) => {
+                let mut native_key =
+                    super::codec::KeyBytes::from_slice(&[PhysicalTable::Rows as u8]);
+                native_key.extend_from_slice(suffix);
+                let mut read = Some(read);
+                match published.cache.with_point_non_reentrant(
+                    published.epoch,
+                    &native_key,
+                    |cached| {
+                        let trusted = table_id != 0 && cached.validated_table() == table_id;
+                        let out = (read.take().unwrap())(Some((cached.as_slice(), trusted)));
+                        if out.is_ok() && !trusted {
+                            cached.mark_validated_table(table_id);
+                        }
+                        out
+                    },
+                ) {
+                    Ok(result) => result,
+                    Err(admit) => {
+                        let read = read.take().unwrap();
+                        let options = published
+                            .snapshot
+                            .read_options()
+                            .with_fill_cache(false)
+                            .with_fill_index_cache(true);
+                        published
+                            .db
+                            .with_value(&options, &native_key, |value| {
+                                let out = read(value.map(|bytes| (bytes, false)))?;
+                                if admit && let Some(bytes) = value {
+                                    published.cache.insert_point_validated(
+                                        published.epoch,
+                                        &native_key,
+                                        bytes,
+                                        table_id,
+                                    );
+                                }
+                                Ok(out)
+                            })
+                            .map_err(storage_error)?
+                    }
+                }
+            }
+            Self::Write(_) => self.with_value(PhysicalTable::Rows, suffix, |value| {
+                read(value.map(|bytes| (bytes, false)))
+            }),
+        }
+    }
+
     pub(crate) fn read_pinned(
         &self,
         table: PhysicalTable,

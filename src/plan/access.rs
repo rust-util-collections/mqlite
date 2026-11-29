@@ -3,7 +3,7 @@
 use super::Order;
 use crate::catalog::{Index, Table};
 use crate::expr::{Binary, Expr, ExprKind, Is};
-use crate::storage::codec::{KeyBytes, prefix_successor, push_col_key, push_col_key_ref};
+use crate::storage::codec::{KeyBytes, prefix_successor, push_col_key_ref};
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
 #[derive(Debug, Clone)]
@@ -453,30 +453,42 @@ impl Access {
         };
         let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
         for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
-            let value = eq.value.eval(outer, params, &[])?;
+            let borrowed = eq.value.eval_borrow(outer, params, &[])?;
+            let value = borrowed.as_ref();
             let nullable = table.columns[*column].nullable;
-            if value == Value::Null && (!eq.allow_null || !nullable) {
+            if value == ValueRef::Null && (!eq.allow_null || !nullable) {
                 return Ok(KeyRange::Empty);
             }
-            let value = match value.assign(table.types[*column]) {
+            let converted = match value.assign(table.types[*column]) {
                 Ok(value) => value,
                 Err(error) if error.kind() == ErrorKind::NumericOverflow => {
                     return Ok(KeyRange::Empty);
                 }
                 Err(error) => return Err(error),
             };
-            push_col_key(&mut prefix, &value, nullable);
+            push_col_key_ref(&mut prefix, converted, nullable);
         }
         let mut lower = prefix.clone();
         let mut upper = prefix_successor(&prefix);
         if let Some(next) = self.columns.get(eq_len) {
             let next_nullable = table.columns[*next].nullable;
+            if !self.intervals.is_empty() && next_nullable {
+                // Non-NULL nullable values begin with `0x00`, while `NULL` begins
+                // with `0x01`. Every comparison interval excludes `NULL`, so cap
+                // `upper` before the trailing `0x01` NULL run.
+                let mut null_fence = prefix.clone();
+                null_fence.push(1);
+                if upper.as_ref().is_none_or(|old| null_fence < *old) {
+                    upper = Some(null_fence);
+                }
+            }
             for interval in &self.intervals {
-                let value = interval.value.eval(outer, params, &[])?;
-                if value == Value::Null {
+                let borrowed = interval.value.eval_borrow(outer, params, &[])?;
+                let value = borrowed.as_ref();
+                if value == ValueRef::Null {
                     return Ok(KeyRange::Empty);
                 }
-                let value = match value.assign(table.types[*next]) {
+                let converted = match value.assign(table.types[*next]) {
                     Ok(value) => value,
                     // A wider integer bound may lie outside this column's domain.
                     // Scan the equality prefix and allow the residual comparison to decide.
@@ -484,7 +496,7 @@ impl Access {
                     Err(error) => return Err(error),
                 };
                 let mut bound = prefix.clone();
-                push_col_key(&mut bound, &value, next_nullable);
+                push_col_key_ref(&mut bound, converted, next_nullable);
                 match interval.op {
                     Binary::Ge => {
                         if bound > lower {
