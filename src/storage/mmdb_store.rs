@@ -458,6 +458,37 @@ impl Dependencies {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverlayValueRef<'a> {
+    Unmodified,
+    Tombstone,
+    Value(&'a [u8]),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PriorOverlay {
+    Unmodified,
+    Tombstone,
+    Value(Vec<u8>),
+}
+
+impl OverlayValueRef<'_> {
+    pub(crate) fn value_len(self) -> usize {
+        match self {
+            Self::Unmodified | Self::Tombstone => 0,
+            Self::Value(bytes) => bytes.len(),
+        }
+    }
+
+    pub(crate) fn into_owned(self) -> PriorOverlay {
+        match self {
+            Self::Unmodified => PriorOverlay::Unmodified,
+            Self::Tombstone => PriorOverlay::Tombstone,
+            Self::Value(bytes) => PriorOverlay::Value(bytes.to_vec()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Overlay {
     changes: Edits,
@@ -498,6 +529,56 @@ impl Overlay {
             .saturating_add(new_val_len);
         self.bytes = self.bytes - old_charge + charge;
         Ok(())
+    }
+
+    fn restore(&mut self, key: Key, prior: PriorOverlay) {
+        let key_len = key.len();
+        let table_idx = key.first().copied().map(usize::from);
+        match prior {
+            PriorOverlay::Unmodified => {
+                if let Some(old) = self.changes.remove(&key) {
+                    let old_len = old.as_ref().map_or(0, Vec::len);
+                    let old_charge = key_len.saturating_add(old_len).saturating_add(80);
+                    self.key_bytes = self.key_bytes.saturating_sub(key_len);
+                    self.value_bytes = self.value_bytes.saturating_sub(old_len);
+                    self.bytes = self.bytes.saturating_sub(old_charge);
+                    if let Some(idx) = table_idx
+                        && idx < self.edits_per_table.len()
+                    {
+                        self.edits_per_table[idx] = self.edits_per_table[idx].saturating_sub(1);
+                    }
+                }
+            }
+            PriorOverlay::Tombstone | PriorOverlay::Value(_) => {
+                let new_opt = match prior {
+                    PriorOverlay::Value(v) => Some(v),
+                    PriorOverlay::Tombstone => None,
+                    PriorOverlay::Unmodified => unreachable!(),
+                };
+                let new_val_len = new_opt.as_ref().map_or(0, Vec::len);
+                let charge = key_len.saturating_add(new_val_len).saturating_add(80);
+                let (old_val_len, old_charge) = match self.changes.insert(key, new_opt) {
+                    Some(old) => {
+                        let old_len = old.as_ref().map_or(0, Vec::len);
+                        (old_len, key_len.saturating_add(old_len).saturating_add(80))
+                    }
+                    None => {
+                        self.key_bytes = self.key_bytes.saturating_add(key_len);
+                        if let Some(idx) = table_idx
+                            && idx < self.edits_per_table.len()
+                        {
+                            self.edits_per_table[idx] += 1;
+                        }
+                        (0, 0)
+                    }
+                };
+                self.value_bytes = self
+                    .value_bytes
+                    .saturating_sub(old_val_len)
+                    .saturating_add(new_val_len);
+                self.bytes = self.bytes.saturating_sub(old_charge).saturating_add(charge);
+            }
+        }
     }
 
     fn batch_byte_estimate(&self) -> usize {
@@ -2117,6 +2198,52 @@ impl StorageTxn {
                 read(value)
             })
             .map_err(storage_error)?
+    }
+
+    pub(crate) fn validate_edit(&self, suffix: &[u8], value: Option<&[u8]>) -> Result<()> {
+        if !matches!(self, Self::Write(_)) {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "MMDB read-only transaction",
+            ));
+        }
+        check_edit_size(suffix.len(), value.map_or(0, <[u8]>::len))
+    }
+
+    pub(crate) fn with_overlay_value<T>(
+        &self,
+        table: PhysicalTable,
+        suffix: &[u8],
+        read: impl FnOnce(OverlayValueRef<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let Self::Write(txn) = self else {
+            return read(OverlayValueRef::Unmodified);
+        };
+        let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
+        native_key.extend_from_slice(suffix);
+        let overlay = txn.overlay.borrow();
+        let state = match overlay.changes.get(native_key.as_slice()) {
+            None => OverlayValueRef::Unmodified,
+            Some(None) => OverlayValueRef::Tombstone,
+            Some(Some(bytes)) => OverlayValueRef::Value(bytes.as_slice()),
+        };
+        read(state)
+    }
+
+    pub(crate) fn restore_overlay(
+        &self,
+        table: PhysicalTable,
+        suffix: &[u8],
+        prior: PriorOverlay,
+    ) -> Result<()> {
+        let Self::Write(txn) = self else {
+            return Err(Error::new(
+                ErrorKind::ReadOnly,
+                "MMDB read-only transaction",
+            ));
+        };
+        txn.overlay.borrow_mut().restore(key(table, suffix), prior);
+        Ok(())
     }
 
     pub(crate) fn put(&self, table: PhysicalTable, suffix: &[u8], value: &[u8]) -> Result<()> {

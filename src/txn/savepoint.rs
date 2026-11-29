@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     Error, ErrorKind, Result,
-    storage::{FastBuildHasher, PhysicalTable},
+    storage::{FastBuildHasher, OverlayValueRef, PhysicalTable, PriorOverlay},
 };
 
 const EMPTY_SLOT: usize = usize::MAX;
@@ -16,7 +16,7 @@ const EMPTY_SLOT: usize = usize::MAX;
 pub(super) struct BeforeImage {
     pub(super) table: PhysicalTable,
     pub(super) key: Vec<u8>,
-    pub(super) value: Option<Vec<u8>>,
+    pub(super) prior: PriorOverlay,
     charge: usize,
 }
 
@@ -139,22 +139,22 @@ impl Savepoints {
         &mut self,
         table: PhysicalTable,
         key: &[u8],
-        value: Option<&[u8]>,
+        prior: OverlayValueRef<'_>,
         budget: usize,
     ) -> Result<()> {
         if !self.needs_image(table, key) {
             return Ok(());
         }
-        // Account for the stored before-image and its flat open-addressing slot.
+        // Account for the stored prior overlay state and its flat open-addressing slot.
         let charge = key
             .len()
-            .saturating_add(value.map_or(0, |v| v.len()))
+            .saturating_add(prior.value_len())
             .saturating_add(2 * size_of::<BeforeImage>() + 48);
         self.reserve(charge, budget)?;
         let image = BeforeImage {
             table,
             key: key.to_vec(),
-            value: value.map(Vec::from),
+            prior: prior.into_owned(),
             charge,
         };
         self.frames.last_mut().unwrap().insert(image)?;
@@ -245,18 +245,18 @@ mod tests {
         let budget = 64 * 1024;
         log.push("parent", budget)?;
         let marker = log.bytes;
-        log.record(table, b"p", Some(b"original"), budget)?;
+        log.record(table, b"p", OverlayValueRef::Value(b"original"), budget)?;
         let parent = log.bytes;
 
         log.push("child", budget)?;
-        log.record(table, b"p", Some(b"parent edit"), budget)?;
+        log.record(table, b"p", OverlayValueRef::Value(b"parent edit"), budget)?;
         let before = log.bytes;
-        log.record(table, b"c", None, budget)?;
+        log.record(table, b"c", OverlayValueRef::Unmodified, budget)?;
         let child_image = log.bytes - before;
         log.push("grandchild", budget)?;
-        log.record(table, b"c", Some(b"child edit"), budget)?;
+        log.record(table, b"c", OverlayValueRef::Value(b"child edit"), budget)?;
         let before = log.bytes;
-        log.record(table, b"g", Some(b"unchanged"), budget)?;
+        log.record(table, b"g", OverlayValueRef::Tombstone, budget)?;
         let grandchild_image = log.bytes - before;
 
         log.release(1)?;
@@ -278,17 +278,25 @@ mod tests {
         let table = PhysicalTable::Rows;
         log.push("s", 4096)?;
         for i in 0..1000_u32 {
-            log.record(table, b"row", Some(&i.to_be_bytes()), 4096)?;
+            log.record(
+                table,
+                b"row",
+                OverlayValueRef::Value(&i.to_be_bytes()),
+                4096,
+            )?;
         }
         assert_eq!(log.frames[0].entries.len(), 1);
         log.push("s", 4096)?;
-        log.record(table, b"row", Some(b"new"), 4096)?;
-        log.record(table, b"extra", None, 4096)?;
+        log.record(table, b"row", OverlayValueRef::Value(b"new"), 4096)?;
+        log.record(table, b"extra", OverlayValueRef::Unmodified, 4096)?;
         log.release(log.position("s")?)?;
         let entries = log.pop_undo_frame(log.position("s")?).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].value, Some(0_u32.to_be_bytes().to_vec()));
-        assert_eq!(entries[1].value, None);
+        assert_eq!(
+            entries[0].prior,
+            PriorOverlay::Value(0_u32.to_be_bytes().to_vec())
+        );
+        assert_eq!(entries[1].prior, PriorOverlay::Unmodified);
         assert!(log.pop_undo_frame(log.position("s")?).is_none());
         Ok(())
     }
@@ -300,17 +308,30 @@ mod tests {
         log.push("s", budget)?;
         for i in 0..200u32 {
             let k = i.to_be_bytes();
-            log.record(PhysicalTable::Rows, &k, Some(&k), budget)?;
-            log.record(PhysicalTable::Indexes, &k, None, budget)?;
+            log.record(PhysicalTable::Rows, &k, OverlayValueRef::Value(&k), budget)?;
+            log.record(
+                PhysicalTable::Indexes,
+                &k,
+                OverlayValueRef::Tombstone,
+                budget,
+            )?;
             // Duplicate recordings in the same frame must be ignored.
-            log.record(PhysicalTable::Rows, &k, Some(b"overwrite"), budget)?;
+            log.record(
+                PhysicalTable::Rows,
+                &k,
+                OverlayValueRef::Value(b"overwrite"),
+                budget,
+            )?;
         }
         let entries = log.pop_undo_frame(0).unwrap();
         assert_eq!(entries.len(), 400);
         assert_eq!(entries[0].table, PhysicalTable::Rows);
-        assert_eq!(entries[0].value, Some(0u32.to_be_bytes().to_vec()));
+        assert_eq!(
+            entries[0].prior,
+            PriorOverlay::Value(0u32.to_be_bytes().to_vec())
+        );
         assert_eq!(entries[1].table, PhysicalTable::Indexes);
-        assert_eq!(entries[1].value, None);
+        assert_eq!(entries[1].prior, PriorOverlay::Tombstone);
         Ok(())
     }
 }

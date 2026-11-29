@@ -11,7 +11,9 @@ mod mmdb_cache;
 mod mmdb_store;
 
 pub(crate) use mmdb_cache::FastBuildHasher;
-pub(crate) use mmdb_store::{PinnedBytes as StorageBytes, RangeCursor, StorageTxn, Store};
+pub(crate) use mmdb_store::{
+    OverlayValueRef, PinnedBytes as StorageBytes, PriorOverlay, RangeCursor, StorageTxn, Store,
+};
 
 /// Memory and connection defaults for a database.
 #[derive(Clone, Debug)]

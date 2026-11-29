@@ -214,6 +214,7 @@ impl TxnView {
 
     pub(crate) fn put(&mut self, table: PhysicalTable, key: &[u8], value: &[u8]) -> Result<()> {
         self.check_write()?;
+        self.native()?.validate_edit(key, Some(value))?;
         self.before_image(table, key)?;
         if table == PhysicalTable::Catalog {
             self.catalog_changed();
@@ -223,6 +224,7 @@ impl TxnView {
 
     pub(crate) fn delete(&mut self, table: PhysicalTable, key: &[u8]) -> Result<()> {
         self.check_write()?;
+        self.native()?.validate_edit(key, None)?;
         self.before_image(table, key)?;
         if table == PhysicalTable::Catalog {
             self.catalog_changed();
@@ -239,7 +241,9 @@ impl TxnView {
         })?;
         let savepoints = &mut self.savepoints;
         let budget = self.undo_limit;
-        native.with_value(table, key, |old| savepoints.record(table, key, old, budget))
+        native.with_overlay_value(table, key, |prior| {
+            savepoints.record(table, key, prior, budget)
+        })
     }
 
     pub(crate) fn savepoint(&mut self, name: &str) -> Result<()> {
@@ -270,11 +274,7 @@ impl TxnView {
                     *remaining -= 1;
                 }
                 let native = self.native()?;
-                let result = match image.value {
-                    Some(value) => native.put(image.table, &image.key, &value),
-                    None => native.delete(image.table, &image.key),
-                };
-                if let Err(error) = result {
+                if let Err(error) = native.restore_overlay(image.table, &image.key, image.prior) {
                     return Err(self.abandon(error));
                 }
             }
