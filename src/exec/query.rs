@@ -105,9 +105,9 @@ pub(super) struct StreamAggCursor {
     produced: usize,
     pending_key: Option<Vec<Value>>,
     pending_group: Option<Group>,
-    /// Boundary row from the next group held unevaluated until the completed
-    /// group has been delivered through HAVING, OFFSET, and LIMIT.
-    pending_row: Option<(Vec<Value>, Vec<Value>)>,
+    /// The first row of the next group stays in the single-source input
+    /// buffer until this key is consumed, even across separate cursor calls.
+    boundary_key: Option<Vec<Value>>,
     exhausted: bool,
 }
 
@@ -130,7 +130,7 @@ impl StreamAggCursor {
             produced: 0,
             pending_key: None,
             pending_group: None,
-            pending_row: None,
+            boundary_key: None,
             exhausted: false,
         })
     }
@@ -158,14 +158,13 @@ impl StreamAggCursor {
         let params_bytes = row_size(&self.params)?;
         with_params(&self.params, |params| {
             loop {
-                if self.pending_group.is_none()
-                    && let Some((bkey, brow)) = self.pending_row.take()
-                {
+                if let Some(bkey) = self.boundary_key.take() {
+                    let row = &self.input.row;
                     let mut next_group = Group::new(statement);
-                    next_group.add(statement, &brow, params)?;
+                    next_group.add(statement, row, params)?;
                     let live = params_bytes
                         .saturating_add(group_cost(&bkey, &next_group)?)
-                        .saturating_add(row_size(&brow)?)
+                        .saturating_add(row_size(row)?)
                         .saturating_add(self.input.total_hash_bytes());
                     budget(live, cap)?;
                     self.pending_key = Some(bkey);
@@ -206,13 +205,10 @@ impl StreamAggCursor {
                             self.pending_group = Some(next_group);
                             continue;
                         }
-                        // Retain the boundary row without evaluating its aggregate
-                        // expressions until another group is actually needed.
-                        let brow = row.to_vec();
                         let fkey = self.pending_key.take().unwrap();
                         let fgroup = self.pending_group.take().unwrap();
                         let boundary_bytes = row_size(&key)?
-                            .saturating_add(row_size(&brow)?)
+                            .saturating_add(row_size(row)?)
                             .saturating_add(2 * size_of::<Vec<Value>>());
                         let fgroup_bytes = group_cost(&fkey, &fgroup)?;
                         let base_live = params_bytes
@@ -220,7 +216,7 @@ impl StreamAggCursor {
                             .saturating_add(boundary_bytes)
                             .saturating_add(self.input.total_hash_bytes());
                         budget(base_live, cap)?;
-                        self.pending_row = Some((key, brow));
+                        self.boundary_key = Some(key);
                         if let Some(having) = &statement.having
                             && having.eval(&fkey, params, &fgroup.totals)?.truth()? != Some(true)
                         {
