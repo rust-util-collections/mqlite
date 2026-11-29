@@ -82,6 +82,16 @@ def handshake(root,revision):
         guest.expect('online '+'0'*32);guest.send('finish '+'0'*32);guest.expect('finished '+'0'*32);guest.wait()
     print('Handshook with and shut down disposable QEMU guest.',flush=True)
 
+def fresh_recovery_image(cut, opening, expected_digest):
+    recovery = opening / 'recovered.raw'
+    if recovery.exists() or recovery.is_symlink():
+        raise ValueError('recovery image already exists')
+    subprocess.run(['cp', '--sparse=always', '--reflink=auto', str(cut), str(recovery)], check=True)
+    digest = sha(recovery)
+    assert_equal(digest, expected_digest)
+    dump(opening / 'recovery-input.json', {'image': recovery.name, 'initial_sha256': digest})
+    return recovery
+
 def trial(root,revision,phase,round_number):
     d=root/f'{phase}-{round_number}';d.mkdir(mode=0o700)
     disk=d/'disk.raw'
@@ -133,12 +143,11 @@ def trial(root,revision,phase,round_number):
         if phase!='confirmed':record('unknown',i)
         record('seal');observer.stdin.close();assert_equal(observer.wait(timeout=10),0)
         event('guest_stopped',signal=9,disk_model=end_state['state'])
-    # Preserve the exact cutpoint image. Recovery boots use another private regular file.
-    raw_digest=sha(disk);recovery=d/'recovered.raw'
-    subprocess.run(['cp','--sparse=always','--reflink=auto',str(disk),str(recovery)],check=True)
+    raw_digest=sha(disk)
     reports=[]
     for rep in (1,2):
         d2=d/f'open{rep}';d2.mkdir()
+        recovery = fresh_recovery_image(disk, d2, raw_digest)
         out=d2/'export.jsonl'
         with ExitStack() as stack:
             start=time.monotonic_ns()
@@ -151,16 +160,21 @@ def trial(root,revision,phase,round_number):
             guest.expect('finished '+run);guest.wait()
         raw=subprocess.check_output([sys.executable,root/'m3_receipts.py','verify',journal,out])
         result=json.loads(raw)
-        assert result['data_reconciled'] and result['rejected']==1
-        if phase=='confirmed': assert result['confirmed']==n+1 and result['unknown_present']==result['unknown_absent']==0
+        assert_equal((result['data_reconciled'], result['rejected']), (True, 1))
+        if phase == 'confirmed':
+            assert_equal((result['confirmed'], result['unknown_present'], result['unknown_absent']), (n + 1, 0, 0))
         else:
-            assert result['confirmed']==n and result['unknown_present']+result['unknown_absent']==1
-            if phase=='prepared': assert result['unknown_absent']==1
-            if phase=='withheld': assert result['unknown_present']==1
+            assert_equal((result['confirmed'], result['unknown_present'] + result['unknown_absent']), (n, 1))
+            if phase == 'prepared':
+                assert_equal(result['unknown_absent'], 1)
+            if phase == 'withheld':
+                assert_equal(result['unknown_present'], 1)
         dump(d2/'verification.json',result);reports.append(result)
         event('recovered',reopen=rep,boot_to_export_ns=elapsed)
     assert_equal(reports[0],reports[1])
+    assert_equal(sha(disk),raw_digest)
     summary=dict(run=run,revision=revision,phase=phase,round=round_number,guest='dedicated QEMU TCG VM',guest_cut='SIGKILL on owned QEMU process',storage_model='ext4 on volatile NBD, flush and FUA backed by fsync',host_power_removed=False,cut_image_sha256=raw_digest,journal_sha256=sha(journal),exports_equal=True,verification=reports[0],nbd=end_state)
+    summary['recovery_mode']='independent-cut-copies-v1'
     dump(d/'result.json',summary);print(phase,round_number,run,'verified',flush=True)
 
 if __name__=='__main__':

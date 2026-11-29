@@ -23,7 +23,9 @@ for number in (1,2,3):
             header=json.loads((d/'open1/export.jsonl').read_text().splitlines()[0])
             for key in ['run','revision','tables','rows','indexes','unique']:
                 assert_equal(record[key],header[key])
-            assert record['kind']=='timing' and record['open_ns']>0 and record['integrity_ns']>0
+            assert_equal(record['kind'], 'timing')
+            if record['open_ns'] <= 0 or record['integrity_ns'] <= 0:
+                raise ValueError('invalid recovery interval')
             guest.expect('finished '+result['run']);guest.wait()
         record.update(phase=phase,round=number,cut_image_sha256=result['cut_image_sha256'])
         dump(out/'timing.json',record)
