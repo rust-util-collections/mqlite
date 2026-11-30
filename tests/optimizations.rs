@@ -974,7 +974,8 @@ fn codex_review_regressions_hold() -> mqlite::Result<()> {
     // 2. MQ-0118: Cursor accounting charges simultaneously live input + output payloads.
     let mut budget_opts = DatabaseOptions::default();
     budget_opts.statement_memory_limit = 1024 * 1024;
-    let db_b = Database::create_new(&dir.path().join("budget"), budget_opts.clone())?;
+    let budget_path = dir.path().join("budget");
+    let db_b = Database::create_new(&budget_path, DatabaseOptions::default())?;
     let mut bc = db_b.connect()?;
     bc.execute(
         "CREATE TABLE big_row (id INTEGER PRIMARY KEY, payload BYTEA)",
@@ -985,6 +986,10 @@ fn codex_review_regressions_hold() -> mqlite::Result<()> {
         "INSERT INTO big_row VALUES (1, $1)",
         &[ValueRef::Bytea(&payload_600k)],
     )?;
+    drop(bc);
+    db_b.close()?;
+    let db_b = Database::open(&budget_path, budget_opts)?;
+    let mut bc = db_b.connect()?;
     // Streaming projection (`ORDER BY id` forces `QueryStream` rather than `Encoded`):
     // 600 KiB input row + 600 KiB projected output exceeds 1 MiB statement limit.
     assert_eq!(

@@ -44,20 +44,61 @@ impl Mutation {
         limit: usize,
     ) -> Result<()> {
         if !expressions.is_empty() {
-            let values = expressions
-                .iter()
-                .map(|expr| expr.eval(row, params, &[]))
-                .collect::<Result<Vec<_>>>()?;
-            self.returned_bytes = self
-                .returned_bytes
-                .saturating_add(row_size(&values)?)
-                .saturating_add(size_of::<Vec<Value>>());
-            budget(self.returned_bytes, limit)?;
-            self.returning.push(values);
+            let mut row_bytes = expressions.len().saturating_mul(size_of::<Value>());
+            let available = limit.saturating_sub(self.returned_bytes);
+            let slot = if self.returning.len() == self.returning.capacity() {
+                size_of::<Vec<Value>>()
+            } else {
+                0
+            };
+            budget(row_bytes.saturating_add(slot), available)?;
+            let mut values = Vec::with_capacity(expressions.len());
+            for expr in expressions {
+                let value = expr.eval(row, params, &[])?;
+                row_bytes = row_bytes.saturating_add(value.owned_size() - size_of::<Value>());
+                budget(row_bytes.saturating_add(slot), available)?;
+                values.push(value);
+            }
+            buffer_row(
+                &mut self.returning,
+                values,
+                row_bytes,
+                &mut self.returned_bytes,
+                limit,
+            )?;
         }
         self.affected += 1;
         Ok(())
     }
+}
+
+// Include spare slots in the outer vector, which stays allocated as targets are consumed.
+fn buffer_row(
+    rows: &mut Vec<Vec<Value>>,
+    row: Vec<Value>,
+    row_bytes: usize,
+    bytes: &mut usize,
+    limit: usize,
+) -> Result<()> {
+    let live = bytes.saturating_add(row_bytes);
+    budget(live, limit)?;
+    if rows.len() == rows.capacity() {
+        let slot = size_of::<Vec<Value>>();
+        budget(live.saturating_add(slot), limit)?;
+        let grow = rows.capacity().max(1).min((limit - live) / slot);
+        let previous = rows.capacity();
+        rows.reserve_exact(grow);
+        *bytes = live.saturating_add((rows.capacity() - previous).saturating_mul(slot));
+        budget(*bytes, limit)?;
+    } else {
+        *bytes = live;
+    }
+    rows.push(row);
+    Ok(())
+}
+
+fn row_allocation(row: &[Value], capacity: usize) -> Result<usize> {
+    Ok(row_size(row)?.saturating_add((capacity - row.len()).saturating_mul(size_of::<Value>())))
 }
 
 pub(super) fn run(plan: &PhysicalPlan, params: Params<'_>, txn: &mut TxnView) -> Result<Mutation> {
@@ -203,7 +244,7 @@ pub(crate) fn import_row(
         .iter()
         .any(|value| matches!(value, Value::Text(text) if text.contains('\0')))
         || row_key(table, &row).as_slice() != key
-        || encode_row_with_layout(&row, &table.layout)?.as_slice() != encoded
+        || encode_row_with_layout(&row, &table.layout, encoded.len())?.as_slice() != encoded
     {
         return Err(Error::new(ErrorKind::Corrupt, "noncanonical logical row"));
     }
@@ -295,11 +336,13 @@ fn insert_rows(
             Some((&row, primary.as_slice())),
             &mut result.stats,
         )?;
-        txn.put(
-            PhysicalTable::Rows,
-            &primary,
-            &encode_row_with_layout(&row, &table.layout)?,
-        )?;
+        let live = row_bytes
+            .saturating_add(result.returned_bytes)
+            .saturating_add(primary.len());
+        let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
+        txn.put(PhysicalTable::Rows, &primary, &encoded)?;
+        drop(encoded);
+        drop(primary);
         result.stats.row_writes += 1;
         result.record(
             &insert.returning,
@@ -498,14 +541,9 @@ fn modify_fixed_point_in_place(
         if old_changed.is_empty() {
             return Ok(Some((row_vals, old_changed, None, bytes)));
         }
-        let mut patched = RowBytes::from_slice(raw);
-        let patched_bytes = if patched.spilled() {
-            patched.capacity()
-        } else {
-            patched.len()
-        };
-        let total_bytes = bytes.saturating_add(patched_bytes);
+        let total_bytes = bytes.saturating_add(raw.len());
         budget(total_bytes, limit)?;
+        let mut patched = RowBytes::from_slice(raw);
         for &(col, _) in &old_changed {
             patch_fixed_col(&mut patched, &table.layout, col, &row_vals[col]);
         }
@@ -662,28 +700,28 @@ fn modify_rows(
         limit.saturating_sub(bytes),
         &mut result.stats,
     )? {
-        let row_charge = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
+        let row_charge = row_allocation(&row, row.capacity())?;
         budget(bytes.saturating_add(row_charge), limit)?;
         if let Some(predicate) = &statement.predicate
             && predicate.eval_truth(&row, params, &[])? != Some(true)
         {
             continue;
         }
-        bytes = bytes.saturating_add(row_charge);
-        targets.push(row);
+        buffer_row(&mut targets, row, row_charge, &mut bytes, limit)?;
     }
     drop(scan);
     for old in targets {
         let old_key = row_key(table, &old);
-        let return_limit = limit.saturating_sub(bytes);
+        let surviving_bytes = bytes - row_allocation(&old, old.capacity())?;
         if let Some(assignments) = &statement.assignments {
             let mut new = old.clone();
             for (column, expr) in assignments {
                 new[*column] = expr.eval(&old, params, &[])?.assign(table.types[*column])?;
             }
+            let new_bytes = row_size(&new)?.saturating_add(size_of::<Vec<Value>>());
             budget(
                 bytes
-                    .saturating_add(row_size(&new)?)
+                    .saturating_add(new_bytes)
                     .saturating_add(result.returned_bytes),
                 limit,
             )?;
@@ -724,15 +762,26 @@ fn modify_rows(
                 txn.delete(PhysicalTable::Rows, &old_key)?;
                 result.stats.row_writes += 1;
             }
-            if new != old {
-                txn.put(
-                    PhysicalTable::Rows,
-                    &new_key,
-                    &encode_row_with_layout(&new, &table.layout)?,
-                )?;
+            let changed = new != old;
+            drop(old);
+            drop(old_key);
+            let live = surviving_bytes.saturating_add(new_bytes);
+            if changed {
+                let available = limit.saturating_sub(
+                    live.saturating_add(result.returned_bytes)
+                        .saturating_add(new_key.len()),
+                );
+                let encoded = encode_row_with_layout(&new, &table.layout, available)?;
+                txn.put(PhysicalTable::Rows, &new_key, &encoded)?;
                 result.stats.row_writes += 1;
             }
-            result.record(&statement.returning, &new, params, return_limit)?;
+            drop(new_key);
+            result.record(
+                &statement.returning,
+                &new,
+                params,
+                limit.saturating_sub(live),
+            )?;
         } else {
             prevent_orphans(txn, &statement.incoming, &old)?;
             apply_indexes(
@@ -744,9 +793,15 @@ fn modify_rows(
             )?;
             txn.delete(PhysicalTable::Rows, &old_key)?;
             result.stats.row_writes += 1;
-            result.record(&statement.returning, &old, params, return_limit)?;
+            drop(old_key);
+            result.record(
+                &statement.returning,
+                &old,
+                params,
+                limit.saturating_sub(bytes),
+            )?;
         }
-        bytes = bytes.saturating_sub(row_size(&old)?.saturating_add(size_of::<Vec<Value>>()));
+        bytes = surviving_bytes;
     }
     Ok(())
 }
@@ -786,13 +841,10 @@ fn modify_key_preserving_point(
     }
     validate_row(table, &row)?;
     if changed {
-        let encoded = encode_row_with_layout(&row, &table.layout)?;
-        let encoded_bytes = if encoded.spilled() {
-            encoded.capacity()
-        } else {
-            encoded.len()
-        };
-        budget(row_size(&row)?.saturating_add(encoded_bytes), limit)?;
+        let live = row_allocation(&row, row.capacity())?
+            .saturating_add(size_of::<Vec<Value>>())
+            .saturating_add(key.len());
+        let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
         txn.put(PhysicalTable::Rows, key, &encoded)?;
         result.stats.row_writes += 1;
     }
@@ -917,13 +969,10 @@ fn modify_primary_point(
         }
         // Release replaced column values before allocating the encoded row buffer.
         drop(old_changed);
-        let encoded = encode_row_with_layout(&row, &table.layout)?;
-        let encoded_bytes = if encoded.spilled() {
-            encoded.capacity()
-        } else {
-            encoded.len()
-        };
-        budget(row_size(&row)?.saturating_add(encoded_bytes), limit)?;
+        let live = row_allocation(&row, row.capacity())?
+            .saturating_add(size_of::<Vec<Value>>())
+            .saturating_add(key.len());
+        let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
         txn.put(PhysicalTable::Rows, key, &encoded)?;
         result.stats.row_writes += 1;
     } else {

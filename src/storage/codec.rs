@@ -396,7 +396,11 @@ impl RowLayout {
     }
 }
 
-pub(crate) fn encode_row_with_layout(values: &[Value], layout: &RowLayout) -> Result<RowBytes> {
+pub(crate) fn encode_row_with_layout(
+    values: &[Value],
+    layout: &RowLayout,
+    byte_limit: usize,
+) -> Result<RowBytes> {
     if values.len() != layout.slots.len() {
         return Err(corrupt());
     }
@@ -434,6 +438,12 @@ pub(crate) fn encode_row_with_layout(values: &[Value], layout: &RowLayout) -> Re
         .payload_base
         .checked_add(var_bytes)
         .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "encoded row size overflow"))?;
+    if total > byte_limit {
+        return Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "encoded row exceeds statement memory budget",
+        ));
+    }
     let mut out = RowBytes::with_capacity(total);
     out.resize(layout.payload_base, 0);
     let mut cur_var_end = 0u32;
@@ -776,7 +786,7 @@ mod tests {
             Value::Bytea(vec![0, 255]),
             Value::Null,
         ];
-        let bytes = encode_row_with_layout(&values, &layout).unwrap();
+        let bytes = encode_row_with_layout(&values, &layout, usize::MAX).unwrap();
         assert!(bytes.spilled());
         assert_eq!(
             decode_row_with_layout(bytes.as_slice(), &layout).unwrap(),
@@ -787,9 +797,12 @@ mod tests {
             RowLayout::new([(SqlType::Integer, false), (SqlType::BigInt, false)].into_iter());
         assert_eq!(strict_layout.bitmap_bytes, 0);
         assert_eq!(strict_layout.max_fixed_row_len(), Some(12));
-        let mut strict =
-            encode_row_with_layout(&[Value::Integer(7), Value::BigInt(99)], &strict_layout)
-                .unwrap();
+        let mut strict = encode_row_with_layout(
+            &[Value::Integer(7), Value::BigInt(99)],
+            &strict_layout,
+            usize::MAX,
+        )
+        .unwrap();
         assert_eq!(strict.len(), 12);
         patch_fixed_col(&mut strict, &strict_layout, 1, &Value::BigInt(1234));
         assert_eq!(
@@ -862,7 +875,7 @@ mod tests {
             Value::Boolean(true),
             Value::Bytea(vec![0xff, 0]),
         ];
-        let encoded = encode_row_with_layout(&row, &layout).unwrap();
+        let encoded = encode_row_with_layout(&row, &layout, usize::MAX).unwrap();
         assert_eq!(decode_row_with_layout(&encoded, &layout).unwrap(), row);
 
         let mut mask = ColumnMask::empty();
@@ -920,7 +933,7 @@ mod tests {
             Value::BigInt(9001),
             Value::Text("world".into()),
         ];
-        let encoded = encode_row_with_layout(&row, &layout).unwrap();
+        let encoded = encode_row_with_layout(&row, &layout, usize::MAX).unwrap();
         let fields =
             project_fields_with_layout(&encoded, &layout, false, &[(1, 0), (1, 2), (2, 1)])
                 .unwrap();

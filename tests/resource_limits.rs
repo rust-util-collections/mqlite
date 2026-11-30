@@ -285,3 +285,79 @@ fn fast_paths_and_streaming_params_enforce_statement_memory_limit() -> Result<()
     assert_eq!(db.check_integrity()?.rows, 2);
     Ok(())
 }
+
+#[test]
+fn mutations_budget_encoded_rows_and_returning_with_live_values() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 4096;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)", &[])?;
+    let wide = "w".repeat(2600);
+    assert_eq!(
+        c.execute("INSERT INTO t VALUES (1, $1)", &[ValueRef::Text(&wide)])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    c.execute("INSERT INTO t VALUES (1, 'before')", &[])?;
+    assert_eq!(
+        c.execute(
+            "UPDATE t SET body=$1 WHERE id >= 1",
+            &[ValueRef::Text(&wide)]
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::ResourceLimit
+    );
+    // Three projected copies fit on their own. The new row is still live.
+    let medium = "m".repeat(1200);
+    let updating = "UPDATE t SET body=$1 WHERE id >= 1 RETURNING body,body,body";
+    assert_eq!(
+        c.query(updating, &[ValueRef::Text(&medium)])
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        c.query_optional("SELECT body FROM t WHERE id=1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Text("before"))
+    );
+    // Exceeding the output budget stops evaluation before the next expression.
+    assert_eq!(
+        c.query(
+            "UPDATE t SET body=$1 WHERE id >= 1 RETURNING body,body,body,1/0",
+            &[ValueRef::Text(&medium)]
+        )
+        .err()
+        .unwrap()
+        .kind(),
+        ErrorKind::ResourceLimit
+    );
+    let small = "s".repeat(600);
+    {
+        let mut output = c.query(updating, &[ValueRef::Text(&small)])?;
+        assert_eq!(output.next()?.unwrap().get(2), Some(ValueRef::Text(&small)));
+        assert!(output.next()?.is_none());
+    }
+
+    // The first projected row remains buffered as the second row is encoded.
+    let body = "b".repeat(1650);
+    let returned = "r".repeat(900);
+    assert_eq!(
+        c.query(
+            "INSERT INTO t VALUES (2, 'ok'), (3, $1) RETURNING $2::TEXT",
+            &[ValueRef::Text(&body), ValueRef::Text(&returned)]
+        )
+        .err()
+        .unwrap()
+        .kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(db.check_integrity()?.rows, 1);
+    Ok(())
+}
