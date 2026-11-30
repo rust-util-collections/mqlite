@@ -26,25 +26,6 @@ impl Scope {
                 ty: column.ty,
             }));
     }
-
-    fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<Expr> {
-        let mut columns = self.columns.iter().enumerate().filter(|(_, column)| {
-            column.name == name && qualifier.is_none_or(|q| column.qualifier == q)
-        });
-        let (index, column) = columns.next().ok_or_else(|| {
-            Error::new(
-                ErrorKind::ColumnNotFound,
-                format!("column {name:?} does not exist"),
-            )
-        })?;
-        if columns.next().is_some() {
-            return Err(Error::new(
-                ErrorKind::AmbiguousColumn,
-                format!("column {name:?} is ambiguous"),
-            ));
-        }
-        Ok(Expr::column(index, column.ty))
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +42,7 @@ pub(crate) enum Aggregate {
 
 pub(super) struct Binder<'a> {
     scope: &'a Scope,
+    first_visible: usize,
     params: Params<'a>,
     pub(super) aggregates: Vec<Aggregate>,
     allow_aggregate: bool,
@@ -70,10 +52,44 @@ impl<'a> Binder<'a> {
     pub(super) fn new(scope: &'a Scope, params: Params<'a>) -> Self {
         Self {
             scope,
+            first_visible: 0,
             params,
             aggregates: Vec::new(),
             allow_aggregate: false,
         }
+    }
+
+    fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<Expr> {
+        let visible = &self.scope.columns[self.first_visible..];
+        if let Some(qualifier) = qualifier
+            && !visible.iter().any(|column| column.qualifier == qualifier)
+        {
+            return Err(Error::new(
+                ErrorKind::TableNotFound,
+                format!("table {qualifier:?} is outside the expression scope"),
+            ));
+        }
+        let mut columns = visible.iter().enumerate().filter(|(_, column)| {
+            column.name == name && qualifier.is_none_or(|q| column.qualifier == q)
+        });
+        let (index, column) = columns.next().ok_or_else(|| {
+            Error::new(
+                ErrorKind::ColumnNotFound,
+                format!("column {name:?} does not exist"),
+            )
+        })?;
+        if columns.next().is_some() {
+            return Err(Error::new(
+                ErrorKind::AmbiguousColumn,
+                format!("column {name:?} is ambiguous"),
+            ));
+        }
+        Ok(Expr::column(self.first_visible + index, column.ty))
+    }
+
+    pub(super) fn join_predicate(mut self, expr: &ast::Expr, first_visible: usize) -> Result<Expr> {
+        self.first_visible = first_visible;
+        self.predicate(expr)
     }
 
     pub(super) fn allow_aggregates(&mut self, allow: bool) {
@@ -144,11 +160,9 @@ impl<'a> Binder<'a> {
     pub(super) fn bind(&mut self, expr: &ast::Expr) -> Result<Expr> {
         use ast::Expr as A;
         let (kind, ty) = match expr {
-            A::Identifier(ident) => return self.scope.resolve(None, &sql::identifier(ident)),
+            A::Identifier(ident) => return self.resolve(None, &sql::identifier(ident)),
             A::CompoundIdentifier(ids) if ids.len() == 2 => {
-                return self
-                    .scope
-                    .resolve(Some(&sql::identifier(&ids[0])), &sql::identifier(&ids[1]));
+                return self.resolve(Some(&sql::identifier(&ids[0])), &sql::identifier(&ids[1]));
             }
             A::Nested(child) => return self.bind(child),
             A::Value(value) => return self.literal(&value.value),

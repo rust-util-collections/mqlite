@@ -353,6 +353,18 @@ mod postgres18 {
         ] {
             compare(&reference, &mut conn, sql, true)?;
         }
+        compare(
+            &reference,
+            &mut conn,
+            "SELECT p.id,t.id FROM projects p, tasks t JOIN projects q ON t.project_id=q.id WHERE p.id=t.project_id ORDER BY p.id,t.id",
+            true,
+        )?;
+        assert_query_error(
+            &reference,
+            &mut conn,
+            "SELECT 1 FROM projects p, tasks t JOIN projects q ON p.id=q.id",
+            "42P01",
+        )?;
         Ok(())
     }
 }

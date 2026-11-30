@@ -634,6 +634,8 @@ fn bind_select(
     let mut aliases = std::collections::HashSet::new();
     let mut offset = 0;
     for from in &select.from {
+        // A JOIN binds more tightly than a comma between FROM items.
+        let first_visible = offset;
         let (table, alias) = relation(&from.relation, catalog)?;
         if !aliases.insert(alias.clone()) {
             return Err(Error::new(
@@ -660,7 +662,7 @@ fn bind_select(
             let on = match &join.join_operator {
                 ast::JoinOperator::Join(ast::JoinConstraint::On(expr))
                 | ast::JoinOperator::Inner(ast::JoinConstraint::On(expr)) => {
-                    Some(Binder::new(&scope, params).predicate(expr)?)
+                    Some(Binder::new(&scope, params).join_predicate(expr, first_visible)?)
                 }
                 ast::JoinOperator::CrossJoin(ast::JoinConstraint::None) => None,
                 _ => return Err(Error::not_implemented("join type or constraint")),

@@ -559,6 +559,33 @@ fn joins_and_grouping_match_their_relational_results() -> mqlite::Result<()> {
 }
 
 #[test]
+fn comma_items_are_outside_join_on_scope() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut conn = db.connect()?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])?;
+    conn.execute("CREATE TABLE u(n INTEGER PRIMARY KEY)", &[])?;
+    conn.execute("INSERT INTO t VALUES(1),(2)", &[])?;
+    conn.execute("INSERT INTO u VALUES(2)", &[])?;
+    // Unqualified id in ON belongs to b alone. WHERE still sees all three inputs.
+    assert_eq!(
+        all(
+            &mut conn,
+            "SELECT a.id,b.id FROM t a, t b JOIN u ON id=n WHERE a.id<b.id",
+            &[]
+        )?,
+        vec![vec![Value::Integer(1), Value::Integer(2)]],
+    );
+    assert_eq!(
+        conn.query_optional("SELECT 1 FROM t a, t b JOIN u ON a.id=n", &[])
+            .unwrap_err()
+            .sqlstate(),
+        Some("42P01"),
+    );
+    Ok(())
+}
+
+#[test]
 fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite::Result<()> {
     use mqlite::ErrorKind;
     let dir = tempfile::tempdir().unwrap();
