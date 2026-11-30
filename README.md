@@ -1,5 +1,11 @@
 # mqlite
 
+[![CI](https://github.com/rust-util-collections/mqlite/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/rust-util-collections/mqlite/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/mqlite.svg)](https://crates.io/crates/mqlite)
+[![Docs.rs](https://docs.rs/mqlite/badge.svg)](https://docs.rs/mqlite)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-2024_edition-orange.svg)](https://www.rust-lang.org/)
+
 mqlite is an embedded SQL database for Rust applications. Open one local database, share its handle across threads, and give each caller its own connection. It supports a PostgreSQL-style SQL subset with serializable transactions, secondary indexes, foreign keys and savepoints.
 
 Each database is a directory managed by the published MMDB 6.0.7 crate. Readers use committed snapshots. Writers can overlap and validate before durable group commit. A conflict returns `SerializationFailure`. [Storage decision](docs/decisions/0001-storage-engine.md)
