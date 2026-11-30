@@ -1088,39 +1088,78 @@ impl Core {
                 return direct_result;
             }
         };
+        #[cfg(test)]
+        if panic_this_group {
+            let _state = self.state.lock().unwrap();
+            panic!("injected commit-worker panic with state lock");
+        }
         let multi = group.len() > 1;
         let mut replies =
-            smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>::new();
+            smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>::with_capacity(
+                group.len(),
+            );
+        let mut lease_epochs = smallvec::SmallVec::<[Option<u64>; 8]>::with_capacity(group.len());
+        for request in group.iter_mut() {
+            replies.push(request.reply.take());
+            lease_epochs.push(request.lease_epoch.take());
+        }
+        let group: &[Request] = group;
         let mut accepted_indices = smallvec::SmallVec::<[usize; 8]>::with_capacity(group.len());
         let mut rejected_replies =
             smallvec::SmallVec::<[Option<mpsc::SyncSender<FollowerOutcome>>; 4]>::new();
         let mut epoch_exhausted = false;
         let mut next_epoch = 0u64;
+        let mut written = BTreeSet::<&[u8]>::new();
+        let mut written_bytes = 0usize;
+        let mut group_schema_changed = false;
         {
             let mut state = self.state.lock().unwrap();
-            #[cfg(test)]
-            if panic_this_group {
-                panic!("injected commit-worker panic with state lock");
-            }
             if state.epoch == u64::MAX {
                 epoch_exhausted = true;
-                for request in group.iter_mut() {
-                    state.release_writer(request.lease_epoch.take());
+                for lease in lease_epochs {
+                    state.release_writer(lease);
                 }
                 state.trim(self.history_limit);
             } else {
                 next_epoch = state.epoch + 1;
-                replies.reserve(group.len());
-                for request in group.iter_mut() {
-                    state.release_writer(request.lease_epoch.take());
-                    replies.push(request.reply.take());
+                // Keep every committing writer's snapshot epoch pinned until conflict
+                // validation finishes so concurrent lease drops cannot trim needed history.
+                for (index, request) in group.iter().enumerate() {
+                    let conflicting = request.epoch < state.floor
+                        || state
+                            .history
+                            .iter()
+                            .rev()
+                            .take_while(|r| r.epoch > request.epoch)
+                            .any(|r| request.conflicts_history(r))
+                        || (multi
+                            && request.conflicts_written_in_group(&written, group_schema_changed));
+                    if conflicting {
+                        rejected_replies.push(replies[index].take());
+                        continue;
+                    }
+                    if multi {
+                        for key in request.overlay.changes.keys() {
+                            group_schema_changed |= is_schema_version_key(key);
+                            if written.insert(key.as_slice()) {
+                                written_bytes = written_bytes.saturating_add(key.len());
+                            }
+                        }
+                    }
+                    accepted_indices.push(index);
+                }
+                for lease in lease_epochs {
+                    state.release_writer(lease);
+                }
+                if accepted_indices.is_empty() {
+                    state.trim(self.history_limit);
                 }
             }
         }
         if epoch_exhausted {
-            for request in group.iter_mut() {
+            for reply in replies {
                 Self::finish_reply(
-                    request.reply.take(),
+                    reply,
                     &mut direct_result,
                     Err(Error::new(
                         ErrorKind::ResourceLimit,
@@ -1129,40 +1168,6 @@ impl Core {
                 );
             }
             return direct_result;
-        }
-        let group: &[Request] = group;
-        let mut written = BTreeSet::<&[u8]>::new();
-        let mut written_bytes = 0usize;
-        let mut group_schema_changed = false;
-        {
-            let mut state = self.state.lock().unwrap();
-            for (index, request) in group.iter().enumerate() {
-                let conflicting = request.epoch < state.floor
-                    || state
-                        .history
-                        .iter()
-                        .rev()
-                        .take_while(|r| r.epoch > request.epoch)
-                        .any(|r| request.conflicts_history(r))
-                    || (multi
-                        && request.conflicts_written_in_group(&written, group_schema_changed));
-                if conflicting {
-                    rejected_replies.push(replies[index].take());
-                    continue;
-                }
-                if multi {
-                    for key in request.overlay.changes.keys() {
-                        group_schema_changed |= is_schema_version_key(key);
-                        if written.insert(key.as_slice()) {
-                            written_bytes = written_bytes.saturating_add(key.len());
-                        }
-                    }
-                }
-                accepted_indices.push(index);
-            }
-            if accepted_indices.is_empty() {
-                state.trim(self.history_limit);
-            }
         }
         for reply in rejected_replies {
             Self::finish_reply(
@@ -1453,6 +1458,19 @@ impl Core {
                 );
                 continue;
             };
+            if self.faulted.load(Ordering::Acquire) {
+                let stopped = || {
+                    Error::new(
+                        ErrorKind::Storage,
+                        "MMDB commit coordinator stopped before native write",
+                    )
+                };
+                Self::finish_reply(reply, direct_result, Err(stopped()));
+                for (_, remaining) in iter {
+                    Self::finish_reply(remaining, direct_result, Err(stopped()));
+                }
+                return;
+            }
             match self.db.write_and_snapshot(options, single_batch) {
                 Ok(snapshot) => {
                     self.cache
@@ -3460,5 +3478,37 @@ mod tests {
             assert_eq!(state.history_bytes, 0);
         }
         store.close()
+    }
+
+    #[test]
+    fn disjoint_writer_keeps_history_pinned_across_concurrent_lease_drops() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::create_new(
+            &dir.path().join("db"),
+            &DatabaseOptions::default(),
+        )?);
+        for round in 0..64u32 {
+            let writer_a = store.begin_write()?;
+            let key_a = format!("a_{round}").into_bytes();
+            let key_b = format!("b_{round}").into_bytes();
+            assert!(writer_a.with_value(PhysicalTable::Rows, &key_a, |v| Ok(v.is_none()))?);
+            writer_a.put(PhysicalTable::Rows, &key_a, b"va")?;
+
+            let writer_b = store.begin_write()?;
+            writer_b.put(PhysicalTable::Rows, &key_b, b"vb")?;
+            writer_b.commit()?;
+
+            let writer_c = store.begin_write()?;
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b_drop = barrier.clone();
+            let drop_thread = std::thread::spawn(move || {
+                b_drop.wait();
+                writer_c.rollback()
+            });
+            barrier.wait();
+            writer_a.commit()?;
+            drop_thread.join().unwrap()?;
+        }
+        Arc::try_unwrap(store).unwrap().close()
     }
 }

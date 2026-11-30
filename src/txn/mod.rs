@@ -291,6 +291,11 @@ impl TxnView {
 
     fn abandon(&mut self, error: Error) -> Error {
         self.failed = true;
+        if error.requires_reopen()
+            && let Some(native) = &self.native
+        {
+            native.mark_faulted();
+        }
         if let Some(permit) = &self.permit {
             permit.admission().report_error(&error);
         }
