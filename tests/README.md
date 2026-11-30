@@ -19,6 +19,7 @@ cargo test --locked --test postgres18 -- --ignored
 |---|---|
 | Statements, types or cursors | [SQL results, grouping and prepared statements](queries.rs) · [Borrow and compile-fail examples](borrow_contracts.md) |
 | Query planning or resource limits | [Indexed versus full scans in the same snapshot](access_paths.rs) · [Sort, grouping, mutation and RETURNING budgets](resource_limits.rs) |
+| Optimized execution paths | [Point updates, cache invalidation, streaming aggregates, hash joins and batched index fetches](optimizations.rs) |
 | Constraints or business transactions | [Keys, checks and foreign keys](constraints.rs) · [Account transfer, rejection and durable receipts](application_workflow.rs) |
 | Admission, savepoints or isolation | [Optimistic SQL transactions](transactions.rs) · [Native admission](../src/txn/tests.rs) · [Savepoint reference model](savepoint_sequences.rs) · [Concurrent histories checked against serial executions](serial_histories.rs) |
 | Storage backend or metrics | [MMDB conflicts, snapshots and directory backup](mmdb.rs) · [Storage and DDL statistics](storage_stats.rs) · [Native faults and interrupted backups](../src/storage/tests.rs) |
