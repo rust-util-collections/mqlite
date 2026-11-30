@@ -131,6 +131,7 @@ pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
 fn validate_table(table: &Table) -> Result<()> {
     let count = table.columns.len();
     if table.id == 0
+        || table.name.is_empty()
         || count == 0
         || count > 1024
         || table.types.len() != count
@@ -149,14 +150,15 @@ fn validate_table(table: &Table) -> Result<()> {
     if !table
         .columns
         .iter()
-        .all(|column| names.insert(&column.name))
+        .all(|column| !column.name.is_empty() && names.insert(&column.name))
     {
-        return Err(corrupt("duplicate column in catalog"));
+        return Err(corrupt("invalid or duplicate column in catalog"));
     }
     let mut ids = HashSet::new();
     for index in table.all_indexes() {
         let mut columns = HashSet::new();
         if index.id == 0
+            || index.name.is_empty()
             || !ids.insert(index.id)
             || index.columns.is_empty()
             || !index

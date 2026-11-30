@@ -106,15 +106,31 @@ pub(crate) fn parse(sql: &str) -> Result<ParsedStatement> {
         .map_err(|err| Error::caused_by(ErrorKind::Syntax, err))?;
     let mut parameter_count = 0;
     for item in &tokens {
-        if let Token::Placeholder(name) = &item.token {
-            parameter_count = parameter_count.max(parameter_index(name)? + 1);
+        match &item.token {
+            Token::Placeholder(name) => {
+                parameter_count = parameter_count.max(parameter_index(name)? + 1);
+            }
+            Token::Word(word) if word.quote_style.is_some() && word.value.is_empty() => {
+                return Err(Error::new(
+                    ErrorKind::Syntax,
+                    "zero-length delimited identifier",
+                ));
+            }
+            _ => {}
         }
     }
-    let mut statements = Parser::new(&dialect)
+    let mut parser = Parser::new(&dialect)
         .with_recursion_limit(64)
-        .with_tokens_with_locations(tokens)
+        .with_tokens_with_locations(tokens);
+    let mut statements = parser
         .parse_statements()
         .map_err(|err| Error::caused_by(ErrorKind::Syntax, err))?;
+    if parser.peek_token_ref().token != Token::EOF {
+        return Err(Error::new(
+            ErrorKind::Syntax,
+            "unexpected trailing SQL tokens",
+        ));
+    }
     if statements.len() != 1 {
         return Err(Error::new(
             ErrorKind::Syntax,

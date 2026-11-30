@@ -52,4 +52,16 @@ fn rejects_unsupported_modes_and_multiple_statements() {
         parse("SELECT $0").unwrap_err().kind(),
         ErrorKind::InvalidParameter
     );
+    for sql in [
+        "SELECT 1 END",
+        "SELECT 1 END; SELECT 2",
+        "DELETE FROM t END; DROP TABLE t",
+        "SELECT 1 END @@@",
+        "SELECT 1 END; SELECT $1",
+        "CREATE TABLE \"\" (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE t (\"\" INTEGER PRIMARY KEY)",
+        "SELECT \"\" FROM t",
+    ] {
+        assert_eq!(parse(sql).unwrap_err().kind(), ErrorKind::Syntax, "{sql}");
+    }
 }
