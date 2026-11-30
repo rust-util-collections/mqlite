@@ -749,7 +749,14 @@ impl Admission {
         self.0.changed.notify_all();
     }
 
+    pub(crate) fn is_faulted_or_closed(&self) -> bool {
+        let lifecycle = self.0.lifecycle.load(Ordering::Acquire);
+        lifecycle != Lifecycle::Open as u8 && lifecycle != Lifecycle::Maintenance as u8
+    }
+
     pub(crate) fn maintenance(&self, wait: WriteWait) -> Result<MaintenancePermit> {
+        let mut state = self.0.state.lock().unwrap();
+        ready(&state)?;
         let deadline = match wait {
             WriteWait::Timeout(duration) => {
                 Some(Instant::now().checked_add(duration).ok_or_else(|| {
@@ -761,13 +768,19 @@ impl Admission {
             }
             _ => None,
         };
-        let mut state = self.0.state.lock().unwrap();
-        ready(&state)?;
-        if wait == WriteWait::NoWait && !state.drained() {
-            return Err(Error::new(
-                ErrorKind::InUse,
-                "database has live connections or transactions",
-            ));
+        if !state.drained() {
+            if wait == WriteWait::NoWait {
+                return Err(Error::new(
+                    ErrorKind::InUse,
+                    "database has live connections or transactions",
+                ));
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(Error::new(
+                    ErrorKind::InUse,
+                    "database did not drain before maintenance deadline",
+                ));
+            }
         }
         self.0.set_lifecycle(&mut state, Lifecycle::Maintenance);
         self.0.changed.notify_all();

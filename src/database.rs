@@ -107,7 +107,7 @@ impl Database {
         wait: WriteWait,
     ) -> std::result::Result<(), BackupError> {
         let permit = self.0.admission.maintenance(wait).map_err(|error| {
-            let available = self.0.store.is_open()
+            let available = !self.0.admission.is_faulted_or_closed()
                 && !matches!(error.kind(), ErrorKind::Closed | ErrorKind::Storage);
             BackupError::before_close(error, available)
         })?;

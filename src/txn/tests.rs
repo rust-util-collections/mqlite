@@ -175,3 +175,34 @@ fn pre_wal_commit_rejections_preserve_writer_accounting_invariant() {
         stats.committed_writes + stats.rolled_back_writes + stats.unknown_commits
     );
 }
+
+#[test]
+fn maintenance_checks_fault_state_and_expired_deadlines_before_pausing_admission() {
+    use std::time::Duration;
+    let admission = Admission::default();
+    let conn = admission.register_connection().unwrap();
+    // Zero-duration timeout with an active connection rejects immediately without
+    // toggling Lifecycle::Maintenance (so lock-free read admission stays open).
+    assert_eq!(
+        admission
+            .maintenance(WriteWait::Timeout(Duration::ZERO))
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::InUse
+    );
+    assert!(admission.read_connection(&conn).is_ok());
+    drop(conn);
+    // Faulted state takes precedence over an overflowing timeout so backup reports
+    // `source_available == false`.
+    admission.report_error(&crate::Error::new(ErrorKind::Storage, "fault"));
+    assert!(admission.is_faulted_or_closed());
+    assert_eq!(
+        admission
+            .maintenance(WriteWait::Timeout(Duration::MAX))
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::Storage
+    );
+}
