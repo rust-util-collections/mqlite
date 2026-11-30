@@ -1130,7 +1130,7 @@ impl Group {
             .iter()
             .map(|agg| match agg {
                 Aggregate::Count(_) => Value::BigInt(0),
-                Aggregate::Sum(_) => Value::Null,
+                Aggregate::Sum(_) | Aggregate::Min(_) | Aggregate::Max(_) => Value::Null,
             })
             .collect();
         Self { totals }
@@ -1151,6 +1151,20 @@ impl Group {
                         continue;
                     };
                     val
+                }
+                Aggregate::Min(expr) | Aggregate::Max(expr) => {
+                    let value = expr.eval(row, params, &[])?;
+                    if value != Value::Null {
+                        let extreme = if matches!(aggregate, Aggregate::Min(_)) {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        };
+                        if *total == Value::Null || compare(&value, total) == extreme {
+                            *total = value;
+                        }
+                    }
+                    continue;
                 }
             };
             let old = if *total == Value::Null {

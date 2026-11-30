@@ -73,7 +73,7 @@ pub(super) fn create_table(
                             "duplicate column default",
                         ));
                     }
-                    let expr = Binder::new(&Scope::default(), &[]).bind(expr)?;
+                    let expr = Binder::for_catalog(&Scope::default()).bind(expr)?;
                     assignment(&expr, columns[i].ty)?;
                     columns[i].default = Some(expr);
                 }
@@ -199,10 +199,9 @@ pub(super) fn create_table(
             });
         }
     }
-    let empty_params = [];
     let mut scope = Scope::default();
     scope.add(&name, &columns);
-    let mut binder = Binder::new(&scope, &empty_params);
+    let mut binder = Binder::for_catalog(&scope);
     let checks = checks
         .into_iter()
         .map(|expr| binder.predicate(expr))

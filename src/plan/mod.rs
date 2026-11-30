@@ -204,7 +204,9 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                     .iter()
                     .chain(statement.aggregates.iter().filter_map(|agg| match agg {
                         Aggregate::Count(expr) => expr.as_ref(),
-                        Aggregate::Sum(expr) => Some(expr),
+                        Aggregate::Sum(expr) | Aggregate::Min(expr) | Aggregate::Max(expr) => {
+                            Some(expr)
+                        }
                     }))
                     .collect()
             } else {
@@ -826,6 +828,8 @@ fn group_expression(
                 has_aggregate(child)
             }
             ExprKind::Binary(_, left, right) => has_aggregate(left) || has_aggregate(right),
+            ExprKind::Coalesce(args) => args.iter().any(has_aggregate),
+            ExprKind::InList(left, items) => has_aggregate(left) || items.iter().any(has_aggregate),
             _ => false,
         }
     }

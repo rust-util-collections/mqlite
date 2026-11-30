@@ -226,6 +226,10 @@ fn expr_heap_bytes(expr: &Expr) -> usize {
             .saturating_add(expr_heap_bytes(left))
             .saturating_add(expr_heap_bytes(right)),
         ExprKind::Parameter(_) | ExprKind::Column(_) | ExprKind::Aggregate(_) => 0,
+        // Catalog validation and serialization exclude statement-only expressions.
+        ExprKind::Coalesce(_) | ExprKind::InList(..) => {
+            unreachable!("statement expression in a catalog descriptor")
+        }
     }
 }
 

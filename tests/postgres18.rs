@@ -265,6 +265,22 @@ mod postgres18 {
             ("SELECT id FROM tasks ORDER BY (1) DESC", true),
             ("SELECT COUNT(*), SUM(value) FROM tasks WHERE id=0", true),
             (
+                "SELECT project_id, MIN(value), MAX(id::BIGINT), COALESCE(SUM(value), -1) FROM tasks GROUP BY project_id HAVING MAX(id)>0 ORDER BY project_id",
+                true,
+            ),
+            (
+                "SELECT MIN(id), COALESCE(MAX(id::BIGINT), -1)+1 FROM tasks WHERE id<0",
+                true,
+            ),
+            (
+                "SELECT id, value IN (2,4,NULL), value NOT IN (2,4,NULL), COALESCE(value, id::BIGINT) FROM tasks ORDER BY id",
+                true,
+            ),
+            (
+                "SELECT 2 IN (NULL,2), 2 NOT IN (3,NULL), NULL IN (1,TRUE)",
+                true,
+            ),
+            (
                 "SELECT NULL AND FALSE, NULL OR TRUE, NULL = NULL, '42'::INTEGER, -2147483648::BIGINT, 'a' || 'b'",
                 true,
             ),

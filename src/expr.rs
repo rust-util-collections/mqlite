@@ -22,6 +22,11 @@ pub(crate) enum ExprKind {
     Binary(Binary, Box<Expr>, Box<Expr>),
     Is(Is, bool, Box<Expr>),
     Cast(Box<Expr>, SqlType),
+    // These forms are statement-only. Keep the persisted catalog tags above stable.
+    #[serde(skip)]
+    Coalesce(Vec<Expr>),
+    #[serde(skip)]
+    InList(Box<Expr>, Vec<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -99,6 +104,10 @@ impl Expr {
                 child.covered(available)
             }
             ExprKind::Binary(_, left, right) => left.covered(available) && right.covered(available),
+            ExprKind::Coalesce(args) => args.iter().all(|arg| arg.covered(available)),
+            ExprKind::InList(left, items) => {
+                left.covered(available) && items.iter().all(|item| item.covered(available))
+            }
             ExprKind::Aggregate(_) => false,
             _ => true,
         }
@@ -113,6 +122,17 @@ impl Expr {
             ExprKind::Binary(_, left, right) => {
                 left.for_each_column(visit);
                 right.for_each_column(visit);
+            }
+            ExprKind::Coalesce(args) => {
+                for arg in args {
+                    arg.for_each_column(visit);
+                }
+            }
+            ExprKind::InList(left, items) => {
+                left.for_each_column(visit);
+                for item in items {
+                    item.for_each_column(visit);
+                }
             }
             ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Aggregate(_) => {}
         }
@@ -228,6 +248,24 @@ impl Expr {
                     Binary::Ge => !ordering.is_lt(),
                     _ => unreachable!(),
                 }))
+            }
+            ExprKind::InList(left, items) => {
+                let left = left.eval_borrow(row, params, aggregates)?;
+                let left = left.as_ref();
+                if left == ValueRef::Null {
+                    return Ok(None);
+                }
+                let mut miss = Some(false);
+                for item in items {
+                    let item = item.eval_borrow(row, params, aggregates)?;
+                    let item = item.as_ref();
+                    if item == ValueRef::Null {
+                        miss = None;
+                    } else if compare_ref(left, item).is_eq() {
+                        return Ok(Some(true));
+                    }
+                }
+                Ok(miss)
             }
             ExprKind::Is(op, negated, child) => {
                 let yes = match op {
@@ -382,7 +420,16 @@ impl Expr {
                 .get(*index)
                 .cloned()
                 .ok_or_else(|| Error::new(ErrorKind::InvalidState, "aggregate outside group")),
-            ExprKind::Unary(Unary::Not, _) | ExprKind::Is(..) => Ok(self
+            ExprKind::Coalesce(args) => {
+                for arg in args {
+                    let value = arg.eval(row, params, aggregates)?;
+                    if value != Value::Null {
+                        return value.assign(self.ty.expect("COALESCE has a common result type"));
+                    }
+                }
+                Ok(Value::Null)
+            }
+            ExprKind::Unary(Unary::Not, _) | ExprKind::Is(..) | ExprKind::InList(..) => Ok(self
                 .eval_truth(row, params, aggregates)?
                 .map_or(Value::Null, Value::Boolean)),
             ExprKind::Unary(Unary::Plus | Unary::Minus, _)

@@ -78,6 +78,12 @@ fn archived_format_opens_restores_and_accepts_new_commits() -> Result<(), Box<dy
     assert_eq!((report.tables, report.rows), (2, 4));
     let mut connection = db.connect()?;
     expected_rows(&mut connection)?;
+    let export = dir.path().join("archived.logical");
+    db.export_logical(&export)?;
+    let imported =
+        Database::import_logical(&export, &dir.path().join("imported"), options.clone())?;
+    expected_rows(&mut imported.connect()?)?;
+    imported.close()?;
     assert_eq!(
         connection
             .execute("DELETE FROM account WHERE tenant=1 AND id=4294967297", &[])

@@ -45,6 +45,8 @@ pub(super) struct Projection {
 pub(crate) enum Aggregate {
     Count(Option<Expr>),
     Sum(Expr),
+    Min(Expr),
+    Max(Expr),
 }
 
 pub(super) struct Binder<'a> {
@@ -53,6 +55,7 @@ pub(super) struct Binder<'a> {
     params: Params<'a>,
     aggregate_slots: HashMap<Aggregate, usize>,
     allow_aggregate: bool,
+    stored: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -63,6 +66,14 @@ impl<'a> Binder<'a> {
             params,
             aggregate_slots: HashMap::new(),
             allow_aggregate: false,
+            stored: false,
+        }
+    }
+
+    pub(super) fn for_catalog(scope: &'a Scope) -> Self {
+        Self {
+            stored: true,
+            ..Self::new(scope, &[])
         }
     }
 
@@ -223,6 +234,14 @@ impl<'a> Binder<'a> {
             A::IsNotFalse(child) => return self.bind_is(Is::False, true, child),
             A::IsUnknown(child) => return self.bind_is(Is::Unknown, false, child),
             A::IsNotUnknown(child) => return self.bind_is(Is::Unknown, true, child),
+            A::In {
+                expr,
+                target: ast::InTarget::List(items),
+                negated,
+                global: false,
+            } => {
+                return self.in_list(expr, items, *negated);
+            }
             A::Between {
                 expr,
                 negated,
@@ -242,18 +261,10 @@ impl<'a> Binder<'a> {
                     kind: ExprKind::Binary(Binary::Le, Box::new(value), Box::new(high)),
                     ty: Some(SqlType::Boolean),
                 };
-                let both = Expr {
-                    kind: ExprKind::Binary(Binary::And, Box::new(ge), Box::new(le)),
-                    ty: Some(SqlType::Boolean),
-                };
-                return Ok(if *negated {
-                    Expr {
-                        kind: ExprKind::Unary(Unary::Not, Box::new(both)),
-                        ty: Some(SqlType::Boolean),
-                    }
-                } else {
-                    both
-                });
+                return Ok(boolean_expr(
+                    ExprKind::Binary(Binary::And, Box::new(ge), Box::new(le)),
+                    *negated,
+                ));
             }
             A::Cast {
                 kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
@@ -265,10 +276,32 @@ impl<'a> Binder<'a> {
                 let ty = sql_type(data_type)?;
                 (ExprKind::Cast(Box::new(self.bind(expr)?), ty), Some(ty))
             }
-            A::Function(function) => return self.aggregate(function),
+            A::Function(function) => return self.function(function),
             _ => return Err(Error::not_implemented("SQL expression")),
         };
         Ok(Expr { kind, ty })
+    }
+
+    fn in_list(&mut self, left: &ast::Expr, items: &[ast::Expr], negated: bool) -> Result<Expr> {
+        if self.stored {
+            return Err(Error::not_implemented("IN in a stored expression"));
+        }
+        let left = self.bind(left)?;
+        let mut list = Vec::with_capacity(items.len());
+        for item in items {
+            if !list_atom(item) {
+                return Err(Error::not_implemented(
+                    "IN list requires literals or parameters",
+                ));
+            }
+            let item = self.bind(item)?;
+            binary_type(Binary::Eq, left.ty, item.ty)?;
+            list.push(item);
+        }
+        Ok(boolean_expr(
+            ExprKind::InList(Box::new(left), list),
+            negated,
+        ))
     }
 
     fn bind_is(&mut self, op: Is, negated: bool, child: &ast::Expr) -> Result<Expr> {
@@ -324,10 +357,7 @@ impl<'a> Binder<'a> {
         Ok(Expr::literal(value))
     }
 
-    fn aggregate(&mut self, f: &ast::Function) -> Result<Expr> {
-        if !self.allow_aggregate {
-            return Err(Error::not_implemented("aggregate in this expression"));
-        }
+    fn function(&mut self, f: &ast::Function) -> Result<Expr> {
         let ast::FunctionArguments::List(args) = &f.args else {
             return Err(Error::not_implemented("function argument form"));
         };
@@ -339,9 +369,15 @@ impl<'a> Binder<'a> {
             || args.duplicate_treatment.is_some()
             || !args.clauses.is_empty()
         {
-            return Err(Error::not_implemented("aggregate modifiers"));
+            return Err(Error::not_implemented("function modifiers"));
         }
         let name = sql::object_name(&f.name)?;
+        if name == "coalesce" {
+            return self.coalesce(&args.args);
+        }
+        if !self.allow_aggregate {
+            return Err(Error::not_implemented("aggregate in this expression"));
+        }
         self.allow_aggregate = false;
         let aggregate = match (name.as_str(), args.args.as_slice()) {
             ("count", [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard)]) => {
@@ -357,15 +393,103 @@ impl<'a> Binder<'a> {
                 }
                 Aggregate::Sum(expr)
             }
+            ("min" | "max", [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(expr))]) => {
+                let expr = self.bind(expr)?;
+                if !expr.ty.is_some_and(SqlType::numeric) {
+                    return Err(Error::not_implemented(
+                        "MIN and MAX require typed integer input",
+                    ));
+                }
+                if name == "min" {
+                    Aggregate::Min(expr)
+                } else {
+                    Aggregate::Max(expr)
+                }
+            }
             _ => return Err(Error::not_implemented("SQL function")),
         };
         self.allow_aggregate = true;
+        let ty = match &aggregate {
+            Aggregate::Min(expr) | Aggregate::Max(expr) => expr.ty,
+            Aggregate::Count(_) | Aggregate::Sum(_) => Some(SqlType::BigInt),
+        };
         let next = self.aggregate_slots.len();
         let index = *self.aggregate_slots.entry(aggregate).or_insert(next);
         Ok(Expr {
             kind: ExprKind::Aggregate(index),
-            ty: Some(SqlType::BigInt),
+            ty,
         })
+    }
+
+    fn coalesce(&mut self, args: &[ast::FunctionArg]) -> Result<Expr> {
+        if self.stored {
+            return Err(Error::not_implemented("COALESCE in a stored expression"));
+        }
+        if args.is_empty() {
+            return Err(Error::new(
+                ErrorKind::Syntax,
+                "COALESCE requires at least one argument",
+            ));
+        }
+        let mut items = Vec::with_capacity(args.len());
+        let mut ty = None;
+        for arg in args {
+            let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(arg)) = arg else {
+                return Err(Error::not_implemented("COALESCE argument"));
+            };
+            let arg = self.bind(arg)?;
+            if let Some(arg_type) = arg.ty {
+                ty = Some(match ty {
+                    None => arg_type,
+                    Some(previous) if previous == arg_type => previous,
+                    Some(previous) if previous.numeric() && arg_type.numeric() => SqlType::BigInt,
+                    _ => {
+                        return Err(Error::new(
+                            ErrorKind::TypeMismatch,
+                            "incompatible COALESCE arguments",
+                        ));
+                    }
+                });
+            }
+            items.push(arg);
+        }
+        Ok(Expr {
+            kind: ExprKind::Coalesce(items),
+            ty: Some(ty.unwrap_or(SqlType::Text)),
+        })
+    }
+}
+
+fn boolean_expr(kind: ExprKind, negated: bool) -> Expr {
+    let ty = Some(SqlType::Boolean);
+    let expr = Expr { kind, ty };
+    if negated {
+        Expr {
+            kind: ExprKind::Unary(Unary::Not, Box::new(expr)),
+            ty,
+        }
+    } else {
+        expr
+    }
+}
+
+fn list_atom(mut expr: &ast::Expr) -> bool {
+    use ast::Expr as A;
+    let mut signed = false;
+    loop {
+        match expr {
+            A::Nested(inner) | A::Cast { expr: inner, .. } => expr = inner,
+            A::UnaryOp {
+                op: ast::UnaryOperator::Plus | ast::UnaryOperator::Minus,
+                expr: inner,
+            } if !signed => {
+                signed = true;
+                expr = inner;
+            }
+            A::Value(value) => return !signed || matches!(value.value, ast::Value::Number(..)),
+            A::TypedString(_) => return !signed,
+            _ => return false,
+        }
     }
 }
 
@@ -545,6 +669,15 @@ pub(super) fn bind_group_output(expr: &mut Expr, group: &[Expr]) -> Result<()> {
             bind_group_output(left, group)?;
             bind_group_output(right, group)
         }
+        ExprKind::Coalesce(args) => args
+            .iter_mut()
+            .try_for_each(|arg| bind_group_output(arg, group)),
+        ExprKind::InList(left, items) => {
+            bind_group_output(left, group)?;
+            items
+                .iter_mut()
+                .try_for_each(|item| bind_group_output(item, group))
+        }
         _ => Ok(()),
     }
 }
@@ -593,7 +726,10 @@ fn catalog_expression_type(expr: &Expr, columns: &[SqlType]) -> Result<Option<Sq
                 "catalog expression references an unavailable column",
             )
         })?),
-        ExprKind::Parameter(_) | ExprKind::Aggregate(_) => {
+        ExprKind::Parameter(_)
+        | ExprKind::Aggregate(_)
+        | ExprKind::InList(..)
+        | ExprKind::Coalesce(_) => {
             return Err(Error::new(
                 ErrorKind::Corrupt,
                 "catalog expression requires statement context",
