@@ -728,7 +728,7 @@ fn bind_select(
             });
         }
     }
-    let aggregates = binder.aggregates;
+    let aggregates = binder.into_aggregates();
     if !aggregates.is_empty() || !group.is_empty() || having.is_some() {
         for expr in projection
             .iter_mut()

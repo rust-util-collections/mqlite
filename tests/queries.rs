@@ -629,6 +629,24 @@ fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite
         )?,
         vec![vec![Value::Integer(-3)]],
     );
+    assert_eq!(
+        all(
+            &mut connection,
+            "SELECT COUNT(*)+1 AS n,COUNT(*)+1 AS n FROM t ORDER BY n",
+            &[]
+        )?,
+        vec![vec![Value::BigInt(4), Value::BigInt(4)]],
+    );
+    assert_eq!(
+        connection
+            .query_optional(
+                "SELECT COUNT(*) AS totals,COUNT(n) AS totals FROM t ORDER BY totals",
+                &[]
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AmbiguousColumn,
+    );
     // GROUP BY resolves an input column before a same-named output alias.
     assert_eq!(
         connection

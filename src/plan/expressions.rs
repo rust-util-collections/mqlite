@@ -1,4 +1,5 @@
 use sqlparser::ast;
+use std::collections::HashMap;
 
 use crate::catalog::{Column, Table};
 use crate::expr::{Binary, Expr, ExprKind, Is, Unary};
@@ -34,7 +35,7 @@ pub(super) struct Projection {
     pub(crate) expr: Expr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Aggregate {
     Count(Option<Expr>),
     Sum(Expr),
@@ -44,7 +45,7 @@ pub(super) struct Binder<'a> {
     scope: &'a Scope,
     first_visible: usize,
     params: Params<'a>,
-    pub(super) aggregates: Vec<Aggregate>,
+    aggregate_slots: HashMap<Aggregate, usize>,
     allow_aggregate: bool,
 }
 
@@ -54,7 +55,7 @@ impl<'a> Binder<'a> {
             scope,
             first_visible: 0,
             params,
-            aggregates: Vec::new(),
+            aggregate_slots: HashMap::new(),
             allow_aggregate: false,
         }
     }
@@ -90,6 +91,14 @@ impl<'a> Binder<'a> {
     pub(super) fn join_predicate(mut self, expr: &ast::Expr, first_visible: usize) -> Result<Expr> {
         self.first_visible = first_visible;
         self.predicate(expr)
+    }
+
+    pub(super) fn into_aggregates(self) -> Vec<Aggregate> {
+        let mut aggregates = vec![Aggregate::Count(None); self.aggregate_slots.len()];
+        for (aggregate, slot) in self.aggregate_slots {
+            aggregates[slot] = aggregate;
+        }
+        aggregates
     }
 
     pub(super) fn allow_aggregates(&mut self, allow: bool) {
@@ -341,8 +350,8 @@ impl<'a> Binder<'a> {
             _ => return Err(Error::not_implemented("SQL function")),
         };
         self.allow_aggregate = true;
-        let index = self.aggregates.len();
-        self.aggregates.push(aggregate);
+        let next = self.aggregate_slots.len();
+        let index = *self.aggregate_slots.entry(aggregate).or_insert(next);
         Ok(Expr {
             kind: ExprKind::Aggregate(index),
             ty: Some(SqlType::BigInt),
