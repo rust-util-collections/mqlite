@@ -1408,7 +1408,7 @@ fn verify(
         }
         Ok((
             (row_count as i64, sum, ledger_count),
-            Some(format!("{:x}", digest.finalize())),
+            Some(hex::encode(digest.finalize())),
         ))
     })
 }

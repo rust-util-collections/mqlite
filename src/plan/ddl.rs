@@ -288,7 +288,10 @@ fn index_columns(indexes: &[ast::IndexColumn], columns: &[Column]) -> Result<Vec
     for index in indexes {
         if index.operator_class.is_some()
             || index.column.with_fill.is_some()
-            || index.column.options.asc == Some(false)
+            || !matches!(
+                index.column.options.sort,
+                None | Some(ast::OrderBySort::Asc)
+            )
             || index.column.options.nulls_first == Some(true)
         {
             return Err(Error::not_implemented(

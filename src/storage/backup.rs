@@ -159,7 +159,7 @@ fn copy_and_digest(source: &mut File, mut dest: impl Write) -> Result<Fingerprin
     }
     Ok(Fingerprint {
         length,
-        sha256: format!("{:x}", digest.finalize()),
+        sha256: hex::encode(digest.finalize()),
     })
 }
 

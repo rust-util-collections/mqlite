@@ -578,13 +578,13 @@ fn relation(factor: &ast::TableFactor, catalog: &CatalogView<'_>) -> Result<(Arc
         partitions,
         json_path: None,
         sample: None,
-        index_hints,
-        ..
+        index_directives,
+        inheritance: None,
     } = factor
     else {
         return Err(Error::not_implemented("table expression"));
     };
-    if !with_hints.is_empty() || !partitions.is_empty() || !index_hints.is_empty() {
+    if !with_hints.is_empty() || !partitions.is_empty() || !index_directives.is_empty() {
         return Err(Error::not_implemented("table options"));
     }
     let name = sql::object_name(name)?;
@@ -711,7 +711,13 @@ fn bind_select(
             if expr.with_fill.is_some() {
                 return Err(Error::not_implemented("ORDER BY WITH FILL"));
             }
-            let ascending = expr.options.asc.unwrap_or(true);
+            let ascending = match expr.options.sort {
+                None | Some(ast::OrderBySort::Asc) => true,
+                Some(ast::OrderBySort::Desc) => false,
+                Some(ast::OrderBySort::Using(_)) => {
+                    return Err(Error::not_implemented("ORDER BY USING"));
+                }
+            };
             let bound = order_expression(&mut binder, &expr.expr, &projection)?;
             order.push(Order {
                 expr: bound,
@@ -909,6 +915,8 @@ fn bind_insert(
     if !stmt.optimizer_hints.is_empty()
         || stmt.or.is_some()
         || stmt.ignore
+        || stmt.by_name
+        || stmt.overriding.is_some()
         || stmt.overwrite
         || !stmt.assignments.is_empty()
         || stmt.partitioned.is_some()
@@ -976,7 +984,11 @@ fn bind_insert(
     let conflict_indexes = match &stmt.on {
         None => Vec::new(),
         Some(ast::OnInsert::OnConflict(ast::OnConflict {
-            conflict_target: Some(ast::ConflictTarget::Columns(cols)),
+            conflict_target:
+                Some(ast::ConflictTarget::Columns {
+                    columns: cols,
+                    predicate: None,
+                }),
             action: ast::OnConflictAction::DoNothing,
         })) => {
             let mut cols = cols
@@ -1024,6 +1036,8 @@ fn bind_update(
     catalog: &CatalogView<'_>,
 ) -> Result<BoundStatement> {
     if !stmt.optimizer_hints.is_empty()
+        || stmt.on_cluster.is_some()
+        || stmt.settings.is_some()
         || stmt.from.is_some()
         || stmt.output.is_some()
         || stmt.or.is_some()
@@ -1083,6 +1097,8 @@ fn bind_delete(
     catalog: &CatalogView<'_>,
 ) -> Result<BoundStatement> {
     if !stmt.optimizer_hints.is_empty()
+        || stmt.on_cluster.is_some()
+        || stmt.settings.is_some()
         || !stmt.tables.is_empty()
         || stmt.using.is_some()
         || stmt.output.is_some()

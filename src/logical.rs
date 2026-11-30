@@ -79,7 +79,7 @@ impl<W: Write> Encoder<W> {
         let digest = self.digest.finalize();
         self.output.write_all(&digest).map_err(Error::io)?;
         self.output.flush().map_err(Error::io)?;
-        Ok(format!("{digest:x}"))
+        Ok(hex::encode(digest))
     }
 }
 

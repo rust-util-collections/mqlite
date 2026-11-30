@@ -5,7 +5,7 @@ mod workload;
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufWriter, Write},
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -57,9 +57,17 @@ fn runner_executable() -> Result<PathBuf> {
 }
 
 fn digest_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
     let mut digest = Sha256::new();
-    std::io::copy(&mut File::open(path)?, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(hex::encode(digest.finalize()))
 }
 
 fn output(program: &str, args: &[&str]) -> String {
@@ -159,7 +167,7 @@ fn dataset_digest(rows: usize, seed: u64) -> String {
         digest.update(100_000_u64.to_be_bytes());
         digest.update(workload::payload(seed, (ordinal + 1) as i32).as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    hex::encode(digest.finalize())
 }
 
 fn database_bytes(path: &Path) -> u64 {
@@ -860,7 +868,7 @@ fn run(manifest_path: &Path, directory: &Path) -> Result<()> {
     fs::create_dir(directory)?;
     let manifest_copy = directory.join("manifest.json");
     fs::write(&manifest_copy, &bytes)?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let hash = hex::encode(Sha256::digest(&bytes));
     write_json_new(&directory.join("environment.json"), &environment(directory))?;
     let dataset = dataset_digest(manifest.rows, manifest.seed);
     let seeds = Seeds::prepare(&manifest, &manifest_copy, directory)?;

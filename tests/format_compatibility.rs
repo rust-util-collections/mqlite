@@ -68,7 +68,7 @@ fn archived_format_opens_restores_and_accepts_new_commits() -> Result<(), Box<dy
     for line in include_str!("fixtures/mmdb-v2.sha256").lines() {
         let (expected, name) = line.split_once("  ").unwrap();
         let data = std::fs::read(fixture.join(name))?;
-        assert_eq!(format!("{:x}", Sha256::digest(&data)), expected, "{name}");
+        assert_eq!(hex::encode(Sha256::digest(&data)), expected, "{name}");
         std::fs::write(path.join(name), data)?;
     }
     let mut options = mqlite::DatabaseOptions::default();

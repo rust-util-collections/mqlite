@@ -3,6 +3,36 @@
 use mqlite::{Database, Value, ValueRef};
 
 #[test]
+fn unsupported_postgres_modifiers_are_rejected_before_execution() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut conn = db.connect()?;
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &[])?;
+    for sql in [
+        "SELECT id FROM t ORDER BY id USING >",
+        "SELECT id FROM ONLY t",
+    ] {
+        assert_eq!(
+            conn.query(sql, &[]).err().unwrap().kind(),
+            mqlite::ErrorKind::NotImplemented,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "INSERT INTO t VALUES (1) ON CONFLICT (id) WHERE id > 0 DO NOTHING",
+        "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (2)",
+    ] {
+        assert_eq!(
+            conn.execute(sql, &[]).unwrap_err().kind(),
+            mqlite::ErrorKind::NotImplemented,
+            "{sql}"
+        );
+    }
+    assert!(conn.query_optional("SELECT id FROM t", &[])?.is_none());
+    Ok(())
+}
+
+#[test]
 fn prepared_lookup_distinguishes_null_from_no_row() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let db = Database::create_new(
