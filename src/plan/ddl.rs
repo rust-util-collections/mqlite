@@ -175,18 +175,33 @@ pub(super) fn create_table(
         }
         columns[col].nullable = false;
     }
+    let mut reserved = std::collections::HashSet::new();
+    reserved.insert(name.clone());
+    if let Some(explicit) = &primary.name {
+        reserved.insert(explicit.clone());
+    }
+    for spec in &unique {
+        if let Some(explicit) = &spec.name {
+            reserved.insert(explicit.clone());
+        }
+    }
+    let primary_name = match primary.name {
+        Some(explicit) => explicit,
+        None => fresh_index_name(format!("{name}_pkey"), &mut reserved, catalog)?,
+    };
     let primary = Index {
         id: 0,
-        name: primary.name.unwrap_or_else(|| format!("{name}_pkey")),
+        name: primary_name,
         unique: true,
         primary: true,
         columns: primary.columns,
     };
-    let mut indexes = unique
-        .into_iter()
-        .map(|spec| {
-            let index_name = spec.name.unwrap_or_else(|| {
-                format!(
+    let mut indexes = Vec::with_capacity(unique.len());
+    for spec in unique {
+        let index_name = match spec.name {
+            Some(explicit) => explicit,
+            None => {
+                let base = format!(
                     "{}_{}_key",
                     name,
                     spec.columns
@@ -194,17 +209,18 @@ pub(super) fn create_table(
                         .map(|i| columns[*i].name.as_str())
                         .collect::<Vec<_>>()
                         .join("_")
-                )
-            });
-            Index {
-                id: 0,
-                name: index_name,
-                columns: spec.columns,
-                unique: true,
-                primary: false,
+                );
+                fresh_index_name(base, &mut reserved, catalog)?
             }
-        })
-        .collect::<Vec<_>>();
+        };
+        indexes.push(Index {
+            id: 0,
+            name: index_name,
+            columns: spec.columns,
+            unique: true,
+            primary: false,
+        });
+    }
 
     let foreign_keys = foreign
         .into_iter()
@@ -215,7 +231,7 @@ pub(super) fn create_table(
             .chain(&indexes)
             .any(|idx| idx.columns.starts_with(&fk.child_columns))
         {
-            let index_name = format!(
+            let base = format!(
                 "{}_{}_fkey_idx",
                 name,
                 fk.child_columns
@@ -224,6 +240,7 @@ pub(super) fn create_table(
                     .collect::<Vec<_>>()
                     .join("_")
             );
+            let index_name = fresh_index_name(base, &mut reserved, catalog)?;
             indexes.push(Index {
                 id: 0,
                 name: index_name,
@@ -439,26 +456,39 @@ pub(super) fn create_index(
     let table = catalog.table(&sql::object_name(&create.table_name)?)?;
     let columns = index_columns(&create.columns, &table.columns)?;
     let name = match &create.name {
-        Some(name) => sql::object_name(name)?,
-        None => format!(
-            "{}_{}_idx",
-            table.name,
-            columns
-                .iter()
-                .map(|i| table.columns[*i].name.as_str())
-                .collect::<Vec<_>>()
-                .join("_")
-        ),
-    };
-    if catalog.relation_exists(&name)? {
-        if create.if_not_exists {
-            return Ok(BoundStatement::Noop);
+        Some(name) => {
+            let name = sql::object_name(name)?;
+            if catalog.relation_exists(&name)? {
+                if create.if_not_exists {
+                    return Ok(BoundStatement::Noop);
+                }
+                return Err(Error::new(
+                    ErrorKind::DuplicateObject,
+                    format!("index {name:?} already exists"),
+                ));
+            }
+            name
         }
-        return Err(Error::new(
-            ErrorKind::DuplicateObject,
-            format!("index {name:?} already exists"),
-        ));
-    }
+        None => {
+            if create.if_not_exists {
+                return Err(Error::new(
+                    ErrorKind::Syntax,
+                    "CREATE INDEX IF NOT EXISTS requires an index name",
+                ));
+            }
+            let base = format!(
+                "{}_{}_idx",
+                table.name,
+                columns
+                    .iter()
+                    .map(|i| table.columns[*i].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("_")
+            );
+            let mut reserved = std::collections::HashSet::new();
+            fresh_index_name(base, &mut reserved, catalog)?
+        }
+    };
     Ok(BoundStatement::CreateIndex(
         table,
         Index {
@@ -469,6 +499,25 @@ pub(super) fn create_index(
             primary: false,
         },
     ))
+}
+
+fn fresh_index_name(
+    base: String,
+    reserved: &mut std::collections::HashSet<String>,
+    catalog: &CatalogView<'_>,
+) -> Result<String> {
+    if !reserved.contains(&base) && !catalog.relation_exists(&base)? {
+        reserved.insert(base.clone());
+        return Ok(base);
+    }
+    for suffix in 1u64.. {
+        let candidate = format!("{base}{suffix}");
+        if !reserved.contains(&candidate) && !catalog.relation_exists(&candidate)? {
+            reserved.insert(candidate.clone());
+            return Ok(candidate);
+        }
+    }
+    unreachable!("unbounded suffix search")
 }
 
 pub(super) fn drop_tables(

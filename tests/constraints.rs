@@ -365,3 +365,40 @@ fn immediate_unique_constraints_and_targeted_conflicts_follow_the_documented_sub
     );
     Ok(())
 }
+
+#[test]
+fn generated_constraint_and_index_names_disambiguate_in_shared_namespace() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    // Existing table colliding with generated `_pkey` name.
+    c.execute("CREATE TABLE t_pkey (id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &[])?;
+    // Duplicate and underscore-colliding unnamed UNIQUE constraints on one table.
+    c.execute(
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER UNIQUE, UNIQUE (x), a_b INTEGER, c INTEGER, a INTEGER, b_c INTEGER, UNIQUE (a_b, c), UNIQUE (a, b_c))",
+        &[],
+    )?;
+    // Existing table colliding with internal foreign-key helper index name.
+    c.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("CREATE TABLE c_pid_fkey_idx (id INTEGER PRIMARY KEY)", &[])?;
+    c.execute(
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))",
+        &[],
+    )?;
+    // Repeated unnamed CREATE INDEX statements get distinct names.
+    c.execute("CREATE INDEX ON t (id)", &[])?;
+    c.execute("CREATE INDEX ON t (id)", &[])?;
+    // Explicit duplicate constraint names still fail with DuplicateObject.
+    assert_eq!(
+        c.execute(
+            "CREATE TABLE bad (id INTEGER PRIMARY KEY, a INTEGER, CONSTRAINT dup UNIQUE (a), CONSTRAINT dup UNIQUE (id))",
+            &[],
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::DuplicateObject
+    );
+    assert_eq!(db.check_integrity()?.tables, 6);
+    Ok(())
+}
