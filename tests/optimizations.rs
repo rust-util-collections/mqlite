@@ -1213,3 +1213,34 @@ fn codex_review_regressions_hold() -> mqlite::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn fixed_point_update_evaluates_all_assignments_before_not_null_check() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), DatabaseOptions::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER)",
+        &[],
+    )?;
+    c.execute("INSERT INTO t VALUES (1, 1, 1)", &[])?;
+    assert_eq!(
+        c.execute("UPDATE t SET a = NULL, b = 1 / 0 WHERE id = 1", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::DivisionByZero
+    );
+    assert_eq!(
+        c.execute("UPDATE t SET a = NULL, b = 2 WHERE id = 1", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotNullViolation
+    );
+    assert_eq!(
+        c.query_optional("SELECT a, b FROM t WHERE id = 1", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(1), Value::Integer(1)]
+    );
+    Ok(())
+}

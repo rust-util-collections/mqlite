@@ -743,17 +743,19 @@ fn modify_fixed_point_in_place(
             let value = expr
                 .eval(&row_vals, params, &[])?
                 .assign(table.types[*col])?;
-            if value == Value::Null && !table.columns[*col].nullable {
-                return Err(Error::new(
-                    ErrorKind::NotNullViolation,
-                    format!("column {:?} cannot be NULL", table.columns[*col].name),
-                ));
-            }
             bytes = bytes
                 .saturating_add(size_of::<usize>())
                 .saturating_add(value.owned_size());
             budget(bytes, limit)?;
             replacements.push((*col, value));
+        }
+        for &(col, ref value) in &replacements {
+            if *value == Value::Null && !table.columns[col].nullable {
+                return Err(Error::new(
+                    ErrorKind::NotNullViolation,
+                    format!("column {:?} cannot be NULL", table.columns[col].name),
+                ));
+            }
         }
         let mut old_changed = smallvec::SmallVec::<[(usize, Value); 4]>::new();
         for (col, val) in replacements {
