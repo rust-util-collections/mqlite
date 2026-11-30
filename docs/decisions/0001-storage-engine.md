@@ -6,4 +6,4 @@ MMDB provides ordered binary keys, 9-byte SST prefix filters, sharded Clock bloc
 
 Physical restore and verified logical import publish fresh directories in format version 2 (`mmdb-v2`). [Transaction contract](../reference/transactions.md) · [Lifecycle](../reference/lifecycle.md) · [Compatibility fixture](../../tests/fixtures/README.md)
 
-Native group-level commit telemetry is exposed through `WriteReport` (`write_with_report` / `write_and_snapshot_with_report`) without altering ordinary write semantics or `CommitUnknown` classification. [MMDB durable write report](../proposals/mmdb-durable-write-report.md)
+MMDB exposes native commit timings through `write_with_report` and `write_and_snapshot_with_report`. The `WriteReport` records the caller's queue wait and the group's WAL append, WAL sync and memtable apply times. Calls in the same group share a `group_id`. These diagnostics preserve ordinary write semantics and the `CommitUnknown` classification. [MMDB write and durability APIs](https://github.com/rust-util-collections/mmdb/blob/v6.0.7/docs/usage.md#write-and-choose-durability)
