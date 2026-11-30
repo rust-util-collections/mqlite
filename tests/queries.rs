@@ -586,6 +586,22 @@ fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite
         )?,
         expected
     );
+    assert_eq!(
+        all(
+            &mut connection,
+            "SELECT n AS grp,COUNT(*) FROM t GROUP BY ((grp)) ORDER BY (grp)",
+            &[]
+        )?,
+        expected
+    );
+    assert_eq!(
+        all(
+            &mut connection,
+            "SELECT -id AS id FROM t ORDER BY ((id)) LIMIT 1",
+            &[]
+        )?,
+        vec![vec![Value::Integer(-3)]],
+    );
     // GROUP BY resolves an input column before a same-named output alias.
     assert_eq!(
         connection

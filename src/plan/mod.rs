@@ -779,6 +779,7 @@ fn group_expression(
     ast: &ast::Expr,
     projection: &[Projection],
 ) -> Result<Expr> {
+    let ast = unparenthesized(ast);
     let expression = if let Some(position) = projection_position(ast) {
         projected_position(projection, position, "GROUP BY")?
     } else if let ast::Expr::Identifier(identifier) = ast {
@@ -821,13 +822,19 @@ fn group_expression(
     Ok(expression)
 }
 
+fn unparenthesized(mut expr: &ast::Expr) -> &ast::Expr {
+    while let ast::Expr::Nested(child) = expr {
+        expr = child;
+    }
+    expr
+}
+
 fn projection_position(ast: &ast::Expr) -> Option<i64> {
     match ast {
         ast::Expr::Value(value) => match &value.value {
             ast::Value::Number(number, _) => number.parse().ok(),
             _ => None,
         },
-        ast::Expr::Nested(child) => projection_position(child),
         ast::Expr::UnaryOp {
             op: ast::UnaryOperator::Minus,
             expr,
@@ -862,6 +869,7 @@ fn order_expression(
     ast: &ast::Expr,
     projection: &[Projection],
 ) -> Result<Expr> {
+    let ast = unparenthesized(ast);
     if let ast::Expr::Identifier(ident) = ast {
         let name = sql::identifier(ident);
         let mut matches = projection.iter().filter(|p| p.name == name);

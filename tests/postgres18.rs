@@ -347,6 +347,12 @@ mod postgres18 {
             "SELECT id,value FROM tasks ORDER BY id",
             true,
         )?;
+        for sql in [
+            "SELECT -id AS id FROM tasks ORDER BY ((id))",
+            "SELECT project_id AS grp,COUNT(*) FROM tasks GROUP BY ((grp)) ORDER BY (grp)",
+        ] {
+            compare(&reference, &mut conn, sql, true)?;
+        }
         Ok(())
     }
 }
