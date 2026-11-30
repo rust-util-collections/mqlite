@@ -121,8 +121,14 @@ impl DatabaseStats {
         self.writer_wait += duration;
         match outcome {
             None => self.writer_admitted_waits.observe(duration),
-            Some(ErrorKind::Busy) => self.writer_rejected_waits.observe(duration),
-            Some(ErrorKind::Cancelled) => self.writer_cancelled_waits.observe(duration),
+            Some(ErrorKind::Busy) => {
+                self.rejected_writers += 1;
+                self.writer_rejected_waits.observe(duration);
+            }
+            Some(ErrorKind::Cancelled) => {
+                self.cancelled_writers += 1;
+                self.writer_cancelled_waits.observe(duration);
+            }
             _ => {}
         }
     }
@@ -167,8 +173,14 @@ impl LocalWriterStats {
         self.writer_wait += duration;
         match outcome {
             None => self.writer_admitted_waits.observe(duration),
-            Some(ErrorKind::Busy) => self.writer_rejected_waits.observe(duration),
-            Some(ErrorKind::Cancelled) => self.writer_cancelled_waits.observe(duration),
+            Some(ErrorKind::Busy) => {
+                self.rejected_writers += 1;
+                self.writer_rejected_waits.observe(duration);
+            }
+            Some(ErrorKind::Cancelled) => {
+                self.cancelled_writers += 1;
+                self.writer_cancelled_waits.observe(duration);
+            }
             _ => {}
         }
     }
@@ -611,36 +623,38 @@ impl Admission {
         cancellation: Option<&CancellationToken>,
     ) -> Result<Permit> {
         debug_assert!(Arc::ptr_eq(&self.0, &connection.0.admission.0));
+        let start = Instant::now();
+        let activity = &connection.0.activity;
+        #[cfg(test)]
+        tests::notify_writer_start(start);
+        let mut local = activity.writer_stats.lock().unwrap();
         self.0.check_admission()?;
-        let now = Instant::now();
-        if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            let mut local = connection.0.activity.writer_stats.lock().unwrap();
-            local.cancelled_writers += 1;
-            local.record_wait(Duration::ZERO, Some(ErrorKind::Cancelled));
-            return Err(cancelled_error());
+        let granted = Instant::now();
+        let elapsed = granted.duration_since(start);
+        if let Err(error) = check_writer_wait(wait, cancellation, elapsed) {
+            local.record_wait(elapsed, Some(error.kind()));
+            return Err(error);
         }
-        let nanos = self.0.nanos_at(now);
+        if activity
+            .write_started
+            .compare_exchange(
+                0,
+                self.0.nanos_at(granted),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
         {
-            let mut local = connection.0.activity.writer_stats.lock().unwrap();
-            if connection
-                .0
-                .activity
-                .write_started
-                .compare_exchange(0, nanos, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidState,
-                    "connection already holds a write transaction",
-                ));
-            }
-            local.admitted_writers += 1;
-            local.record_wait(Duration::ZERO, None);
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "connection already holds a write transaction",
+            ));
         }
-        let _ = wait;
+        local.admitted_writers += 1;
+        local.record_wait(elapsed, None);
         Ok(Permit::ConnectionWrite {
             registration: connection.0.clone(),
-            granted: now,
+            granted,
             finished: false,
             released: false,
             started: false,
@@ -667,26 +681,16 @@ impl Admission {
         let start = Instant::now();
         let mut state = self.0.state.lock().unwrap();
         ready(&state)?;
-        if cancellation.is_some_and(CancellationToken::is_cancelled) {
-            state.stats.cancelled_writers += 1;
-            state
-                .stats
-                .record_wait(start.elapsed(), Some(ErrorKind::Cancelled));
-            return Err(cancelled_error());
-        }
-        if matches!(wait, WriteWait::Timeout(timeout) if !timeout.is_zero() && start.elapsed() >= timeout)
-        {
-            state.stats.rejected_writers += 1;
-            state
-                .stats
-                .record_wait(start.elapsed(), Some(ErrorKind::Busy));
-            return Err(busy(start));
+        let granted = Instant::now();
+        let elapsed = granted.duration_since(start);
+        if let Err(error) = check_writer_wait(wait, cancellation, elapsed) {
+            state.stats.record_wait(elapsed, Some(error.kind()));
+            return Err(error);
         }
         let ticket = next_ticket(&mut state)?;
-        let granted = Instant::now();
         state.writers.insert(ticket, granted);
         state.stats.admitted_writers += 1;
-        state.stats.record_wait(granted.duration_since(start), None);
+        state.stats.record_wait(elapsed, None);
         Ok(Permit::Write {
             admission: self.clone(),
             ticket,
@@ -863,13 +867,81 @@ impl Drop for MaintenancePermit {
     }
 }
 
-fn cancelled_error() -> Error {
-    Error::new(ErrorKind::Cancelled, "writer admission cancelled")
+fn check_writer_wait(
+    wait: WriteWait,
+    cancellation: Option<&CancellationToken>,
+    elapsed: Duration,
+) -> Result<()> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::new(
+            ErrorKind::Cancelled,
+            "writer admission cancelled",
+        ));
+    }
+    if matches!(wait, WriteWait::Timeout(timeout) if !timeout.is_zero() && elapsed >= timeout) {
+        return Err(Error::new(
+            ErrorKind::Busy,
+            format!("writer admission timed out after {elapsed:?}"),
+        ));
+    }
+    Ok(())
 }
 
-fn busy(start: Instant) -> Error {
-    Error::new(
-        ErrorKind::Busy,
-        format!("writer admission timed out after {:?}", start.elapsed()),
-    )
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, sync::mpsc, thread};
+
+    thread_local! {
+        static WRITER_START: Cell<Option<mpsc::Sender<Instant>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn notify_writer_start(start: Instant) {
+        if let Some(sender) = WRITER_START.take() {
+            sender.send(start).unwrap();
+        }
+    }
+
+    #[test]
+    fn connection_writer_rechecks_wait_policy_after_slot_contention() -> Result<()> {
+        let admission = Admission::default();
+        let connection = admission.register_connection()?;
+        let cancel = CancellationToken::default();
+        let timeout = Duration::from_millis(1);
+
+        for expected in [ErrorKind::Busy, ErrorKind::Cancelled] {
+            let lock = connection.0.activity.writer_stats.lock().unwrap();
+            let (sender, receiver) = mpsc::channel();
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    WRITER_START.set(Some(sender));
+                    admission.write_connection(
+                        &connection,
+                        WriteWait::Timeout(timeout),
+                        Some(&cancel),
+                    )
+                });
+                let start = receiver.recv().unwrap();
+                thread::sleep(timeout.saturating_sub(start.elapsed()));
+                if expected == ErrorKind::Cancelled {
+                    cancel.cancel();
+                }
+                drop(lock);
+                assert_eq!(worker.join().unwrap().unwrap_err().kind(), expected);
+            });
+        }
+
+        {
+            let _permit = admission.write_connection(&connection, WriteWait::NoWait, None)?;
+            assert_eq!(admission.stats().active_writers, 1);
+        }
+        drop(connection);
+        let stats = admission.stats();
+        assert_eq!((stats.admitted_writers, stats.active_writers), (1, 0));
+        assert_eq!((stats.rejected_writers, stats.cancelled_writers), (1, 1));
+        assert_eq!(stats.writer_rejected_waits.observations(), 1);
+        assert_eq!(stats.writer_cancelled_waits.observations(), 1);
+        assert!(stats.writer_wait >= timeout * 2);
+        Ok(())
+    }
 }
