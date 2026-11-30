@@ -10,6 +10,7 @@ use crate::{Error, ErrorKind, Params, Result, Value, sql};
 pub(super) struct ScopedColumn {
     name: String,
     qualifier: String,
+    starts_relation: bool,
     ty: SqlType,
 }
 
@@ -20,12 +21,17 @@ pub(super) struct Scope {
 
 impl Scope {
     pub(super) fn add(&mut self, name: &str, columns: &[Column]) {
-        self.columns
-            .extend(columns.iter().map(|column| ScopedColumn {
-                name: column.name.clone(),
-                qualifier: name.to_owned(),
-                ty: column.ty,
-            }));
+        self.columns.extend(
+            columns
+                .iter()
+                .enumerate()
+                .map(|(position, column)| ScopedColumn {
+                    name: column.name.clone(),
+                    qualifier: name.to_owned(),
+                    starts_relation: position == 0,
+                    ty: column.ty,
+                }),
+        );
     }
 }
 
@@ -62,13 +68,22 @@ impl<'a> Binder<'a> {
 
     fn resolve(&self, qualifier: Option<&str>, name: &str) -> Result<Expr> {
         let visible = &self.scope.columns[self.first_visible..];
-        if let Some(qualifier) = qualifier
-            && !visible.iter().any(|column| column.qualifier == qualifier)
-        {
-            return Err(Error::new(
-                ErrorKind::TableNotFound,
-                format!("table {qualifier:?} is outside the expression scope"),
-            ));
+        if let Some(qualifier) = qualifier {
+            let mut relations = visible
+                .iter()
+                .filter(|c| c.starts_relation && c.qualifier == qualifier);
+            if relations.next().is_none() {
+                return Err(Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("table {qualifier:?} is outside the expression scope"),
+                ));
+            }
+            if relations.next().is_some() {
+                return Err(Error::new(
+                    ErrorKind::AmbiguousAlias,
+                    format!("table reference {qualifier:?} is ambiguous"),
+                ));
+            }
         }
         let mut columns = visible.iter().enumerate().filter(|(_, column)| {
             column.name == name && qualifier.is_none_or(|q| column.qualifier == q)

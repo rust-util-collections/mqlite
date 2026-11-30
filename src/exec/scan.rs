@@ -102,7 +102,7 @@ fn decode_components<'a>(
 
 /// Validate an index entry's framing, UTF-8, repeated columns, and primary key
 /// in place and return the encoded primary-key suffix without heap allocations.
-fn validate_and_extract_pk<'a>(
+pub(super) fn validate_and_extract_pk<'a>(
     table: &Table,
     index: &Index,
     key: &'a [u8],

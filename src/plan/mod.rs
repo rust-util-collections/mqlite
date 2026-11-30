@@ -54,8 +54,22 @@ pub(crate) struct Insert {
     pub(crate) target: Arc<Table>,
     pub(crate) columns: Vec<usize>,
     pub(crate) rows: Vec<Vec<Expr>>,
-    pub(crate) conflict_indexes: Vec<u64>,
+    pub(crate) conflict: Option<Box<OnConflict>>,
     pub(crate) returning: Vec<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OnConflict {
+    pub(crate) index: Index,
+    pub(crate) update: Option<ConflictUpdate>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConflictUpdate {
+    /// Each SET moves the same column from excluded without changing any key.
+    pub(crate) copy_payload: bool,
+    pub(crate) assignments: Vec<(usize, Expr)>,
+    pub(crate) incoming: Vec<Reference>,
 }
 
 #[derive(Debug, Clone)]
@@ -991,15 +1005,15 @@ fn bind_insert(
         }
         rows.push(bound);
     }
-    let conflict_indexes = match &stmt.on {
-        None => Vec::new(),
+    let conflict = match &stmt.on {
+        None => None,
         Some(ast::OnInsert::OnConflict(ast::OnConflict {
             conflict_target:
                 Some(ast::ConflictTarget::Columns {
                     columns: cols,
                     predicate: None,
                 }),
-            action: ast::OnConflictAction::DoNothing,
+            action,
         })) => {
             let mut cols = cols
                 .iter()
@@ -1007,9 +1021,11 @@ fn bind_insert(
                 .collect::<Result<Vec<_>>>()?;
             reject_duplicate_columns(&cols)?;
             cols.sort_unstable();
-            let matching = target
+            // Multiple unique indexes on this column set identify the same
+            // owner for a non-NULL tuple. Prefer the primary if it matches.
+            let index = target
                 .all_indexes()
-                .filter(|idx| {
+                .find(|idx| {
                     if !idx.unique {
                         return false;
                     }
@@ -1017,15 +1033,35 @@ fn bind_insert(
                     keys.sort_unstable();
                     keys == cols
                 })
-                .map(|idx| idx.id)
-                .collect::<Vec<_>>();
-            if matching.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::InvalidParameter,
-                    "ON CONFLICT target has no matching unique constraint",
-                ));
-            }
-            matching
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::InvalidParameter,
+                        "ON CONFLICT target has no matching unique constraint",
+                    )
+                })?;
+            let update = match action {
+                ast::OnConflictAction::DoNothing => None,
+                ast::OnConflictAction::DoUpdate(update) if update.selection.is_none() => {
+                    let mut scope = target_scope(&target, &alias);
+                    scope.add("excluded", &target.columns);
+                    let mut binder = Binder::new(&scope, params);
+                    let assignments = bind_assignments(&update.assignments, &target, &mut binder)?;
+                    let incoming = incoming_for_update(catalog, &target, &assignments)?;
+                    let copy_payload = assignments.iter().all(|(column, expr)| {
+                        matches!(expr.kind, crate::expr::ExprKind::Column(i) if i == target.columns.len() + column)
+                    }) && preserves_keys(&target, &assignments);
+                    Some(ConflictUpdate {
+                        copy_payload,
+                        assignments,
+                        incoming,
+                    })
+                }
+                _ => return Err(Error::not_implemented("ON CONFLICT update predicate")),
+            };
+            Some(Box::new(OnConflict {
+                index: index.clone(),
+                update,
+            }))
         }
         _ => return Err(Error::not_implemented("ON CONFLICT action or target")),
     };
@@ -1035,9 +1071,56 @@ fn bind_insert(
         target,
         columns,
         rows,
-        conflict_indexes,
+        conflict,
         returning,
     }))
+}
+
+fn bind_assignments(
+    items: &[ast::Assignment],
+    target: &Table,
+    binder: &mut Binder<'_>,
+) -> Result<Vec<(usize, Expr)>> {
+    let mut assignments = Vec::new();
+    let mut columns = Vec::new();
+    for item in items {
+        let ast::AssignmentTarget::ColumnName(name) = &item.target else {
+            return Err(Error::not_implemented("tuple assignment"));
+        };
+        let column = target.column(&sql::object_name(name)?)?;
+        let value = binder.bind(&item.value)?;
+        assignment(&value, target.columns[column].ty)?;
+        columns.push(column);
+        assignments.push((column, value));
+    }
+    reject_duplicate_columns(&columns)?;
+    Ok(assignments)
+}
+
+fn preserves_keys(target: &Table, assignments: &[(usize, Expr)]) -> bool {
+    let assigned = |column: &usize| assignments.iter().any(|(i, _)| i == column);
+    target
+        .all_indexes()
+        .all(|index| !index.columns.iter().any(assigned))
+        && target
+            .foreign_keys
+            .iter()
+            .all(|key| !key.child_columns.iter().any(assigned))
+}
+
+fn incoming_for_update(
+    catalog: &CatalogView<'_>,
+    target: &Table,
+    assignments: &[(usize, Expr)],
+) -> Result<Vec<Reference>> {
+    if assignments
+        .iter()
+        .any(|(column, _)| target.primary.columns.contains(column))
+    {
+        incoming(catalog, target.id)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 fn bind_update(
@@ -1059,38 +1142,15 @@ fn bind_update(
     let (target, alias) = target_relation(&stmt.table, catalog)?;
     let scope = target_scope(&target, &alias);
     let mut binder = Binder::new(&scope, params);
-    let mut assignments = Vec::new();
-    let mut columns = Vec::new();
-    for item in &stmt.assignments {
-        let ast::AssignmentTarget::ColumnName(name) = &item.target else {
-            return Err(Error::not_implemented("tuple assignment"));
-        };
-        let column = target.column(&sql::object_name(name)?)?;
-        let value = binder.bind(&item.value)?;
-        assignment(&value, target.columns[column].ty)?;
-        columns.push(column);
-        assignments.push((column, value));
-    }
-    reject_duplicate_columns(&columns)?;
+    let assignments = bind_assignments(&stmt.assignments, &target, &mut binder)?;
     let predicate = stmt
         .selection
         .as_ref()
         .map(|e| binder.predicate(e))
         .transpose()?;
     let returning = returning(&mut binder, stmt.returning.as_deref())?;
-    let incoming = if target.primary.columns.iter().any(|c| columns.contains(c)) {
-        incoming(catalog, target.id)?
-    } else {
-        Vec::new()
-    };
-    let key_preserving = target
-        .all_indexes()
-        .all(|index| index.columns.iter().all(|column| !columns.contains(column)))
-        && target.foreign_keys.iter().all(|key| {
-            key.child_columns
-                .iter()
-                .all(|column| !columns.contains(column))
-        });
+    let incoming = incoming_for_update(catalog, &target, &assignments)?;
+    let key_preserving = preserves_keys(&target, &assignments);
     Ok(BoundStatement::Modify(Modify {
         target,
         predicate,

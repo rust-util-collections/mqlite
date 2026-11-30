@@ -369,6 +369,64 @@ mod postgres18 {
             "SELECT 1 FROM projects p, tasks t JOIN projects q ON p.id=q.id",
             "42P01",
         )?;
+        compare_targeted_upserts(&reference, &mut conn)?;
         Ok(())
+    }
+
+    fn compare_targeted_upserts(reference: &Reference, conn: &mut Connection) -> Result<()> {
+        execute_both(
+            reference,
+            conn,
+            "CREATE TABLE vote(id INTEGER PRIMARY KEY, cue TEXT UNIQUE, points INTEGER NOT NULL DEFAULT 0 CHECK(points>=0))",
+        )?;
+        execute_both(reference, conn, "CREATE UNIQUE INDEX vote_id ON vote(id)")?;
+        execute_both(
+            reference,
+            conn,
+            "INSERT INTO vote VALUES(1,'a',1),(2,'b',2)",
+        )?;
+        compare(
+            reference,
+            conn,
+            "INSERT INTO vote AS dst VALUES(1,'b',4) ON CONFLICT(id) DO UPDATE SET points=dst.points+excluded.points RETURNING id,cue,points",
+            true,
+        )?;
+        assert_error(
+            reference,
+            conn,
+            "INSERT INTO vote VALUES(1,'b',4) ON CONFLICT(id) DO UPDATE SET cue=excluded.cue",
+            "23505",
+        )?;
+        assert_error(
+            reference,
+            conn,
+            "INSERT INTO vote VALUES(1,'a',-1) ON CONFLICT(id) DO UPDATE SET points=0",
+            "23514",
+        )?;
+        compare(
+            reference,
+            conn,
+            "INSERT INTO vote(id,cue) VALUES (7,'a') ON CONFLICT(cue) DO UPDATE SET points=excluded.points RETURNING *",
+            true,
+        )?;
+        execute_both(
+            reference,
+            conn,
+            "CREATE TABLE moved(id INTEGER PRIMARY KEY)",
+        )?;
+        execute_both(reference, conn, "INSERT INTO moved VALUES(1)")?;
+        assert_error(
+            reference,
+            conn,
+            "INSERT INTO moved VALUES(1),(2) ON CONFLICT(id) DO UPDATE SET id=moved.id+1",
+            "21000",
+        )?;
+        compare(
+            reference,
+            conn,
+            "INSERT INTO moved VALUES(1),(1) ON CONFLICT(id) DO UPDATE SET id=moved.id+1 RETURNING id",
+            false,
+        )?;
+        compare(reference, conn, "SELECT * FROM moved ORDER BY id", true)
     }
 }

@@ -1,5 +1,6 @@
 //! Statement-start mutation targets and atomic row/index/catalog maintenance.
 
+use std::collections::HashSet;
 use std::ops::Bound;
 
 use super::scan::{SourceScan, get_row_bounded, index_key, index_prefix, row_key};
@@ -272,6 +273,174 @@ pub(crate) fn import_row(
     txn.put(PhysicalTable::Rows, key, encoded)
 }
 
+// The hash set holds the final primary keys already inserted or updated by
+// this VALUES list. A moved row can be reached by its new key, while its
+// vacated key remains available for a later insertion.
+#[derive(Default)]
+struct AffectedKeys {
+    keys: HashSet<Box<[u8]>>,
+    bytes: usize,
+}
+
+impl AffectedKeys {
+    fn new(count: usize, limit: usize) -> Result<Self> {
+        if count == 0 {
+            return Ok(Self::default());
+        }
+        // Include spare buckets, control bytes and the trailing control group.
+        let buckets = count
+            .saturating_mul(8)
+            .div_ceil(7)
+            .max(4)
+            .next_power_of_two();
+        let bytes = buckets
+            .saturating_mul(size_of::<Box<[u8]>>() + 1)
+            .saturating_add(16);
+        budget(bytes, limit)?;
+        Ok(Self {
+            keys: HashSet::with_capacity(count),
+            bytes,
+        })
+    }
+
+    fn remember(&mut self, key: &[u8], limit: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(key.len());
+        budget(self.bytes, limit)?;
+        self.keys.insert(Box::from(key));
+        Ok(())
+    }
+}
+
+fn unique_occupied(
+    txn: &TxnView,
+    table: &Table,
+    index: &Index,
+    row: &[Value],
+    primary: &[u8],
+    stats: &mut StatementStats,
+) -> Result<bool> {
+    if index.primary {
+        stats.row_gets += 1;
+        exists(txn, PhysicalTable::Rows, primary)
+    } else {
+        stats.unique_gets += 1;
+        exists(
+            txn,
+            PhysicalTable::Indexes,
+            &index_prefix(table, index, row),
+        )
+    }
+}
+
+fn conflict_row(
+    txn: &TxnView,
+    table: &Table,
+    index: &Index,
+    proposed: &[Value],
+    primary: &KeyBytes,
+    limit: usize,
+    stats: &mut StatementStats,
+) -> Result<Option<(KeyBytes, Vec<Value>)>> {
+    let owner = if index.primary {
+        primary.clone()
+    } else {
+        stats.unique_gets += 1;
+        let key = index_prefix(table, index, proposed);
+        let found = txn.with_value(PhysicalTable::Indexes, &key, |value| {
+            let Some(value) = value else { return Ok(None) };
+            let pk = super::scan::validate_and_extract_pk(table, index, &key, value)?;
+            budget(key.len().saturating_add(8).saturating_add(pk.len()), limit)?;
+            let mut owner = KeyBytes::from_slice(&table.id.to_be_bytes());
+            owner.extend_from_slice(pk);
+            Ok(Some(owner))
+        })?;
+        let Some(owner) = found else { return Ok(None) };
+        owner
+    };
+    let available = limit.saturating_sub(owner.len());
+    let Some(old) = get_row_bounded(txn, table, &owner, available, stats)? else {
+        if index.primary {
+            return Ok(None);
+        }
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "conflicting index points to missing row",
+        ));
+    };
+    budget(row_allocation(&old, old.capacity())?, available)?;
+    if row_key(table, &old) != owner || index.columns.iter().any(|&col| old[col] != proposed[col]) {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "conflicting row disagrees with its key",
+        ));
+    }
+    Ok(Some((owner, old)))
+}
+
+// The binder places the old row before the proposed row in a single scope.
+// Evaluate all assignments before storing any replacement in the old row.
+#[allow(clippy::too_many_arguments)]
+fn update_conflict_row(
+    txn: &mut TxnView,
+    table: &Table,
+    update: &crate::plan::ConflictUpdate,
+    owner: KeyBytes,
+    mut old: Vec<Value>,
+    mut candidate: Vec<Value>,
+    params: Params<'_>,
+    result: &mut Mutation,
+    limit: usize,
+) -> Result<(Vec<Value>, KeyBytes)> {
+    if update.copy_payload {
+        let mut changed = false;
+        for (column, _) in &update.assignments {
+            changed |= old[*column] != candidate[*column];
+            std::mem::swap(&mut old[*column], &mut candidate[*column]);
+        }
+        drop(candidate);
+        store_payload(txn, table, &owner, &old, changed, &mut result.stats, limit)?;
+        return Ok((old, owner));
+    }
+    drop(owner);
+    let width = old.len();
+    let old_bytes = row_allocation(&old, old.capacity())?;
+    let candidate_bytes = row_allocation(&candidate, candidate.capacity())?;
+    let input_bytes = old_bytes.saturating_add(candidate_bytes);
+    // Candidate value slots are briefly live in both vectors during the move.
+    budget(
+        input_bytes.saturating_add(width.saturating_mul(size_of::<Value>())),
+        limit,
+    )?;
+    old.reserve_exact(width);
+    old.extend(candidate);
+    let input_bytes = row_allocation(&old, old.capacity())?;
+    let mut new_bytes = row_size(&old[..width])?.saturating_add(size_of::<Vec<Value>>());
+    budget(input_bytes.saturating_add(new_bytes), limit)?;
+    let mut new = old[..width].to_vec();
+    for (column, expr) in &update.assignments {
+        let value = expr.eval(&old, params, &[])?.assign(table.types[*column])?;
+        budget(
+            input_bytes
+                .saturating_add(new_bytes)
+                .saturating_add(value.owned_size()),
+            limit,
+        )?;
+        new_bytes = new_bytes - new[*column].owned_size() + value.owned_size();
+        new[*column] = value;
+    }
+    old.truncate(width);
+    let key = store_updated_row(
+        txn,
+        table,
+        &update.incoming,
+        old,
+        &new,
+        &mut result.stats,
+        limit,
+    )?;
+    Ok((new, key))
+}
+
 fn insert_rows(
     txn: &mut TxnView,
     insert: &Insert,
@@ -280,8 +449,16 @@ fn insert_rows(
 ) -> Result<()> {
     let table = &insert.target;
     let limit = txn.statement_limit();
+    let arbiter = insert.conflict.as_deref();
+    let tracked = if arbiter.is_some_and(|c| c.update.is_some()) {
+        insert.rows.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let mut affected = AffectedKeys::new(tracked, limit)?;
     let mut row = vec![Value::Null; table.columns.len()];
-    for expressions in &insert.rows {
+    for (position, expressions) in insert.rows.iter().enumerate() {
+        let limit = txn.statement_limit().saturating_sub(affected.bytes);
         row.fill(Value::Null);
         for (expr, &column) in expressions.iter().zip(&insert.columns) {
             row[column] = expr.eval(&[], params, &[])?.assign(table.types[column])?;
@@ -293,62 +470,109 @@ fn insert_rows(
                 row[index] = default.eval(&[], &[], &[])?.assign(column.ty)?;
             }
         }
-        let row_bytes = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
+        let mut row_bytes = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
         budget(row_bytes.saturating_add(result.returned_bytes), limit)?;
         validate_row(table, &row)?;
         let primary = row_key(table, &row);
-        let mut violation = None;
-        let mut skip = false;
-        for index in table.all_indexes().filter(|index| index.unique) {
-            if has_null(&row, &index.columns) {
+        let mut conflict = None;
+        if let Some(arbiter) = arbiter
+            && !has_null(&row, &arbiter.index.columns)
+        {
+            if let Some(update) = &arbiter.update {
+                let available = limit.saturating_sub(
+                    row_bytes
+                        .saturating_add(primary.len())
+                        .saturating_add(result.returned_bytes),
+                );
+                if let Some((owner, old)) = conflict_row(
+                    txn,
+                    table,
+                    &arbiter.index,
+                    &row,
+                    &primary,
+                    available,
+                    &mut result.stats,
+                )? {
+                    conflict = Some((update, owner, old));
+                }
+            } else if unique_occupied(
+                txn,
+                table,
+                &arbiter.index,
+                &row,
+                &primary,
+                &mut result.stats,
+            )? {
                 continue;
             }
-            let occupied = if index.primary {
-                result.stats.row_gets += 1;
-                exists(txn, PhysicalTable::Rows, &primary)?
-            } else {
-                result.stats.unique_gets += 1;
-                exists(
-                    txn,
-                    PhysicalTable::Indexes,
-                    &index_prefix(table, index, &row),
-                )?
-            };
-            if occupied {
-                if insert.conflict_indexes.contains(&index.id) {
-                    skip = true;
-                    break;
-                }
-                violation = Some(index);
+        }
+        let final_key = if let Some((update, owner, old)) = conflict {
+            if affected.keys.contains(owner.as_slice()) {
+                return Err(Error::new(
+                    ErrorKind::Cardinality,
+                    "upsert would affect the same row twice",
+                ));
             }
+            drop(primary);
+            let (new, key) = update_conflict_row(
+                txn,
+                table,
+                update,
+                owner,
+                old,
+                row,
+                params,
+                result,
+                limit.saturating_sub(result.returned_bytes),
+            )?;
+            row = new;
+            row_bytes =
+                row_allocation(&row, row.capacity())?.saturating_add(size_of::<Vec<Value>>());
+            key
+        } else {
+            for index in table.all_indexes().filter(|idx| idx.unique) {
+                if arbiter.is_some_and(|arbiter| arbiter.index.id == index.id)
+                    || has_null(&row, &index.columns)
+                {
+                    continue;
+                }
+                if unique_occupied(txn, table, index, &row, &primary, &mut result.stats)? {
+                    return Err(unique_error(index));
+                }
+            }
+            foreign_checks(txn, table, &row, None, &mut result.stats)?;
+            apply_indexes(
+                txn,
+                table,
+                None,
+                Some((&row, primary.as_slice())),
+                &mut result.stats,
+            )?;
+            let live = row_bytes
+                .saturating_add(result.returned_bytes)
+                .saturating_add(primary.len());
+            let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
+            txn.put(PhysicalTable::Rows, &primary, &encoded)?;
+            result.stats.row_writes += 1;
+            primary
+        };
+        if position < tracked {
+            affected.remember(
+                &final_key,
+                txn.statement_limit().saturating_sub(
+                    row_bytes
+                        .saturating_add(result.returned_bytes)
+                        .saturating_add(final_key.len()),
+                ),
+            )?;
         }
-        if skip {
-            continue;
-        }
-        if let Some(index) = violation {
-            return Err(unique_error(index));
-        }
-        foreign_checks(txn, table, &row, None, &mut result.stats)?;
-        apply_indexes(
-            txn,
-            table,
-            None,
-            Some((&row, primary.as_slice())),
-            &mut result.stats,
-        )?;
-        let live = row_bytes
-            .saturating_add(result.returned_bytes)
-            .saturating_add(primary.len());
-        let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
-        txn.put(PhysicalTable::Rows, &primary, &encoded)?;
-        drop(encoded);
-        drop(primary);
-        result.stats.row_writes += 1;
+        drop(final_key);
         result.record(
             &insert.returning,
             &row,
             params,
-            limit.saturating_sub(row_bytes),
+            txn.statement_limit()
+                .saturating_sub(affected.bytes.saturating_add(row_bytes)),
         )?;
     }
     Ok(())
@@ -711,7 +935,6 @@ fn modify_rows(
     }
     drop(scan);
     for old in targets {
-        let old_key = row_key(table, &old);
         let surviving_bytes = bytes - row_allocation(&old, old.capacity())?;
         if let Some(assignments) = &statement.assignments {
             let mut new = old.clone();
@@ -725,57 +948,16 @@ fn modify_rows(
                     .saturating_add(result.returned_bytes),
                 limit,
             )?;
-            validate_row(table, &new)?;
-            let new_key = row_key(table, &new);
-            if old_key != new_key {
-                prevent_orphans(txn, &statement.incoming, &old)?;
-                result.stats.row_gets += 1;
-                if exists(txn, PhysicalTable::Rows, &new_key)? {
-                    return Err(unique_error(&table.primary));
-                }
-            }
-            foreign_checks(txn, table, &new, Some(&old), &mut result.stats)?;
-            // Unchanged unique tuples remain owned by this row, even if its primary key moves.
-            for index in table.indexes.iter().filter(|idx| idx.unique) {
-                if has_null(&new, &index.columns)
-                    || index.columns.iter().all(|i| old[*i] == new[*i])
-                {
-                    continue;
-                }
-                result.stats.unique_gets += 1;
-                if exists(
-                    txn,
-                    PhysicalTable::Indexes,
-                    &index_prefix(table, index, &new),
-                )? {
-                    return Err(unique_error(index));
-                }
-            }
-            apply_indexes(
+            let live = surviving_bytes.saturating_add(new_bytes);
+            store_updated_row(
                 txn,
                 table,
-                Some((&old, old_key.as_slice())),
-                Some((&new, new_key.as_slice())),
+                &statement.incoming,
+                old,
+                &new,
                 &mut result.stats,
+                limit.saturating_sub(surviving_bytes.saturating_add(result.returned_bytes)),
             )?;
-            if old_key != new_key {
-                txn.delete(PhysicalTable::Rows, &old_key)?;
-                result.stats.row_writes += 1;
-            }
-            let changed = new != old;
-            drop(old);
-            drop(old_key);
-            let live = surviving_bytes.saturating_add(new_bytes);
-            if changed {
-                let available = limit.saturating_sub(
-                    live.saturating_add(result.returned_bytes)
-                        .saturating_add(new_key.len()),
-                );
-                let encoded = encode_row_with_layout(&new, &table.layout, available)?;
-                txn.put(PhysicalTable::Rows, &new_key, &encoded)?;
-                result.stats.row_writes += 1;
-            }
-            drop(new_key);
             result.record(
                 &statement.returning,
                 &new,
@@ -783,6 +965,7 @@ fn modify_rows(
                 limit.saturating_sub(live),
             )?;
         } else {
+            let old_key = row_key(table, &old);
             prevent_orphans(txn, &statement.incoming, &old)?;
             apply_indexes(
                 txn,
@@ -802,6 +985,96 @@ fn modify_rows(
             )?;
         }
         bytes = surviving_bytes;
+    }
+    Ok(())
+}
+
+// Called with the memory available after retained targets and RETURNING rows.
+fn store_updated_row(
+    txn: &mut TxnView,
+    table: &Table,
+    incoming: &[Reference],
+    old: Vec<Value>,
+    new: &[Value],
+    stats: &mut StatementStats,
+    limit: usize,
+) -> Result<KeyBytes> {
+    validate_row(table, new)?;
+    let old_key = row_key(table, &old);
+    let new_key = row_key(table, new);
+    budget(
+        row_allocation(&old, old.capacity())?
+            .saturating_add(row_size(new)?)
+            .saturating_add(old_key.len())
+            .saturating_add(new_key.len()),
+        limit,
+    )?;
+    if old_key != new_key {
+        prevent_orphans(txn, incoming, &old)?;
+        stats.row_gets += 1;
+        if exists(txn, PhysicalTable::Rows, &new_key)? {
+            return Err(unique_error(&table.primary));
+        }
+    }
+    foreign_checks(txn, table, new, Some(&old), stats)?;
+    // Unchanged unique tuples remain owned by this row, even if its primary key moves.
+    for index in table.indexes.iter().filter(|idx| idx.unique) {
+        if has_null(new, &index.columns) || index.columns.iter().all(|i| old[*i] == new[*i]) {
+            continue;
+        }
+        stats.unique_gets += 1;
+        if exists(
+            txn,
+            PhysicalTable::Indexes,
+            &index_prefix(table, index, new),
+        )? {
+            return Err(unique_error(index));
+        }
+    }
+    apply_indexes(
+        txn,
+        table,
+        Some((&old, old_key.as_slice())),
+        Some((new, new_key.as_slice())),
+        stats,
+    )?;
+    if old_key != new_key {
+        txn.delete(PhysicalTable::Rows, &old_key)?;
+        stats.row_writes += 1;
+    }
+    let changed = new != old.as_slice();
+    drop(old);
+    drop(old_key);
+    if changed {
+        let available = limit.saturating_sub(
+            row_size(new)?
+                .saturating_add(size_of::<Vec<Value>>())
+                .saturating_add(new_key.len()),
+        );
+        let encoded = encode_row_with_layout(new, &table.layout, available)?;
+        txn.put(PhysicalTable::Rows, &new_key, &encoded)?;
+        stats.row_writes += 1;
+    }
+    Ok(new_key)
+}
+
+fn store_payload(
+    txn: &mut TxnView,
+    table: &Table,
+    key: &[u8],
+    row: &[Value],
+    changed: bool,
+    stats: &mut StatementStats,
+    limit: usize,
+) -> Result<()> {
+    validate_row(table, row)?;
+    if changed {
+        let live = row_size(row)?
+            .saturating_add(size_of::<Vec<Value>>())
+            .saturating_add(key.len());
+        let encoded = encode_row_with_layout(row, &table.layout, limit.saturating_sub(live))?;
+        txn.put(PhysicalTable::Rows, key, &encoded)?;
+        stats.row_writes += 1;
     }
     Ok(())
 }
@@ -839,15 +1112,7 @@ fn modify_key_preserving_point(
         changed |= row[column] != value;
         row[column] = value;
     }
-    validate_row(table, &row)?;
-    if changed {
-        let live = row_allocation(&row, row.capacity())?
-            .saturating_add(size_of::<Vec<Value>>())
-            .saturating_add(key.len());
-        let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
-        txn.put(PhysicalTable::Rows, key, &encoded)?;
-        result.stats.row_writes += 1;
-    }
+    store_payload(txn, table, key, &row, changed, &mut result.stats, limit)?;
     result.record(
         &statement.returning,
         &row,
