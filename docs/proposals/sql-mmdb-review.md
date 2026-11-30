@@ -34,6 +34,6 @@ The SQL and test files at `3688f77` matched the verified baseline before the for
 |---|---|
 | Historical locked build (`3688f77`) | Published MMDB 6.0.5 |
 | Historical combined PR build | [Native revision 15cb52b](https://github.com/rust-util-collections/mmdb/commit/15cb52bde1d22b42cc13ad12f2cc1972fa72c777), verified at that stage via a Cargo path override |
-| Current locked build | Published MMDB 6.0.7 ([tag v6.0.7](https://github.com/rust-util-collections/mmdb/releases/tag/v6.0.7)), pinned as `mmdb = "=6.0.7"` in `Cargo.toml`, `Cargo.lock` and `benchmarks/Cargo.lock` |
+| Current locked build | Published MMDB 6.0.7, recorded in `Cargo.lock` and `benchmarks/Cargo.lock`. [Release tag](https://github.com/rust-util-collections/mmdb/releases/tag/v6.0.7) |
 
 The unchanged benchmark package passed 12 Rust tests and two Python report tests. Independent source reviews by Claude Code and OpenCode corroborated the coordinator and savepoint findings. The PostgreSQL differential and executor regressions checked fallible predicates and NULL join keys.
