@@ -13,7 +13,3 @@ The Linux x86_64 verification covered library, integration and documentation tes
 | Simulated power loss | In 12 QEMU guest cuts, all 123 confirmed commits recovered and all 12 explicit rollbacks remained absent. Of nine transactions with no reply, three recovered completely and six were absent. Two reopens of each cut passed integrity checks. [VM recovery procedure](m3-vm-recovery/README.md) |
 
 Physical device power remained on in the VM tests. Target-device power-loss behavior still requires deployment-specific verification. [Durability and receipts](../reference/lifecycle.md#application-receipts-and-crash-recovery)
-
-## Performance evidence
-
-An earlier comparison of published MMDB, SQLite and Turso completed rate calibration but stopped during the first measured round. In the large batch-write case SQLite committed all 88,112 transactions and one acknowledgment exceeded that study’s two-second deadline. The study established no overall comparison result. The [current protocol](../reference/performance-acceptance.md) defines how to report parity on representative workloads.

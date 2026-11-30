@@ -1,6 +1,6 @@
 # Results for implemented SQL optimizations
 
-An eight-round, single-connection Linux x86_64 comparison used the same data, queries and result checks before and after the SQL planner and executor changes. The table gives the median of the per-round median service times. These results describe the tested 2,048-row dataset and do not establish end-to-end parity with SQLite or Turso.
+An eight-round, single-connection Linux x86_64 comparison used the same data, queries and result checks before and after the SQL planner and executor changes. The table gives the median of the per-round median service times. The fixture contained 2,048 rows. Run the current diagnostic with `cargo run --release --locked --example query_operators`.
 
 | Query in the paired study | Before | After | Change in the work performed |
 |---|---:|---:|---|

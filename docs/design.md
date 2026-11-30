@@ -116,4 +116,4 @@ M0 covers file and transaction lifecycle. M1 adds the first prepared SQL and cro
 
 Verification compares indexed plans with a full scan in the same snapshot and shared SQL behavior with PostgreSQL 18 under C collation. Check sequences for total orders, multisets within ties, and multisets for unordered queries. Recovery tests reconcile external receipts with the catalog, rows and indexes after reopening. [Test guide](../tests/README.md) · [Recovery evidence](research/release-verification.md)
 
-mqlite targets databases with a memory budget of at least 1 GiB. Performance comparisons give each engine one third of the host’s total physical RAM and access to all cores without CPU pinning. Each round reports throughput and end-to-end p99 for representative SQL workloads against SQLite and Turso separately. Finish the report before starting another round. Deployment-specific power-loss verification remains open. [Performance comparison](reference/performance-acceptance.md)
+mqlite targets databases with a memory budget of at least 1 GiB. Deployment-specific power-loss verification remains open.

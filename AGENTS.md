@@ -21,5 +21,5 @@ The [workflow guide](docs/ai/workflows.md) defines Git scopes, ownership and val
 - `master` is the default branch and the sole integration branch. Merge useful changes and retire completed work branches. Keep a running measurement checkout detached at its registered commit.
 - Commit verified units as work progresses when the task includes committing. Preserve unrelated staged and unstaged changes.
 - At significant design, correctness or compatibility decisions, obtain independent reviews from Grok Build, Claude Code and OpenCode. Verify their suggestions against local code, tests and the supported contract. See the [review procedure](docs/ai/review.md#independent-reviews).
-- Keep functional verification focused on the supported SQL subset. Run comparative performance trials as a separate task under the [release performance protocol](docs/reference/performance-acceptance.md). Native MMDB experiments live in separate worktrees.
-- Keep one complete report per comparison round outside Git. Commit maintained benchmark code, its usage guide and verified conclusions that explain a project decision. Keep exploratory proposals, per-run configurations, logs, raw observations and database images outside the repository.
+- Keep functional verification focused on the supported SQL subset. Native MMDB experiments live in separate worktrees.
+- Keep verified conclusions that explain a project decision. Keep exploratory proposals, per-run configurations, logs, raw observations and database images outside the repository.

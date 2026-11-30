@@ -48,7 +48,6 @@ The [documentation map](docs/README.md) states which document owns a question. U
 | Understand execution, transactions or storage | [Engineering reference](docs/reference/README.md) |
 | Back up, restore or migrate a database | [File lifecycle and recovery](docs/reference/lifecycle.md) |
 | Build and test a change | [Test guide](tests/README.md) · [Contributor guide](AGENTS.md) |
-| Run the SQL benchmark or check its release criteria | [Benchmark commands](benchmarks/README.md) · [Performance acceptance](docs/reference/performance-acceptance.md) |
 | Find a design decision, test result or experiment | [Research and verification records](docs/research/README.md) |
 
 Run `cargo test --locked` from this checkout for unit, integration and Rust documentation tests.

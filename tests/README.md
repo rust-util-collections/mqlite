@@ -25,4 +25,4 @@ cargo test --locked --test postgres18 -- --ignored
 | File formats or recovery | [Create, reopen and close](lifecycle.rs) · [Ordered key encoding](../src/storage/codec.rs) · [External crash receipts](recovery.rs) |
 | Backup, restore or migration | [Physical backup](backup.rs) · [Archived format compatibility](format_compatibility.rs) and [fixture reproduction](fixtures/README.md) · [Logical round trips and corruption rejection](logical_migration.rs) |
 
-The [verification matrix](../docs/research/release-verification.md) lists the observed outcomes and outstanding platform checks. For the benchmark harness, use its [commands and auditors](../benchmarks/README.md). For formatting, Clippy and other change-specific checks, use the [maintenance guide](../docs/ai/workflows.md#choose-checks-by-change).
+The [verification matrix](../docs/research/release-verification.md) lists the observed outcomes and outstanding platform checks. For formatting, Clippy and other change-specific checks, use the [maintenance guide](../docs/ai/workflows.md#choose-checks-by-change).
