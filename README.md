@@ -42,4 +42,4 @@ fn create_jobs(path: &Path) -> mqlite::Result<()> {
 
 ## Documentation
 
-[API reference](https://docs.rs/mqlite) · [SQL and transaction contracts](https://github.com/rust-util-collections/mqlite/blob/master/docs/design.md) · [Project documentation](https://github.com/rust-util-collections/mqlite/blob/master/docs/README.md)
+[API reference](https://docs.rs/mqlite) · [SQL manual](https://github.com/rust-util-collections/mqlite/blob/master/docs/sql.md) · [SQL and transaction contracts](https://github.com/rust-util-collections/mqlite/blob/master/docs/design.md) · [Project documentation](https://github.com/rust-util-collections/mqlite/blob/master/docs/README.md)

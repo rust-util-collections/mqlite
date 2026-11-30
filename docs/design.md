@@ -61,7 +61,7 @@ DDL updates the catalog, rows and indexes atomically. Dropping and recreating a 
 
 ## 6. SQL semantics and execution
 
-The crate implements the following subset through its Rust API. PostgreSQL wire-protocol clients, SQLite file interchange, outer joins, CTEs and `ON CONFLICT DO UPDATE` are outside its scope.
+The [SQL manual](sql.md) gives statement syntax and examples for the subset available through the Rust API. PostgreSQL wire-protocol clients, SQLite file interchange, outer joins, CTEs and `ON CONFLICT DO UPDATE` are outside its scope.
 
 | Area | Supported behavior |
 |---|---|

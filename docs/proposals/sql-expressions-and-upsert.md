@@ -58,4 +58,4 @@ For the mqlite Rust API, make a later input violate a constraint. Verify that th
 
 ## Existing features relevant to the migration
 
-The released 0.1.1 crate already accepts column defaults such as `TEXT NOT NULL DEFAULT '{}'` when an insert omits that column, and repeated `CREATE INDEX IF NOT EXISTS`. Add both examples to the SQL guide. Roami's old index declaration also specified `created_at DESC`, a separate index-column option. With `user_id` fixed, its current ascending index can serve the descending session-list query by scanning backwards. [DDL binder](../../src/plan/ddl.rs) · [DDL tests](../../tests/constraints.rs)
+The released 0.1.1 crate already accepts column defaults such as `TEXT NOT NULL DEFAULT '{}'` when an insert omits that column, and repeated `CREATE INDEX IF NOT EXISTS`. The [SQL manual](../sql.md#tables-and-indexes) covers both forms. Roami's old index declaration also specified `created_at DESC`, a separate index-column option. With `user_id` fixed, its current ascending index can serve the descending session-list query by scanning backwards. [DDL binder](../../src/plan/ddl.rs) · [DDL tests](../../tests/constraints.rs)
