@@ -1,4 +1,4 @@
 interface:
   display_name: "mqlite Overhaul"
-  short_description: "Reconcile docs, audit correctness and commit verified repairs"
-  default_prompt: "Use $x-overhaul to reconcile documentation for the latest commit, audit the change and commit verified repairs locally."
+  short_description: "Audit changes, commit repairs and tag eligible patch releases"
+  default_prompt: "Use $x-overhaul to reconcile documentation for the latest commit, audit the change, commit verified repairs and complete any eligible local patch release."

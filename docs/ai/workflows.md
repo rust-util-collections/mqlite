@@ -29,7 +29,7 @@ For an integer token use count semantics. To select an all-digit commit ID, appe
 
 Attribute findings to the tree actually inspected. Recheck a proposed repair against the current destination before editing.
 
-For a commit, select the task's intended files **and hunks**. In a partially staged file, select the staged unit first unless the request identifies other hunks. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths. Check the candidate against the intended unit before committing it. Group a repair with its regression, contract documentation and audit disposition. Publishing, tagging, changing versions and rewriting history require separate instructions.
+For a commit, select the task's intended files **and hunks**. In a partially staged file, select the staged unit first unless the request identifies other hunks. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths. Check the candidate against the intended unit before committing it. Group a repair with its regression, contract documentation and audit disposition. An explicit `$x-overhaul` invocation authorizes the [local patch version and tag](#patch-version-and-tag). Other version or tag changes, pushing, publishing and rewriting history require separate instructions.
 
 ### Isolate an already-staged change
 
@@ -62,3 +62,13 @@ Run checks from the repository root against the selected snapshot. The [Makefile
 | Documentation, registry or skills | Check the exact diff for whitespace and English text. Resolve local links and heading anchors, parse changed YAML and validate skill metadata and examples. |
 
 Reuse passing checks for the same revision and configuration. Report the actual command, backend and result, plus any remaining gap.
+
+## Patch version and tag
+
+At overhaul preflight, record the committed `mqlite` package version and any existing changes in the root `Cargo.toml` and `Cargo.lock`. After the last repair, compare the final commit with the most recent first-parent commit that changed `[package].version` in the root manifest (including its introduction). A compatible change to production Rust code under `src/`, a library dependency (including target-specific dependencies), or a Cargo feature makes one patch release due. Changes confined to documentation, tests, examples or tooling do not trigger a release.
+
+For `all`, include earlier eligible changes since that version commit. For a narrower scope, require that the frozen selection includes an unreleased eligible change or that the invocation committed one. Finish the release after the review covers the selection, the required checks pass and there are no in-scope Open findings. Report any public API or persisted-format break for the maintainer's version decision.
+
+1. Confirm the version still matches preflight and both release files are free of unowned edits. Increment the patch component once. Before editing, check that the intended local `vX.Y.Z` tag is available. On a conflict, preserve the existing tag and report its target.
+2. Update `[package].version` in the root manifest and the matching `mqlite` package entry in the tracked lockfile. Run `make ci` on the release candidate and verify the package version with `cargo metadata --locked --no-deps --format-version 1`. Inspect the diff and commit just those two version changes as `chore: bump version to X.Y.Z`.
+3. Create a local annotated tag with `git tag -a "v$version" "$release_commit" -m "v$version"`, using the new version and the release commit's hash. Verify that `git cat-file -t "refs/tags/v$version"` returns `tag` and `git rev-parse "refs/tags/v$version^{commit}"` returns that hash. If tagging was interrupted after the version commit, resume at this step for that commit. An existing annotated tag on the correct commit completes the step.
