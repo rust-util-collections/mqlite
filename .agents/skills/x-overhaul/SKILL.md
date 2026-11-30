@@ -1,15 +1,15 @@
 ---
 name: x-overhaul
-description: Run a scoped mqlite correctness audit, repair confirmed in-scope regressions, reconcile the audit registry, and commit validated units locally.
+description: Reconcile scoped mqlite documentation, audit correctness, repair confirmed defects and commit validated units locally.
 ---
 
 # Review and repair mqlite
 
-Use `$x-overhaul [scope]`. The default is the latest commit. Use `all` for the tracked repository. Follow the [scope and ownership rules](../../../docs/ai/workflows.md) throughout the run.
+Use `$x-overhaul [scope]`. The default is the latest commit. Use `all` for the entire tracked repository.
 
-1. Record the starting revision, selection and unrelated baseline edits. Map selected paths to the [subsystem map](../../../docs/ai/review.md#subsystem-map) and include intersecting Open entries from the [audit registry](../../../docs/audit.md). For broad work keep a scratch checklist of files, contracts, findings and dispositions.
-2. Review normal application entry points, failure paths, concurrent visibility and persisted compatibility against the contract linked from each row. At important checkpoints invoke the three [independent CLI reviewers](../../../docs/ai/review.md#independent-reviews) and verify their findings locally.
-3. Repair a confirmed defect only when its cause still exists at the revision being repaired, as required by the [scope section](../../../docs/ai/workflows.md#establish-the-scope). Demonstrate it with a targeted test or source trace, verify the repair through the affected SQL and MMDB paths, and commit the repair with its regression and [audit disposition](../../../docs/ai/review.md#audit-dispositions). For `staged` or `worktree`, also validate and commit the intended original change units. For `all`, attribute dirty tracked changes to their owner and commit only the repairs within scope.
-4. Review the combined diff from the starting revision, check cross-commit interactions and run the [appropriate final checks](../../../docs/ai/workflows.md#choose-checks-by-change). Record concrete blockers for confirmed Open defects. Report unverified candidates as coverage gaps and continue independent repairs. A clean audit requires no commit.
+1. Run [`$x-tidy-docs`](../x-tidy-docs/SKILL.md) first. Before its first edit, capture the [starting revision, selected snapshot and existing changes](../../../docs/ai/workflows.md#establish-the-scope). Pass that selection to the skill. For `all`, include all repository and skill documentation. For narrower scopes, check the selected changes, the contracts they affect and their references. Keep the original selection fixed for the remaining steps, even if documentation repairs advance HEAD.
+2. Map the selection to the [subsystem contracts](../../../docs/ai/review.md#subsystem-map) and intersecting [Open findings](../../../docs/audit.md). Trace normal entry points, failure paths, concurrent visibility and persisted compatibility. Use the [independent review procedure](../../../docs/ai/review.md#independent-reviews) at significant decisions.
+3. Verify each defect through a targeted test or source trace and repair causes that still exist. Commit validated documentation and code repairs in coherent units with their regressions and [audit dispositions](../../../docs/ai/review.md#audit-dispositions). For `staged` or `worktree`, also validate and commit the intended original units. For `all`, preserve unrelated dirty changes.
+4. Review the combined diff from the starting revision and run the [final checks](../../../docs/ai/workflows.md#choose-checks-by-change). Leave blocked defects Open with their blockers and continue independent repairs. A clean audit requires no commit.
 
-Report the starting and final revisions, coverage, fixes and their local commits, checks, unresolved findings and any compatibility decision needing the maintainer.
+Report starting and final revisions, documentation and code coverage, local commits, checks, unresolved findings and decisions needing the maintainer.

@@ -1,0 +1,4 @@
+interface:
+  display_name: "mqlite Tidy Docs"
+  short_description: "Reconcile mqlite documentation and skill instructions"
+  default_prompt: "Use $x-tidy-docs to reconcile the repository documentation and project skills."
