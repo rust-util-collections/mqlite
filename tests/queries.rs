@@ -709,12 +709,49 @@ fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite
             ErrorKind::NumericOverflow
         );
     }
-    for sql in ["SELECT 'bad'::INTEGER", "SELECT 'o'::BOOLEAN"] {
+    for sql in [
+        "SELECT 'bad'::INTEGER",
+        "SELECT 'o'::BOOLEAN",
+        "SELECT '\u{00a0}42'::INTEGER",
+    ] {
         assert_eq!(
             connection.query_optional(sql, &[]).unwrap_err().kind(),
-            ErrorKind::InvalidTextRepresentation
+            ErrorKind::InvalidTextRepresentation,
+            "{sql}"
         );
     }
+    connection.execute(
+        "CREATE TABLE cast_check (id INTEGER PRIMARY KEY, b BYTEA)",
+        &[],
+    )?;
+    for sql in [
+        "SELECT NULL::BYTEA::INTEGER",
+        "SELECT NULL::BOOLEAN::BIGINT",
+        "SELECT NULL::BIGINT::BOOLEAN",
+        "SELECT NULL::INTEGER::BYTEA",
+        "SELECT NULL::BOOLEAN::BYTEA",
+        "SELECT b::INTEGER FROM cast_check",
+        "SELECT COALESCE(1::BIGINT, TRUE::BIGINT)",
+        "SELECT FALSE AND (1::BYTEA = '\\x01'::BYTEA)",
+        "EXPLAIN SELECT TRUE::BIGINT",
+        "SELECT NULL BETWEEN 1 AND TRUE",
+    ] {
+        assert_eq!(
+            connection.query_optional(sql, &[]).unwrap_err().kind(),
+            ErrorKind::TypeMismatch,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        connection
+            .execute(
+                "CREATE TABLE bad_check (id INTEGER PRIMARY KEY, b BYTEA, CHECK (b::INTEGER > 0))",
+                &[],
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TypeMismatch
+    );
     // Negative limits are checked against the evaluated integer, including
     // parameters, before scanning any rows.
     assert_eq!(

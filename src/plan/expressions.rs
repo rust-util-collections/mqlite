@@ -253,6 +253,7 @@ impl<'a> Binder<'a> {
                 let high = self.bind(high)?;
                 binary_type(Binary::Ge, value.ty, low.ty)?;
                 binary_type(Binary::Le, value.ty, high.ty)?;
+                binary_type(Binary::Eq, low.ty, high.ty)?;
                 let ge = Expr {
                     kind: ExprKind::Binary(Binary::Ge, Box::new(value.clone()), Box::new(low)),
                     ty: Some(SqlType::Boolean),
@@ -273,8 +274,10 @@ impl<'a> Binder<'a> {
                 format: None,
                 ..
             } => {
+                let child = self.bind(expr)?;
                 let ty = sql_type(data_type)?;
-                (ExprKind::Cast(Box::new(self.bind(expr)?), ty), Some(ty))
+                validate_cast(child.ty, ty)?;
+                (ExprKind::Cast(Box::new(child), ty), Some(ty))
             }
             A::Function(function) => return self.function(function),
             _ => return Err(Error::not_implemented("SQL expression")),
@@ -696,6 +699,27 @@ pub(super) fn assignment(expr: &Expr, ty: SqlType) -> Result<()> {
     }
 }
 
+fn validate_cast(from: Option<SqlType>, to: SqlType) -> Result<()> {
+    let supported = match (from, to) {
+        (None, _) => true,
+        (Some(from), to) if from == to => true,
+        (Some(from), to) if from.numeric() && to.numeric() => true,
+        (Some(SqlType::Text), _) | (_, SqlType::Text) => true,
+        (Some(SqlType::Boolean), SqlType::Integer) | (Some(SqlType::Integer), SqlType::Boolean) => {
+            true
+        }
+        _ => false,
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::TypeMismatch,
+            format!("cannot cast {:?} to {to:?}", from.unwrap()),
+        ))
+    }
+}
+
 /// Recheck stored CHECK and DEFAULT expressions using the binder's type rules
 /// before publishing their descriptor, including when the table has no rows.
 pub(crate) fn validate_catalog_expressions(table: &Table) -> Result<()> {
@@ -749,7 +773,8 @@ fn catalog_expression_type(expr: &Expr, columns: &[SqlType]) -> Result<Option<Sq
             Some(SqlType::Boolean)
         }
         ExprKind::Cast(child, target) => {
-            catalog_expression_type(child, columns)?;
+            let from = catalog_expression_type(child, columns)?;
+            validate_cast(from, *target)?;
             Some(*target)
         }
     };

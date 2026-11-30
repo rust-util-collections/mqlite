@@ -458,6 +458,15 @@ mod tests {
         check(&malformed, "column-default", false)?;
         let mut malformed = table.as_ref().clone();
         malformed.checks[0].ty = Some(SqlType::Integer);
-        check(&malformed, "mistyped-check", false)
+        check(&malformed, "mistyped-check", false)?;
+        let mut malformed = table.as_ref().clone();
+        malformed.columns[1].default = Some(Expr {
+            kind: ExprKind::Cast(
+                Box::new(Expr::literal(crate::Value::Boolean(true))),
+                SqlType::BigInt,
+            ),
+            ty: Some(SqlType::BigInt),
+        });
+        check(&malformed, "invalid-cast-default", false)
     }
 }

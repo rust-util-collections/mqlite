@@ -553,17 +553,19 @@ fn cast(value: Value, ty: SqlType) -> Result<Value> {
     };
     match (value, ty) {
         (Text(value), SqlType::Integer) => value
-            .trim()
+            .trim_matches(|c: char| c.is_ascii_whitespace())
             .parse::<i32>()
             .map(Integer)
             .map_err(integer_error),
         (Text(value), SqlType::BigInt) => value
-            .trim()
+            .trim_matches(|c: char| c.is_ascii_whitespace())
             .parse::<i64>()
             .map(BigInt)
             .map_err(integer_error),
         (Text(value), SqlType::Boolean) => {
-            let value = value.trim().to_ascii_lowercase();
+            let value = value
+                .trim_matches(|c: char| c.is_ascii_whitespace())
+                .to_ascii_lowercase();
             let affirmative = value == "1"
                 || (!value.is_empty()
                     && ["true", "yes", "on"]
