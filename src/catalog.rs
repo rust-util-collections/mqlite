@@ -480,12 +480,11 @@ impl<'txn> CatalogView<'txn> {
         Ok(tables)
     }
 
-    pub(crate) fn index_exists(&self, name: &str) -> Result<bool> {
-        self.txn.with_value(
-            PhysicalTable::Catalog,
-            &encode_name(INDEX_NAME, name),
-            |value| Ok(value.is_some()),
-        )
+    pub(crate) fn relation_exists(&self, name: &str) -> Result<bool> {
+        Ok(self.table_optional(name)?.is_some()
+            || self
+                .txn
+                .exists(PhysicalTable::Catalog, &encode_name(INDEX_NAME, name))?)
     }
 }
 
@@ -524,9 +523,7 @@ pub(crate) fn store_table(txn: &mut TxnView, table: &Table) -> Result<()> {
 }
 
 pub(crate) fn create_table(txn: &mut TxnView, table: &Table) -> Result<()> {
-    if CatalogView::new(txn).table_optional(&table.name)?.is_some()
-        || CatalogView::new(txn).index_exists(&table.name)?
-    {
+    if CatalogView::new(txn).relation_exists(&table.name)? {
         return Err(Error::new(
             ErrorKind::DuplicateObject,
             format!("table {:?} already exists", table.name),
@@ -552,9 +549,7 @@ pub(crate) fn create_table(txn: &mut TxnView, table: &Table) -> Result<()> {
 
 pub(crate) fn add_index_name(txn: &mut TxnView, table_id: u64, index: &Index) -> Result<()> {
     let key = encode_name(INDEX_NAME, &index.name);
-    if CatalogView::new(txn).index_exists(&index.name)?
-        || CatalogView::new(txn).table_optional(&index.name)?.is_some()
-    {
+    if CatalogView::new(txn).relation_exists(&index.name)? {
         return Err(Error::new(
             ErrorKind::DuplicateObject,
             format!("index {:?} already exists", index.name),

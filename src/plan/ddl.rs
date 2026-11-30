@@ -27,7 +27,7 @@ pub(super) fn create_table(
         return Err(Error::not_implemented("CREATE TABLE modifiers"));
     }
     let name = sql::object_name(&create.name)?;
-    if catalog.table_optional(&name)?.is_some() {
+    if catalog.relation_exists(&name)? {
         if create.if_not_exists {
             return Ok(BoundStatement::Noop);
         }
@@ -410,7 +410,7 @@ pub(super) fn create_index(
                 .join("_")
         ),
     };
-    if catalog.index_exists(&name)? {
+    if catalog.relation_exists(&name)? {
         if create.if_not_exists {
             return Ok(BoundStatement::Noop);
         }

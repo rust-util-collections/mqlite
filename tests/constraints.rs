@@ -3,6 +3,33 @@
 use mqlite::{Database, ErrorKind, Result, Value};
 
 #[test]
+fn conditional_ddl_shares_the_table_and_index_namespace() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("INSERT INTO ledger VALUES (1)", &[])?;
+    for (kind, definition) in [
+        ("TABLE", "ledger_pkey (id INTEGER PRIMARY KEY)"),
+        ("INDEX", "ledger ON ledger(id)"),
+    ] {
+        let ddl = format!("CREATE {kind} IF NOT EXISTS {definition}");
+        c.execute(ddl.as_str(), &[])?;
+        let ddl = format!("CREATE {kind} {definition}");
+        assert_eq!(
+            c.execute(ddl.as_str(), &[]).unwrap_err().kind(),
+            ErrorKind::DuplicateObject
+        );
+    }
+    let report = db.check_integrity()?;
+    assert_eq!(
+        (report.tables, report.rows, report.index_entries),
+        (1, 1, 0)
+    );
+    Ok(())
+}
+
+#[test]
 fn key_preserving_point_update_observes_old_assignments_and_rebinds_after_ddl() -> Result<()> {
     use mqlite::ValueRef;
     let dir = tempfile::tempdir().unwrap();

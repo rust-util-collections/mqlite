@@ -216,6 +216,8 @@ mod postgres18 {
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, title TEXT UNIQUE)",
             "CREATE TABLE tasks (id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id), value INTEGER CHECK(value>=0), flag BOOLEAN NOT NULL, payload BYTEA)",
             "CREATE INDEX by_project ON tasks(project_id)",
+            "CREATE TABLE IF NOT EXISTS by_project (id INTEGER PRIMARY KEY)",
+            "CREATE INDEX IF NOT EXISTS projects ON tasks(project_id)",
             "INSERT INTO projects VALUES (7,'alpha'),(8,'beta'),(9,'gamma')",
             "INSERT INTO tasks VALUES (10,7,1,false,'\\x00ff'::bytea),(20,7,2,false,'\\x'::bytea),(25,8,3,true,NULL),(30,7,4,true,'\\x01'::bytea),(40,7,NULL,true,NULL),(50,NULL,9,true,NULL)",
             "CREATE TABLE unique_test(a INTEGER PRIMARY KEY,b INTEGER UNIQUE,c INTEGER UNIQUE)",
