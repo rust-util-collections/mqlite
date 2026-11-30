@@ -233,6 +233,44 @@ fn list_membership_binds_atoms_and_preserves_unknown() -> Result<()> {
             .kind(),
         ErrorKind::TypeMismatch
     );
+    for (sql, params, expected) in [
+        (
+            "SELECT NULL IN ('bad'::INTEGER)",
+            &[][..],
+            ErrorKind::InvalidTextRepresentation,
+        ),
+        (
+            "SELECT NULL::INTEGER IN ('bad'::INTEGER)",
+            &[][..],
+            ErrorKind::InvalidTextRepresentation,
+        ),
+        (
+            "SELECT 1 IN (1, 'bad'::INTEGER)",
+            &[][..],
+            ErrorKind::InvalidTextRepresentation,
+        ),
+        (
+            "SELECT NULL IN (3000000000::INTEGER)",
+            &[][..],
+            ErrorKind::NumericOverflow,
+        ),
+        (
+            "SELECT 1 IN (1, 3000000000::INTEGER)",
+            &[][..],
+            ErrorKind::NumericOverflow,
+        ),
+        (
+            "SELECT id IN (1, $1::INTEGER) FROM t WHERE id = 1",
+            &[ValueRef::Text("bad")][..],
+            ErrorKind::InvalidTextRepresentation,
+        ),
+    ] {
+        assert_eq!(
+            conn.query_optional(sql, params).unwrap_err().kind(),
+            expected,
+            "{sql}"
+        );
+    }
     assert_eq!(
         conn.query_optional("SELECT 1 IN ()", &[])
             .unwrap_err()

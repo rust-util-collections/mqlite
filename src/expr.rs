@@ -252,20 +252,29 @@ impl Expr {
             ExprKind::InList(left, items) => {
                 let left = left.eval_borrow(row, params, aggregates)?;
                 let left = left.as_ref();
-                if left == ValueRef::Null {
-                    return Ok(None);
-                }
-                let mut miss = Some(false);
+                let mut matched = false;
+                let mut saw_null = false;
                 for item in items {
                     let item = item.eval_borrow(row, params, aggregates)?;
                     let item = item.as_ref();
+                    if left == ValueRef::Null || matched {
+                        continue;
+                    }
                     if item == ValueRef::Null {
-                        miss = None;
+                        saw_null = true;
                     } else if compare_ref(left, item).is_eq() {
-                        return Ok(Some(true));
+                        matched = true;
                     }
                 }
-                Ok(miss)
+                Ok(if left == ValueRef::Null {
+                    None
+                } else if matched {
+                    Some(true)
+                } else if saw_null {
+                    None
+                } else {
+                    Some(false)
+                })
             }
             ExprKind::Is(op, negated, child) => {
                 let yes = match op {

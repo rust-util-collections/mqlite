@@ -385,6 +385,18 @@ mod postgres18 {
             "SELECT 1 FROM projects p, tasks t JOIN projects q ON p.id=q.id",
             "42P01",
         )?;
+        assert_query_error(
+            &reference,
+            &mut conn,
+            "SELECT NULL::INTEGER IN ('bad'::INTEGER)",
+            "22P02",
+        )?;
+        assert_query_error(
+            &reference,
+            &mut conn,
+            "SELECT 1 IN (1, 'bad'::INTEGER)",
+            "22P02",
+        )?;
         compare_targeted_upserts(&reference, &mut conn)?;
         Ok(())
     }
