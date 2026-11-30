@@ -5,7 +5,7 @@ mod ddl;
 mod expressions;
 
 pub(crate) use access::{Access, AccessPath, KeyRange};
-pub(crate) use expressions::Aggregate;
+pub(crate) use expressions::{Aggregate, validate_catalog_expressions};
 
 use sqlparser::ast::{self, Statement};
 use std::sync::Arc;

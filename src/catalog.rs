@@ -141,6 +141,7 @@ fn validate_table(table: &Table) -> Result<()> {
             .ne(table.types.iter().copied())
         || !table.primary.primary
         || !table.primary.unique
+        || table.indexes.iter().any(|index| index.primary)
     {
         return Err(corrupt("invalid table descriptor"));
     }
@@ -174,6 +175,8 @@ fn validate_table(table: &Table) -> Result<()> {
     {
         return Err(corrupt("nullable primary key in catalog"));
     }
+    crate::plan::validate_catalog_expressions(table)
+        .map_err(|error| Error::caused_by(ErrorKind::Corrupt, error))?;
     for fk in &table.foreign_keys {
         if fk.child_columns.is_empty()
             || fk.child_columns.len() != fk.parent_columns.len()

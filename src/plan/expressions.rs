@@ -1,6 +1,6 @@
 use sqlparser::ast;
 
-use crate::catalog::Column;
+use crate::catalog::{Column, Table};
 use crate::expr::{Binary, Expr, ExprKind, Is, Unary};
 use crate::types::SqlType;
 use crate::{Error, ErrorKind, Params, Result, Value, sql};
@@ -186,13 +186,7 @@ impl<'a> Binder<'a> {
                     ast::UnaryOperator::Not => Unary::Not,
                     _ => return Err(Error::not_implemented("unary operator")),
                 };
-                let ty = if op == Unary::Not {
-                    require_boolean(child.ty)?;
-                    Some(SqlType::Boolean)
-                } else {
-                    require_numeric(child.ty)?;
-                    child.ty
-                };
+                let ty = unary_type(op, child.ty)?;
                 (ExprKind::Unary(op, Box::new(child)), ty)
             }
             A::BinaryOp { left, op, right } => {
@@ -419,6 +413,16 @@ fn binary_operator(op: &ast::BinaryOperator) -> Result<Binary> {
     })
 }
 
+fn unary_type(op: Unary, child: Option<SqlType>) -> Result<Option<SqlType>> {
+    if op == Unary::Not {
+        require_boolean(child)?;
+        Ok(Some(SqlType::Boolean))
+    } else {
+        require_numeric(child)?;
+        Ok(child)
+    }
+}
+
 fn binary_type(
     op: Binary,
     left: Option<SqlType>,
@@ -500,4 +504,67 @@ pub(super) fn assignment(expr: &Expr, ty: SqlType) -> Result<()> {
             format!("value cannot be assigned to {ty:?}"),
         ))
     }
+}
+
+/// Recheck stored CHECK and DEFAULT expressions using the binder's type rules
+/// before publishing their descriptor, including when the table has no rows.
+pub(crate) fn validate_catalog_expressions(table: &Table) -> Result<()> {
+    for column in &table.columns {
+        if let Some(default) = &column.default {
+            catalog_expression_type(default, &[])?;
+            assignment(default, column.ty)?;
+        }
+    }
+    for check in &table.checks {
+        require_boolean(catalog_expression_type(check, &table.types)?)?;
+    }
+    Ok(())
+}
+
+fn catalog_expression_type(expr: &Expr, columns: &[SqlType]) -> Result<Option<SqlType>> {
+    let ty = match &expr.kind {
+        ExprKind::Literal(Value::Text(text)) if text.contains('\0') => {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "NUL in catalog TEXT literal",
+            ));
+        }
+        ExprKind::Literal(value) => value.sql_type(),
+        ExprKind::Column(index) => Some(*columns.get(*index).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                "catalog expression references an unavailable column",
+            )
+        })?),
+        ExprKind::Parameter(_) | ExprKind::Aggregate(_) => {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "catalog expression requires statement context",
+            ));
+        }
+        ExprKind::Unary(op, child) => unary_type(*op, catalog_expression_type(child, columns)?)?,
+        ExprKind::Binary(op, left, right) => binary_type(
+            *op,
+            catalog_expression_type(left, columns)?,
+            catalog_expression_type(right, columns)?,
+        )?,
+        ExprKind::Is(op, _, child) => {
+            let child = catalog_expression_type(child, columns)?;
+            if *op != Is::Null {
+                require_boolean(child)?;
+            }
+            Some(SqlType::Boolean)
+        }
+        ExprKind::Cast(child, target) => {
+            catalog_expression_type(child, columns)?;
+            Some(*target)
+        }
+    };
+    if ty != expr.ty {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "inconsistent catalog expression type",
+        ));
+    }
+    Ok(ty)
 }

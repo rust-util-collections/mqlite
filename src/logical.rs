@@ -401,3 +401,63 @@ impl Database {
         Self::open(target, options)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::CatalogView;
+    use crate::expr::{Expr, ExprKind};
+    use crate::types::SqlType;
+
+    #[test]
+    fn import_validates_index_roles_and_stored_expressions_even_without_rows() -> Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::create_new(&directory.path().join("source"), Default::default())?;
+        let mut connection = db.connect()?;
+        connection.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, v BIGINT DEFAULT -(3::BIGINT + 1), CHECK (NOT (v < id) OR v IS NULL))", &[],
+        )?;
+        connection.execute("CREATE INDEX by_value ON t(v)", &[])?;
+        let read = db.begin(Mode::ReadOnly, WriteWait::NoWait, None, None)?;
+        let table = CatalogView::new(&read).table("t")?;
+        let allocator = meta_number(&read, NEXT_OBJECT_ID)?;
+        let version = meta_number(&read, CATALOG_VERSION)?;
+        let source = directory.path().join("export");
+
+        let check = |table: &Table, name: &str, valid: bool| -> Result<()> {
+            let mut encoder = Encoder::new(File::create(&source).map_err(Error::io)?);
+            encoder.bytes(MAGIC)?;
+            encoder.bytes(&LOGICAL_FORMAT_VERSION.to_be_bytes())?;
+            encoder.number(allocator)?;
+            encoder.number(version)?;
+            encoder.number(1)?;
+            encoder.blob(&postcard::to_allocvec(table).unwrap())?;
+            encoder.bytes(&[END])?;
+            encoder.number(0)?;
+            encoder.finish()?;
+            let target = directory.path().join(name);
+            let result = Database::import_logical(&source, &target, Default::default());
+            if valid {
+                result?.close()?;
+            } else {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::Corrupt, "{name}");
+                assert!(!target.exists(), "{name}");
+            }
+            Ok(())
+        };
+
+        check(&table, "valid", true)?;
+        let mut malformed = table.as_ref().clone();
+        malformed.indexes[0].primary = true;
+        check(&malformed, "secondary-primary", false)?;
+        let mut malformed = table.as_ref().clone();
+        malformed.checks[0].kind = ExprKind::Parameter(0);
+        check(&malformed, "parameter-check", false)?;
+        let mut malformed = table.as_ref().clone();
+        malformed.columns[1].default = Some(Expr::column(0, SqlType::Integer));
+        check(&malformed, "column-default", false)?;
+        let mut malformed = table.as_ref().clone();
+        malformed.checks[0].ty = Some(SqlType::Integer);
+        check(&malformed, "mistyped-check", false)
+    }
+}
