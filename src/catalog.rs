@@ -438,6 +438,49 @@ impl<'txn> CatalogView<'txn> {
         Ok(Arc::new(table))
     }
 
+    pub(crate) fn table_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut remaining = self.txn.statement_limit();
+        let over_budget = || {
+            Error::new(
+                ErrorKind::ResourceLimit,
+                "table names exceed statement budget",
+            )
+        };
+        self.txn.visit(
+            PhysicalTable::Catalog,
+            (
+                Bound::Included(&[TABLE_NAME][..]),
+                Bound::Excluded(&[TABLE_NAME + 1][..]),
+            ),
+            false,
+            |key, value| {
+                if decode_id(value)? == 0 {
+                    return Err(corrupt("invalid table name mapping"));
+                }
+                let name =
+                    std::str::from_utf8(&key[1..]).map_err(|_| corrupt("invalid table name"))?;
+                remaining = remaining.checked_sub(name.len()).ok_or_else(over_budget)?;
+                let max_slots = remaining / size_of::<String>();
+                if names.len() >= max_slots {
+                    return Err(over_budget());
+                }
+                if names.capacity() > max_slots {
+                    names.shrink_to_fit();
+                }
+                if names.len() == names.capacity() {
+                    let slots = names.len().saturating_mul(2).max(1).min(max_slots);
+                    names
+                        .try_reserve_exact(slots - names.len())
+                        .map_err(|error| Error::caused_by(ErrorKind::ResourceLimit, error))?;
+                }
+                names.push(name.to_owned());
+                Ok(true)
+            },
+        )?;
+        Ok(names)
+    }
+
     pub(crate) fn tables(&self) -> Result<Vec<Arc<Table>>> {
         if let Some(cache) = self.txn.catalog_cache()
             && let Some((cached, raw_bytes)) = cache.get_all_tables()

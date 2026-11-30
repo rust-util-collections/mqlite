@@ -203,6 +203,35 @@ impl Connection {
         self._registration.id()
     }
 
+    /// List the SQL tables visible in this transaction or a fresh read snapshot.
+    /// Names retain their stored spelling and are ordered by UTF-8 bytes.
+    pub fn table_names(&mut self) -> Result<Vec<String>> {
+        self.last_completion = None;
+        self.last_stats = StatementStats::default();
+        if let Some(txn) = &mut self.active {
+            txn.check_active()?;
+            return CatalogView::new(txn)
+                .table_names()
+                .map_err(|error| txn.fail(error));
+        }
+        let mut txn = self.database.begin(
+            Mode::ReadOnly,
+            self.write_wait,
+            self.cancellation.as_ref(),
+            Some(&self._registration),
+        )?;
+        match CatalogView::new(&txn).table_names() {
+            Ok(names) => {
+                txn.commit()?;
+                Ok(names)
+            }
+            Err(error) => {
+                let error = txn.fail(error);
+                Err(error.after_rollback(txn.rollback()))
+            }
+        }
+    }
+
     pub fn last_statement_stats(&self) -> StatementStats {
         self.last_stats
     }
@@ -606,6 +635,11 @@ pub struct Transaction<'connection> {
 }
 
 impl Transaction<'_> {
+    /// List table names in this transaction, including its private schema changes.
+    pub fn table_names(&mut self) -> Result<Vec<String>> {
+        self.connection.table_names()
+    }
+
     pub fn prepare(&mut self, sql: &str) -> Result<PreparedStatement> {
         self.connection.prepare(sql)
     }
