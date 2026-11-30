@@ -157,7 +157,11 @@ fn bind_ast(
         Statement::Query(query) => Ok(BoundStatement::Select(bind_select(query, params, catalog)?)),
         Statement::Explain {
             statement,
+            describe_alias: ast::DescribeAlias::Explain,
             analyze: false,
+            verbose: false,
+            query_plan: false,
+            estimate: false,
             format: None,
             options: None,
             ..
@@ -667,6 +671,9 @@ fn bind_select(
         });
         offset += table.columns.len();
         for join in &from.joins {
+            if join.global {
+                return Err(Error::not_implemented("GLOBAL JOIN"));
+            }
             let (table, alias) = relation(&join.relation, catalog)?;
             if !aliases.insert(alias.clone()) {
                 return Err(Error::new(
@@ -852,7 +859,7 @@ fn unparenthesized(mut expr: &ast::Expr) -> &ast::Expr {
 fn projection_position(ast: &ast::Expr) -> Option<i64> {
     match ast {
         ast::Expr::Value(value) => match &value.value {
-            ast::Value::Number(number, _) => number.parse().ok(),
+            ast::Value::Number(number, false) => number.parse().ok(),
             _ => None,
         },
         ast::Expr::UnaryOp {
@@ -860,7 +867,7 @@ fn projection_position(ast: &ast::Expr) -> Option<i64> {
             expr,
         } => {
             if let ast::Expr::Value(value) = expr.as_ref()
-                && let ast::Value::Number(number, _) = &value.value
+                && let ast::Value::Number(number, false) = &value.value
             {
                 return format!("-{number}").parse().ok();
             }
@@ -943,6 +950,8 @@ fn bind_insert(
     if !stmt.optimizer_hints.is_empty()
         || stmt.or.is_some()
         || stmt.ignore
+        || !stmt.into
+        || stmt.has_table_keyword
         || stmt.by_name
         || stmt.overriding.is_some()
         || stmt.overwrite
@@ -1039,7 +1048,7 @@ fn bind_insert(
                 })
                 .ok_or_else(|| {
                     Error::new(
-                        ErrorKind::InvalidParameter,
+                        ErrorKind::InvalidColumnReference,
                         "ON CONFLICT target has no matching unique constraint",
                     )
                 })?;

@@ -179,10 +179,13 @@ impl<'a> Binder<'a> {
             }
         }
         if output.len() == old_len {
-            return Err(Error::new(
-                ErrorKind::ColumnNotFound,
-                "wildcard has no source columns",
-            ));
+            return Err(match qualifier {
+                Some(qualifier) => Error::new(
+                    ErrorKind::TableNotFound,
+                    format!("table {qualifier:?} is outside the expression scope"),
+                ),
+                None => Error::new(ErrorKind::ColumnNotFound, "wildcard has no source columns"),
+            });
         }
         Ok(())
     }
@@ -204,7 +207,7 @@ impl<'a> Binder<'a> {
             A::UnaryOp { op, expr } => {
                 if *op == ast::UnaryOperator::Minus
                     && let A::Value(value) = expr.as_ref()
-                    && let ast::Value::Number(number, _) = &value.value
+                    && let ast::Value::Number(number, false) = &value.value
                     && let Ok(value) = format!("-{number}").parse::<i64>()
                 {
                     return Ok(integer_literal(value));
@@ -327,15 +330,18 @@ impl<'a> Binder<'a> {
                 Value::Text(value.clone())
             }
             A::DollarQuotedString(value) => Value::Text(value.value.clone()),
-            A::Number(number, _) => {
-                return Ok(integer_literal(number.parse::<i64>().map_err(|_| {
-                    if number.contains(['.', 'e', 'E']) {
-                        Error::not_implemented("non-integer numeric literals")
-                    } else {
+            A::Number(number, false) => {
+                return Ok(integer_literal(number.parse::<i64>().map_err(|err| {
+                    if matches!(
+                        err.kind(),
+                        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow
+                    ) {
                         Error::new(
                             ErrorKind::NumericOverflow,
                             "integer literal is out of range",
                         )
+                    } else {
+                        Error::not_implemented("non-integer numeric literals")
                     }
                 })?));
             }
@@ -364,7 +370,8 @@ impl<'a> Binder<'a> {
         let ast::FunctionArguments::List(args) = &f.args else {
             return Err(Error::not_implemented("function argument form"));
         };
-        if !matches!(f.parameters, ast::FunctionArguments::None)
+        if f.uses_odbc_syntax
+            || !matches!(f.parameters, ast::FunctionArguments::None)
             || f.filter.is_some()
             || f.over.is_some()
             || f.null_treatment.is_some()

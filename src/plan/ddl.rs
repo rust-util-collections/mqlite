@@ -60,12 +60,37 @@ pub(super) fn create_table(
     let mut unique = Vec::new();
     let mut checks = Vec::new();
     let mut foreign = Vec::new();
+    let mut explicit_null = vec![false; columns.len()];
+    let mut explicit_not_null = vec![false; columns.len()];
     for (i, definition) in create.columns.iter().enumerate() {
         for option in &definition.options {
             let constraint_name = option.name.as_ref().map(sql::identifier);
             match &option.option {
-                ast::ColumnOption::Null => {}
-                ast::ColumnOption::NotNull => columns[i].nullable = false,
+                ast::ColumnOption::Null => {
+                    if explicit_not_null[i] {
+                        return Err(Error::new(
+                            ErrorKind::Syntax,
+                            format!(
+                                "conflicting NULL/NOT NULL declarations for column {:?}",
+                                columns[i].name
+                            ),
+                        ));
+                    }
+                    explicit_null[i] = true;
+                }
+                ast::ColumnOption::NotNull => {
+                    if explicit_null[i] {
+                        return Err(Error::new(
+                            ErrorKind::Syntax,
+                            format!(
+                                "conflicting NULL/NOT NULL declarations for column {:?}",
+                                columns[i].name
+                            ),
+                        ));
+                    }
+                    explicit_not_null[i] = true;
+                    columns[i].nullable = false;
+                }
                 ast::ColumnOption::Default(expr) => {
                     if columns[i].default.is_some() {
                         return Err(Error::new(
@@ -139,6 +164,15 @@ pub(super) fn create_table(
         )
     })?;
     for &col in &primary.columns {
+        if explicit_null[col] {
+            return Err(Error::new(
+                ErrorKind::Syntax,
+                format!(
+                    "conflicting NULL/PRIMARY KEY declarations for column {:?}",
+                    columns[col].name
+                ),
+            ));
+        }
         columns[col].nullable = false;
     }
     let primary = Index {
@@ -245,7 +279,11 @@ fn check_characteristics(value: Option<ast::ConstraintCharacteristics>) -> Resul
 }
 
 fn check_primary(pk: &ast::PrimaryKeyConstraint) -> Result<()> {
-    if pk.index_name.is_some() || pk.index_type.is_some() || !pk.index_options.is_empty() {
+    if pk.index_name.is_some()
+        || pk.index_type.is_some()
+        || !pk.include.is_empty()
+        || !pk.index_options.is_empty()
+    {
         return Err(Error::not_implemented("primary-key options"));
     }
     check_characteristics(pk.characteristics)
@@ -254,6 +292,8 @@ fn check_primary(pk: &ast::PrimaryKeyConstraint) -> Result<()> {
 fn check_unique(uk: &ast::UniqueConstraint) -> Result<()> {
     if uk.index_name.is_some()
         || uk.index_type.is_some()
+        || uk.index_type_display != ast::KeyOrIndexDisplay::None
+        || !uk.include.is_empty()
         || !uk.index_options.is_empty()
         || uk.nulls_distinct == ast::NullsDistinctOption::NotDistinct
     {
@@ -263,8 +303,8 @@ fn check_unique(uk: &ast::UniqueConstraint) -> Result<()> {
 }
 
 fn checked_expr(check: &ast::CheckConstraint) -> Result<&ast::Expr> {
-    if check.enforced == Some(false) {
-        Err(Error::not_implemented("unenforced CHECK"))
+    if check.enforced == Some(false) || check.no_inherit {
+        Err(Error::not_implemented("CHECK constraint modifiers"))
     } else {
         Ok(&check.expr)
     }
@@ -382,6 +422,7 @@ pub(super) fn create_index(
     catalog: &CatalogView<'_>,
 ) -> Result<BoundStatement> {
     if create.concurrently
+        || create.r#async
         || !create.include.is_empty()
         || create.nulls_distinct == Some(false)
         || !create.with.is_empty()

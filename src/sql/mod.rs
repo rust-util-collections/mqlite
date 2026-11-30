@@ -150,7 +150,17 @@ fn classify(statement: &Statement) -> Result<StatementClass> {
     use Statement::*;
     let data = |mode, returns_rows| Ok(StatementClass::Data { mode, returns_rows });
     let control = match statement {
-        Query(_) | Explain { analyze: false, .. } => return data(Mode::ReadOnly, true),
+        Query(_)
+        | Explain {
+            describe_alias: ast::DescribeAlias::Explain,
+            analyze: false,
+            verbose: false,
+            query_plan: false,
+            estimate: false,
+            format: None,
+            options: None,
+            ..
+        } => return data(Mode::ReadOnly, true),
         CreateTable(_) | CreateIndex(_) | Drop { .. } => return data(Mode::ReadWrite, false),
         Insert(insert) => return data(Mode::ReadWrite, insert.returning.is_some()),
         Update(update) => return data(Mode::ReadWrite, update.returning.is_some()),

@@ -7,10 +7,24 @@ fn unsupported_postgres_modifiers_are_rejected_before_execution() -> mqlite::Res
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("db"), Default::default())?;
     let mut conn = db.connect()?;
-    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &[])?;
+    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", &[])?;
     for sql in [
         "SELECT id FROM t ORDER BY id USING >",
         "SELECT id FROM ONLY t",
+        "SELECT * FROM t AS a GLOBAL JOIN t AS b ON a.id = b.id",
+        "SELECT * FROM t AS a GLOBAL CROSS JOIN t AS b",
+        "EXPLAIN VERBOSE SELECT id FROM t",
+        "EXPLAIN QUERY PLAN SELECT id FROM t",
+        "EXPLAIN ESTIMATE SELECT id FROM t",
+        "DESC SELECT id FROM t",
+        "DESCRIBE SELECT id FROM t",
+        "SELECT {fn COALESCE(NULL, 1)}",
+        "SELECT 1L",
+        "SELECT -1L",
+        "SELECT 1_000",
+        "SELECT 0x10",
+        "SELECT 0b10",
+        "SELECT 0o10",
     ] {
         assert_eq!(
             conn.query(sql, &[]).err().unwrap().kind(),
@@ -19,8 +33,14 @@ fn unsupported_postgres_modifiers_are_rejected_before_execution() -> mqlite::Res
         );
     }
     for sql in [
-        "INSERT INTO t VALUES (1) ON CONFLICT (id) WHERE id > 0 DO NOTHING",
-        "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (2)",
+        "INSERT INTO t VALUES (1, 1) ON CONFLICT (id) WHERE id > 0 DO NOTHING",
+        "INSERT INTO t OVERRIDING SYSTEM VALUE VALUES (2, 1)",
+        "INSERT t VALUES (1, 1)",
+        "INSERT INTO TABLE t VALUES (1, 1)",
+        "CREATE TABLE bad_pk (id INTEGER, v INTEGER, PRIMARY KEY (id) INCLUDE (v))",
+        "CREATE TABLE bad_uk (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, UNIQUE (a) INCLUDE (b))",
+        "CREATE TABLE bad_chk (id INTEGER PRIMARY KEY, a INTEGER CHECK (a > 0) NO INHERIT)",
+        "CREATE INDEX ASYNC bad_async ON t (v)",
     ] {
         assert_eq!(
             conn.execute(sql, &[]).unwrap_err().kind(),
@@ -28,6 +48,35 @@ fn unsupported_postgres_modifiers_are_rejected_before_execution() -> mqlite::Res
             "{sql}"
         );
     }
+    for sql in [
+        "CREATE TABLE bad_null (id INTEGER NULL PRIMARY KEY)",
+        "CREATE TABLE bad_null (id INTEGER PRIMARY KEY, a INTEGER NOT NULL NULL)",
+        "CREATE TABLE bad_null (id INTEGER PRIMARY KEY, a INTEGER NULL NOT NULL)",
+        "CREATE TABLE bad_uk_kw (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE KEY (a))",
+        "CREATE TABLE bad_uk_idx (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE INDEX (a))",
+    ] {
+        assert_eq!(
+            conn.execute(sql, &[]).unwrap_err().kind(),
+            mqlite::ErrorKind::Syntax,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        conn.query("SELECT missing.* FROM t", &[])
+            .err()
+            .unwrap()
+            .kind(),
+        mqlite::ErrorKind::TableNotFound
+    );
+    assert_eq!(
+        conn.execute(
+            "INSERT INTO t VALUES (1, 1) ON CONFLICT (v) DO NOTHING",
+            &[],
+        )
+        .unwrap_err()
+        .sqlstate(),
+        Some("42P10")
+    );
     assert!(conn.query_optional("SELECT id FROM t", &[])?.is_none());
     Ok(())
 }
