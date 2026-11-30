@@ -281,7 +281,7 @@ fn fast_paths_and_streaming_params_enforce_statement_memory_limit() -> Result<()
         ErrorKind::ResourceLimit
     );
 
-    // Administrative integrity verification remains unaffected by statement_memory_limit.
+    // Administrative integrity verification decodes oversized rows under a tight statement_memory_limit.
     assert_eq!(db.check_integrity()?.rows, 2);
     Ok(())
 }

@@ -65,7 +65,7 @@ An initializer needs to distinguish an empty schema from a recognized or unfamil
 - Enumerate a fresh database, an unfamiliar empty table, and a mix of ordinary, underscore-prefixed and quoted mixed-case names. Assert exact spelling and byte order. Creating a secondary index leaves the list identical.
 - Inside a savepoint, drop an existing table and create a new one. List before and after rollback to verify both changes reverse. A reader pinned before a peer's DDL commit keeps its old list. A fresh reader sees the new one.
 - A wide table with a short name fits a budget sufficient for its name alone and the result slot. Many names can exceed that budget and raise `54000`. Verify autocommit snapshot cleanup on success and error, and recovery by `ROLLBACK TO` after failure in an explicit transaction.
-- With a marker row already present, let writer A list the tables. Writer B reads the old marker, creates a new table and commits. A then writes the marker and attempts to commit on its original snapshot. Expect `40001` for A. This test separates discovery followed by an ordinary row write from the write/write conflict of two concurrent DDL statements. [Transaction tests](../../tests/transactions.rs)
+- With a marker row already present, let writer A list the tables. Writer B reads the old marker, creates a new table and commits. A then writes the marker and attempts to commit on its original snapshot. Expect `40001` for A. This test separates discovery followed by an ordinary row write from the write/write conflict of two concurrent DDL statements. [Table discovery tests](../../tests/table_names.rs)
 
 ## Integer extrema and a scalar fallback
 

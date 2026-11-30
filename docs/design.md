@@ -68,7 +68,7 @@ The [SQL manual](sql.md) gives statement syntax and examples for the subset avai
 |---|---|
 | Types and names | BOOLEAN, INTEGER (32-bit), BIGINT (64-bit), TEXT, BYTEA and NULL. Positional `$1` parameters and supported `::` casts. Unquoted ASCII identifiers fold to lowercase. Quoted identifiers preserve case. |
 | Schema | Transactional `CREATE TABLE`, `DROP TABLE` and `CREATE [UNIQUE] INDEX`. Each table requires an explicit single or composite primary key. Constraints include NOT NULL, UNIQUE, row-local CHECK and immediate foreign keys to another table's primary key with RESTRICT. |
-| Reads | Projection, WHERE, INNER JOIN, ORDER BY, LIMIT/OFFSET, basic GROUP BY, HAVING, COUNT, SUM(INTEGER), integer MIN/MAX and EXPLAIN. Scalar expressions include COALESCE and literal or parameter IN lists. GROUP BY supports output positions and unambiguous aliases. COUNT and SUM(INTEGER) return BIGINT. For empty input COUNT yields 0 and SUM yields NULL. |
+| Reads | Projection, WHERE, INNER JOIN, ORDER BY, LIMIT/OFFSET, basic GROUP BY, HAVING, COUNT, SUM(INTEGER), integer MIN/MAX and EXPLAIN. Scalar expressions include COALESCE and literal or parameter IN lists. GROUP BY supports output positions and unambiguous aliases. COUNT and SUM(INTEGER) return BIGINT. For empty input COUNT yields 0 and SUM, MIN and MAX yield NULL. |
 | Writes | INSERT, UPDATE, DELETE, RETURNING and targeted `ON CONFLICT (columns...) DO NOTHING` or `DO UPDATE SET`. The target must match a primary or unique key. A violation solely of another unique constraint returns `23505`. |
 | Transactions | Autocommit, explicit read-only or read-write transactions, SERIALIZABLE, SAVEPOINT, ROLLBACK TO and RELEASE. Other requested isolation levels return `0A000`. |
 
@@ -78,6 +78,6 @@ Updates and deletes visit each target in the statement-start view at most once. 
 
 ## 7. Resources, recovery and backup
 
-Plan for at least 1 GiB of memory per database. The default cache budget is 1 GiB and grows on demand. `DatabaseOptions` sets separate limits for native cache, statement working data and savepoint undo. The MMDB writer also bounds private mutation and dependency data. `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges. Measure process memory and peak file size separately. [Options and defaults](../src/storage/mod.rs)
+Plan for at least 1 GiB of memory per database. The default cache budget is 1 GiB and grows on demand. `DatabaseOptions` sets separate limits for the cache budget (partitioned across native block caches, write buffers, logical read and catalog caches, and conflict history), statement working data and savepoint undo. The MMDB writer also bounds private mutation and dependency data. `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges. Measure process memory and peak file size separately. [Options and defaults](../src/storage/mod.rs)
 
 Use a cold backup to restore the native directory format at a fresh path. Use logical export/import to rebuild a fresh database from one committed snapshot. [Backup publication, restore and logical stream format](reference/lifecycle.md)

@@ -19,10 +19,12 @@ pub(crate) use mmdb_store::{
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DatabaseOptions {
-    /// Cache budget requested from the storage backend, in bytes. Defaults to 1 GiB.
-    /// Memory is allocated on demand. Process RSS also includes working memory.
+    /// Total cache budget in bytes, partitioned across native block caches,
+    /// write buffers, logical read and catalog caches, and conflict history.
+    /// Defaults to 1 GiB and grows on demand. Process RSS also includes working memory.
     pub cache_size: usize,
-    /// Run the backend's integrity verification while opening an existing database.
+    /// Run logical catalog, row, index and constraint verification via
+    /// `Database::check_integrity` while opening an existing database.
     pub check_integrity_on_open: bool,
     /// Maximum owned working data per statement.
     pub statement_memory_limit: usize,
