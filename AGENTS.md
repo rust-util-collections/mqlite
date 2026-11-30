@@ -21,6 +21,5 @@ Review and overhaul default to the latest commit. The [workflow guide](docs/ai/w
 - Use English for source, documentation, audit entries and Git messages. Use `ktmlm <hui.fan@mail.ru>` for project commits.
 - `master` is the default branch and the sole integration branch. Merge useful changes and retire completed work branches. Keep a running measurement checkout detached at its registered commit.
 - Commit verified units as work progresses when the task includes committing. Preserve unrelated staged and unstaged changes.
-- Follow the [independent review procedure](docs/ai/review.md#independent-reviews) for significant design, correctness or compatibility decisions.
 - Keep functional verification focused on the supported SQL subset. Native MMDB experiments live in separate worktrees.
 - Keep verified conclusions that explain a project decision. Keep per-run configurations, logs, raw observations and experimental database images outside the repository. Compatibility fixtures belong with their tests.

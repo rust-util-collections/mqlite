@@ -15,12 +15,6 @@ Use the rows touched by the selected change. Unit tests sit alongside their modu
 | [MMDB adapter](../../src/storage/mmdb_store.rs), [read caches](../../src/storage/mmdb_cache.rs), [limits and stats](../../src/storage/mod.rs) | Trace absent-key and range dependencies, conflicts within a commit group, durable publication before reply, and exhaustion of each memory budget. [Commit ordering](../reference/transactions.md#commit-ordering) |
 | [Database](../../src/database.rs), [backup](../../src/storage/backup.rs), [logical transfer](../../src/logical.rs) | Check exclusive creation, source availability, rename and parent-directory sync, receipts, both directions of index consistency and the restored allocator watermark. [File lifecycle](../reference/lifecycle.md) |
 
-## Independent reviews
-
-At significant design, correctness or compatibility decisions, give Grok Build, Claude Code and OpenCode the same scoped revision or diff, affected operation and contract. Use independent read-only CLI sessions. Ask for a concrete trigger, expected and observed consequences and a distinguishing test. Exclude credentials, local databases and unrelated user files.
-
-Verify suggestions against local code and tests. In the change report, identify the reviewers and scope, confirmed and rejected claims with reasons, and any unavailable reviewer. Continue locally verified work when a client times out. Use the [audit registry](../audit.md) for unresolved confirmed defects.
-
 ## Audit dispositions
 
 Give each new confirmed root cause a stable ID such as `MQ-0001`. Check existing IDs, including resolved IDs in Git history, before allocating the next one. Record severity, path and symbol, trigger, violated contract, observed consequence, evidence and a suggested regression. Use Critical for demonstrated corruption or loss of acknowledged data, High for wrong SQL results, isolation violations or deadlock, and Medium or Low for narrower contract failures according to impact.
