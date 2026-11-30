@@ -256,22 +256,22 @@ pub(crate) fn try_query_optional(
             let Some((bytes, trusted)) = entry else {
                 return Ok(None);
             };
-            budget(
-                bytes
-                    .len()
-                    .saturating_add(projection.len().saturating_mul(size_of::<Value>())),
-                cap,
-            )?;
-            let values = crate::storage::codec::project_owned_with_layout(
-                bytes,
-                &table.layout,
-                trusted,
-                projection,
-            )?;
+            budget(bytes.len(), cap)?;
+            if !trusted {
+                crate::storage::codec::validate_row_bytes(bytes, &table.layout)?;
+            }
             if offset != 0 {
                 return Ok(None);
             }
-            budget(row_size(&values)?, cap)?;
+            let prospective =
+                crate::storage::codec::projected_owned_size(bytes, &table.layout, projection)?;
+            budget(bytes.len().saturating_add(prospective), cap)?;
+            let values = crate::storage::codec::project_owned_with_layout(
+                bytes,
+                &table.layout,
+                true,
+                projection,
+            )?;
             Ok(Some(OwnedRow::from_vec(values)))
         })?;
         Ok((row, stats))
@@ -433,7 +433,7 @@ impl Cursor {
     pub(crate) fn take_optional(&mut self, txn: Option<&TxnView>) -> Result<Option<OwnedRow>> {
         let cardinality_error =
             || Error::new(ErrorKind::Cardinality, "query returned more than one row");
-        let outcome = match &mut self.state {
+        let outcome = (|| match &mut self.state {
             CursorState::Encoded { value, emitted } => {
                 let row = if !*emitted {
                     *emitted = true;
@@ -516,7 +516,7 @@ impl Cursor {
                 }
             }
             CursorState::Finished => Ok(None),
-        };
+        })();
         self.finish();
         outcome
     }

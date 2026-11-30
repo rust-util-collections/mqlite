@@ -361,3 +361,34 @@ fn mutations_budget_encoded_rows_and_returning_with_live_values() -> Result<()> 
     assert_eq!(db.check_integrity()?.rows, 1);
     Ok(())
 }
+
+#[test]
+fn point_query_optional_budgets_duplicate_projections_before_decoding() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 4096;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)", &[])?;
+    let body = "x".repeat(1500);
+    c.execute("INSERT INTO t VALUES (1, $1)", &[ValueRef::Text(&body)])?;
+    assert_eq!(
+        c.query_optional("SELECT body FROM t WHERE id = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Text(&body))
+    );
+    // Duplicate column projections must be rejected by prospective budget before cloning.
+    assert_eq!(
+        c.query_optional("SELECT body, body, body FROM t WHERE id = 1", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ResourceLimit
+    );
+    // OFFSET > 0 skips owned allocation when the base row itself fits the budget.
+    assert!(
+        c.query_optional("SELECT body, body, body FROM t WHERE id = 1 OFFSET 1", &[])?
+            .is_none()
+    );
+    Ok(())
+}

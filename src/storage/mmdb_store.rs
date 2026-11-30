@@ -2674,13 +2674,14 @@ impl RangeCursor {
                         *native_done = true;
                         return Ok(None);
                     }
-                    let key_buf = super::codec::KeyBytes::from_slice(&native.key().unwrap()[1..]);
-                    if key_buf.spilled() && key_buf.len() > budget {
+                    let raw_key = native.key().unwrap();
+                    if raw_key.len() > 33 && raw_key.len() - 1 > budget {
                         return Err(Error::new(
                             ErrorKind::ResourceLimit,
                             "scan item exceeds statement budget",
                         ));
                     }
+                    let key_buf = super::codec::KeyBytes::from_slice(&raw_key[1..]);
                     let value = native.value().unwrap();
                     return read(key_buf.as_slice(), value).map(Some);
                 }
