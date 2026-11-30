@@ -392,3 +392,48 @@ fn point_query_optional_budgets_duplicate_projections_before_decoding() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn streaming_index_residual_clears_previous_base_row_before_next_probe() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    // Row 1's projection keeps input + output live (~7 KiB <= 8 KiB). Row 2's
+    // index key (~5.5 KiB) fits alone, but exceeds 8 KiB if row 1's base payload leaks.
+    let note1 = "n".repeat(3500);
+    let key2 = format!("b{}", "k".repeat(5500));
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT, note TEXT)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX by_k ON t (k)", &[])?;
+        c.execute(
+            "INSERT INTO t VALUES (1, 'a', $1), (2, $2, 'x')",
+            &[ValueRef::Text(&note1), ValueRef::Text(&key2)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 8192;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let plan = c
+        .query_optional(
+            "EXPLAIN SELECT id, note FROM t WHERE k >= 'a' AND id % 2 = 1",
+            &[],
+        )?
+        .unwrap();
+    assert!(matches!(
+        plan.get(0),
+        Some(ValueRef::Text(text)) if text.contains("ResidualFilter[index_before_fetch_if_read_only]")
+    ));
+    let mut rows = c.query("SELECT id, note FROM t WHERE k >= 'a' AND id % 2 = 1", &[])?;
+    let first = rows.next()?.unwrap().to_owned();
+    assert_eq!(first.get(0), Some(ValueRef::Integer(1)));
+    assert_eq!(first.get(1), Some(ValueRef::Text(&note1)));
+    assert!(rows.next()?.is_none());
+    Ok(())
+}

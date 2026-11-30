@@ -830,6 +830,9 @@ fn filtered_index_row(
     let limit = txn.statement_limit();
     stats.index_visits += 1;
     super::budget(key.len().saturating_add(value.len()), limit)?;
+    // Clear any previously fetched base-row payloads before decoding the next
+    // index key so stale non-index columns are not charged against this candidate.
+    row.fill(Value::Null);
     let primary = decode_index_entry_masked(table, index, key, value, &ColumnMask::all(), row)?;
     super::budget(super::row_size(row)?, limit)?;
     if !super::query::matches_predicate(select, row, params)? {
