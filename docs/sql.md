@@ -1,6 +1,6 @@
 # mqlite SQL manual
 
-This manual describes the SQL you can execute in mqlite 0.1.1. The examples build a project and task list in a fresh database. Run each statement separately on the same connection.
+This manual describes the SQL in the current checkout. Targeted conflict updates, integer extrema, scalar fallbacks and membership lists were added after the 0.1.1 release. The examples build a project and task list in a fresh database. Run each statement separately on the same connection.
 
 [Types and expressions](#types-and-expressions) · [Tables and indexes](#tables-and-indexes) · [Writing rows](#writing-rows) · [Reading rows](#reading-rows) · [Transactions](#transactions) · [Dropping tables](#dropping-tables)
 
@@ -39,6 +39,10 @@ Use unqualified names for tables and indexes. Unquoted identifiers fold ASCII le
 | `x IS [NOT] NULL` | Test any value for NULL. |
 | `x IS [NOT] TRUE`, `x IS [NOT] FALSE`, `x IS [NOT] UNKNOWN` | Test a Boolean expression. Each test returns true or false even when `x` is NULL. |
 | `x \|\| y` | Concatenate two text values or two byte strings. A NULL operand yields NULL. |
+
+In queries and data changes, `COALESCE(a, b, ...)` evaluates scalar arguments from left to right and returns the first non-NULL value, or NULL if all are NULL. All arguments must bind to a common type. Mixed integer widths give `BIGINT`, and a list of entirely untyped NULLs has type `TEXT`.
+
+Use `x IN (v1, v2, ...)` or `x NOT IN (v1, v2, ...)` in those same contexts. Supply at least one scalar literal or parameter, optionally parenthesized or explicitly cast. A match gives true for `IN`; with no match, a NULL comparison gives unknown. Otherwise the result is false. `NOT IN` negates true and false and preserves unknown. For example, `2 IN (NULL, 2)` is true and `2 NOT IN (3, NULL)` is unknown.
 
 Write a cast as `CAST(expression AS type)` or `expression::type`. A typed string literal such as `INTEGER '42'` also converts the enclosed text. A cast of NULL yields NULL. You can convert between integer widths if the value fits, and between `TEXT` and each of the other types. Boolean text accepts case-insensitive unambiguous prefixes of `true`, `false`, `yes`, `no`, `on`, `off`, as well as `1` and `0`. A cast between `BOOLEAN` and `INTEGER` maps false to 0 and true to 1. Casting any nonzero `INTEGER` to `BOOLEAN` yields true. For binary input use text beginning with `\x` followed by pairs of hex digits, or plain text without backslashes for its UTF-8 bytes. Converting `BYTEA` to `TEXT` produces lowercase hex with a `\x` prefix.
 
@@ -105,11 +109,13 @@ CREATE INDEX IF NOT EXISTS task_by_status ON task (project_id, done);
 ```text
 INSERT INTO table_name [[AS] alias] [(column, ...)]
 VALUES (expression, ...) [, (expression, ...) ...]
-[ON CONFLICT (column, ...) DO NOTHING]
+[ON CONFLICT (column, ...) conflict_action]
 [RETURNING item, ...]
+
+conflict_action = DO NOTHING | DO UPDATE SET column = expression [, column = expression ...]
 ```
 
-With a column list, supply one value per listed column. With no list, supply one per table column in declaration order. Each values expression can use literals and parameters. A conflict target must name the columns of a primary key or a unique key. An input row that conflicts on the target is skipped and contributes zero to the affected count. A conflict solely on a different unique key raises a unique violation.
+With a column list, supply one value per listed column. With no list, supply one per table column in declaration order. Each values expression can use literals and parameters. A conflict target must name the columns of a primary key or a unique key. `DO NOTHING` skips an input that conflicts on the target and contributes zero to the affected count. A conflict solely on a different unique key raises a unique violation.
 
 ```sql
 INSERT INTO project (id, name) VALUES (7, 'Release');
@@ -124,6 +130,15 @@ ON CONFLICT (project_id, id) DO NOTHING;
 ```
 
 The first task insert returns two rows, both with `done = FALSE` from the column default. The second insert skips the existing key and returns an affected count of zero.
+
+With `DO UPDATE`, a conflict updates the existing row. Qualify old values with the target table name or its alias and proposed values with `excluded`. Omitted columns retain their old values. Each successful insert or update counts once, even when assigning the same values. `RETURNING` sees the result. A multi-row upsert that would update a row already affected by that statement fails with `21000`.
+
+```sql
+INSERT INTO task (project_id, id, title, points)
+VALUES (7, 1, 'Build', 3)
+ON CONFLICT (project_id, id) DO UPDATE SET points = excluded.points
+RETURNING id, points;
+```
 
 ### UPDATE and DELETE
 
@@ -188,9 +203,10 @@ This returns `('Release', 'Test')`.
 |---|---|
 | `COUNT(*)` | Number of input rows, as `BIGINT`. |
 | `COUNT(expression)` | Number of non-NULL input values, as `BIGINT`. |
+| `MIN(expression)`, `MAX(expression)` | Least or greatest non-NULL input. The argument must have type `INTEGER` or `BIGINT`, and the result retains that type. Use a cast for an untyped NULL. |
 | `SUM(integer_expression)` | Sum of the non-NULL `INTEGER` inputs, as `BIGINT`. |
 
-Use `GROUP BY` for one row per group. NULL grouping keys belong to the same group. Within a grouped result, refer to input columns through group keys or aggregates. `HAVING` keeps the groups for which its Boolean predicate is true. Write the grouping or aggregate expression itself in `HAVING`. Without an explicit grouping key, an aggregate over an empty input still produces one row with zero counts and a NULL sum. An all-NULL sum is also NULL. With a grouping key, empty input produces zero groups.
+Use `GROUP BY` for one row per group. NULL grouping keys belong to the same group. Within a grouped result, refer to input columns through group keys or aggregates. `HAVING` keeps the groups for which its Boolean predicate is true. Write the grouping or aggregate expression itself in `HAVING`. Without an explicit grouping key, an aggregate over an empty input still produces one row with zero counts and NULL for `SUM`, `MIN` and `MAX`. These three aggregates also return NULL when every input value is NULL. With a grouping key, empty input produces zero groups.
 
 ```sql
 SELECT project_id AS project, COUNT(*) AS tasks,

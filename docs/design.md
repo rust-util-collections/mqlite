@@ -33,6 +33,7 @@ SQL text can be parsed before admission. Binding and every data-dependent operat
 | `Database::create_new` / `Database::open` | Claim a fresh path exclusively or validate an existing database. Share the resulting handle and call `connect()` for each independent session. |
 | `prepare` | Return an owned statement associated with its connection. Execution rechecks the parameter types and the visible catalog before using a cached plan. |
 | `execute` / `query` | Pass SQL text or a prepared handle plus parameters. `execute` returns an affected count. `query` returns rows for reads and DML with `RETURNING`. An entry mismatch fails before mutation. |
+| `table_names` | List the SQL table names visible to this connection or transaction, in UTF-8 byte order. |
 | `query_optional` | Run a read-only query. Zero rows yield `None`, one row yields `Some(OwnedRow)` even for a NULL column, and a second row raises a cardinality error. |
 | `transaction` / `with_transaction` | A guard borrows its connection until commit, rollback or drop. The closure runs once after admission. Returning an application error aborts its writes. |
 | `Rows::next` | Borrow a row until the cursor advances. Use `to_owned()` to retain it. Exhausting, closing or dropping an autocommit read cursor releases its snapshot. An explicit transaction keeps its snapshot. |
@@ -61,14 +62,14 @@ DDL updates the catalog, rows and indexes atomically. Dropping and recreating a 
 
 ## 6. SQL semantics and execution
 
-The [SQL manual](sql.md) gives statement syntax and examples for the subset available through the Rust API. PostgreSQL wire-protocol clients, SQLite file interchange, outer joins, CTEs and `ON CONFLICT DO UPDATE` are outside its scope.
+The [SQL manual](sql.md) gives statement syntax and examples for the subset available through the Rust API. PostgreSQL wire-protocol clients, SQLite file interchange, outer joins and CTEs are outside its scope.
 
 | Area | Supported behavior |
 |---|---|
 | Types and names | BOOLEAN, INTEGER (32-bit), BIGINT (64-bit), TEXT, BYTEA and NULL. Positional `$1` parameters and supported `::` casts. Unquoted ASCII identifiers fold to lowercase. Quoted identifiers preserve case. |
 | Schema | Transactional `CREATE TABLE`, `DROP TABLE` and `CREATE [UNIQUE] INDEX`. Each table requires an explicit single or composite primary key. Constraints include NOT NULL, UNIQUE, row-local CHECK and immediate foreign keys to another table's primary key with RESTRICT. |
-| Reads | Projection, WHERE, INNER JOIN, ORDER BY, LIMIT/OFFSET, basic GROUP BY, HAVING, COUNT, SUM(INTEGER) and EXPLAIN. GROUP BY supports output positions and unambiguous aliases. COUNT and SUM(INTEGER) return BIGINT. For empty input COUNT yields 0 and SUM yields NULL. |
-| Writes | INSERT, UPDATE, DELETE, RETURNING and targeted `ON CONFLICT (columns...) DO NOTHING`. The target must match a primary or unique key. A violation solely of another unique constraint returns `23505`. |
+| Reads | Projection, WHERE, INNER JOIN, ORDER BY, LIMIT/OFFSET, basic GROUP BY, HAVING, COUNT, SUM(INTEGER), integer MIN/MAX and EXPLAIN. Scalar expressions include COALESCE and literal or parameter IN lists. GROUP BY supports output positions and unambiguous aliases. COUNT and SUM(INTEGER) return BIGINT. For empty input COUNT yields 0 and SUM yields NULL. |
+| Writes | INSERT, UPDATE, DELETE, RETURNING and targeted `ON CONFLICT (columns...) DO NOTHING` or `DO UPDATE SET`. The target must match a primary or unique key. A violation solely of another unique constraint returns `23505`. |
 | Transactions | Autocommit, explicit read-only or read-write transactions, SERIALIZABLE, SAVEPOINT, ROLLBACK TO and RELEASE. Other requested isolation levels return `0A000`. |
 
 WHERE keeps TRUE. CHECK rejects FALSE and accepts UNKNOWN. Primary keys require non-NULL components. Ordinary UNIQUE permits multiple NULL tuples. A NULL component of a composite foreign key skips the parent lookup under MATCH SIMPLE. ORDER BY defaults to NULLS LAST ascending and NULLS FIRST descending. Without ORDER BY the result order is unspecified. [SQL differential tests](../tests/postgres18.rs)
