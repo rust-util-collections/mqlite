@@ -437,3 +437,37 @@ fn streaming_index_residual_clears_previous_base_row_before_next_probe() -> Resu
     assert!(rows.next()?.is_none());
     Ok(())
 }
+
+#[test]
+fn top_n_evictions_do_not_leak_spare_capacity_into_retained_budget() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 2048;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ord INTEGER)", &[])?;
+    let insert = c.prepare("INSERT INTO t VALUES ($1, $2)")?;
+    c.with_transaction(mqlite::Mode::ReadWrite, |tx| {
+        for id in 1..=300i32 {
+            tx.execute(
+                &insert,
+                &[ValueRef::Integer(id), ValueRef::Integer(300 - id)],
+            )?;
+        }
+        Ok(())
+    })?;
+    // Escaped string literals carry spare String capacity before cloning; 300 evictions
+    // must keep retained heap accounting flat under a 2 KiB statement budget.
+    let row = c
+        .query_optional(
+            "SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa''b', id FROM t ORDER BY ord LIMIT 1",
+            &[],
+        )?
+        .unwrap();
+    assert_eq!(
+        row.get(0),
+        Some(ValueRef::Text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'b"))
+    );
+    assert_eq!(row.get(1), Some(ValueRef::Integer(300)));
+    Ok(())
+}

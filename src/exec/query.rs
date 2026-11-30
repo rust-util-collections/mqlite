@@ -947,6 +947,7 @@ struct RankedRow<'a> {
     row: OutputRow,
     terms: &'a [Order],
     ordinal: usize,
+    payload: usize,
 }
 
 impl Ord for RankedRow<'_> {
@@ -1053,12 +1054,14 @@ fn top_n(
                     proj_vals.push(expr.eval(values, params, &[])?);
                 }
             }
+            let stored = row_size(&proj_vals)?.saturating_add(row_size(&order_buf)?);
             let mut worst = heap.peek_mut().unwrap();
-            retained -= output_size(&worst.row)? - size_of::<OutputRow>();
+            retained -= worst.payload;
             std::mem::swap(&mut worst.row.order, &mut order_buf);
             worst.row.values = proj_vals;
             worst.ordinal = cur_ordinal;
-            retained += payload;
+            worst.payload = stored;
+            retained += stored;
         } else {
             if heap.len() == heap.capacity() {
                 // Reserve geometrically, bounded by the actual inputs, K and free bytes.
@@ -1087,6 +1090,7 @@ fn top_n(
             }
             let candidate_order =
                 std::mem::replace(&mut order_buf, Vec::with_capacity(select.order.len()));
+            let stored = row_size(&proj_vals)?.saturating_add(row_size(&candidate_order)?);
             heap.push(RankedRow {
                 row: OutputRow {
                     values: proj_vals,
@@ -1094,8 +1098,9 @@ fn top_n(
                 },
                 terms: &select.order,
                 ordinal: cur_ordinal,
+                payload: stored,
             });
-            retained += payload;
+            retained += stored;
         }
     }
     drop(input);
