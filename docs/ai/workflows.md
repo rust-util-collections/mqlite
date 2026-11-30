@@ -12,7 +12,7 @@ git diff --name-status
 git ls-files --others --exclude-standard
 ```
 
-For `x-review` and `x-overhaul`, resolve a single scope using the table. Keep a historical finding actionable only when its cause still exists at the revision being repaired. Report a historical regression already fixed as such.
+For `x-review` and `x-overhaul`, resolve a single scope before making changes. Their default is the latest commit. Keep a historical finding actionable only when its cause still exists at the revision being repaired. Report a historical regression already fixed as such.
 
 | Scope | Evidence |
 |---|---|
@@ -23,13 +23,13 @@ For `x-review` and `x-overhaul`, resolve a single scope using the table. Keep a 
 | `worktree` | Use `git diff HEAD` and read intended untracked files listed by `git ls-files --others --exclude-standard`. |
 | `all` | Inventory tracked files with `git ls-files`. Review their current working-tree contents, account for pending deletions, and identify deviations from HEAD. Recheck findings against that selected tree. |
 
-For an integer token use count semantics. To select an all-digit commit ID, append `^{commit}` to the ID. Verify that each revision resolves to a commit with `git rev-parse --verify --end-of-options` and a quoted commit expression. Report invalid scopes or counts outside the available history. For `all`, track coverage by subsystem and account for archived reports, fixtures and tooling. Inspect fixture contents or raw reports when the claim under review depends on them.
+For an integer token use count semantics. To select an all-digit commit ID, append `^{commit}` to the ID. Verify that each revision resolves to a commit with `git rev-parse --verify --end-of-options` and a quoted commit expression. Report invalid scopes or counts outside the available history. For `all`, track coverage by subsystem, including archived reports, fixtures and tooling.
 
 ## Preserve the selected changes
 
-A report-only review can inspect other revisions and dirty trees. Attribute each finding to the tree actually read. A `--fix` review leaves its repairs in the worktree.
+Attribute findings to the tree actually inspected. Recheck a proposed repair against the current destination before editing.
 
-For a commit, select the task's intended files **and hunks**. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths. Check the candidate against the intended unit before committing it. Group a repair with its regression, contract documentation and audit disposition. Publishing, tagging, changing versions and rewriting history require separate instructions.
+For a commit, select the task's intended files **and hunks**. In a partially staged file, select the staged unit first unless the request identifies other hunks. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths. Check the candidate against the intended unit before committing it. Group a repair with its regression, contract documentation and audit disposition. Publishing, tagging, changing versions and rewriting history require separate instructions.
 
 ### Isolate an already-staged change
 
@@ -51,14 +51,14 @@ Inspect the candidate diff and validate the exported files. Before committing, r
 
 ## Choose checks by change
 
-Run from the repository root. The examples assume dependencies are available. Add `--offline` when working from a populated local cache.
+Run checks from the repository root against the selected snapshot. The [Makefile](../../Makefile) also defines the bench, dependency update, packaging and publication commands.
 
 | Change | Useful validation |
 |---|---|
 | One SQL, API or transaction behavior | Run its named test target or test filter first, for example `cargo test --locked --test transactions`. |
-| Shared Rust contracts or repository-wide overhaul | `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings` and `cargo test --locked`. |
+| Shared Rust contracts or repository-wide overhaul | `make ci` runs the same checks locally and in GitHub Actions. |
 | PostgreSQL-facing behavior | Run the [PostgreSQL 18 differential](../../tests/README.md#compare-with-postgresql-18). Ordinary `cargo test` ignores it. Report an unavailable reference process separately from a passing test. |
 | Backup, recovery, format or migration | Select the [recovery and compatibility cases](review.md#subsystem-map). Use test-owned temporary databases and the archived fixture. Preserve the original fixture and verify an independent reopen. |
-| Documentation, registry or skills | Check the exact diff for whitespace and English text. Resolve local links, parse changed YAML, and validate any changed skill metadata and examples. |
+| Documentation, registry or skills | Check the exact diff for whitespace and English text. Resolve local links and heading anchors, parse changed YAML and validate skill metadata and examples. |
 
 Reuse passing checks for the same revision and configuration. Report the actual command, backend and result, plus any remaining gap.

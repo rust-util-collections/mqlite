@@ -1,6 +1,6 @@
 # Rust modules and ownership
 
-The `mqlite` crate exposes a synchronous SQL interface. Applications share a `Database` handle and obtain a separate `Connection` for each caller. Each handle owns an MMDB directory. [Public exports](../../src/lib.rs) · [SQL call path](../design.md#2-modules-and-call-path)
+The `mqlite` crate exposes a synchronous SQL interface. Applications share a `Database` handle and obtain a separate `Connection` for each caller. Clones of a handle share the same store. [Public exports](../../src/lib.rs) · [SQL call path](../design.md#2-modules-and-call-path)
 
 ## Module boundaries
 
@@ -27,9 +27,9 @@ flowchart TD
     V -->|to_owned| O["OwnedRow · can outlive cursor"]
 ```
 
-A prepared statement retains the SQL, parsed statement and connection identity. Preparing it leaves the connection free. Pass the handle back to that connection or to a transaction on it. The cached plan is reusable when the parameter types and visible catalog generation match. Private schema changes bind against the transaction's own catalog. [Prepared statement implementation](../../src/session.rs)
+A prepared statement belongs to its connection. It can also execute through a transaction on that connection. [Plan cache validity](query-engine.md#compilation-products-and-validity)
 
-A Rust transaction guard owns transaction termination. Use `tx.execute`, `tx.query` or `tx.prepare` while it borrows the connection. `commit(self)` and `rollback(self)` consume the guard. Dropping an unfinished guard aborts its work. SQL transaction control on a connection uses the same session state. [Transaction states](transactions.md#session-state-and-result-delivery)
+A Rust transaction guard owns transaction termination. Use `tx.execute`, `tx.query` or `tx.prepare` while it borrows the connection. `commit(self)` and `rollback(self)` consume the guard. Dropping an unfinished guard aborts its work. SQL transaction control on a connection uses the same session state. [Transaction states](../design.md#4-transactions-admission-and-errors)
 
 ## Ownership of query results
 
@@ -40,5 +40,3 @@ A Rust transaction guard owns transaction termination. Use `tx.execute`, `tx.que
 | DML with `RETURNING` | Owned rows buffered within the statement budget | Explicit transactions deliver after the statement succeeds. Autocommit releases the writer after a successful commit and before the caller iterates. |
 
 `Rows::next` lends a row for the current step. An application that needs the values across steps can copy selected values or call `to_owned()`. The compiler enforces the borrow when a caller advances the cursor, modifies its transaction or consumes the transaction to commit. [Compiling and compile-fail examples](../../tests/borrow_contracts.md)
-
-Read cursors retain a committed snapshot. A writer merges its ordered private overlay with that snapshot for point and range reads. Joins track the two inputs separately. [Scan implementation](../../src/exec/scan.rs) · [MMDB adapter](../../src/storage/mmdb_store.rs)

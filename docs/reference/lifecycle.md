@@ -7,7 +7,7 @@ Use a **cold backup** to restore a closed native directory. Use **logical export
 | Operation | Behavior |
 |---|---|
 | `Database::create_new` | Exclusively create a directory under an existing parent, reserve its identity, initialize metadata with WalSync, then sync the directory and parent. |
-| `Database::open` | Requires an existing database directory. Run native recovery as needed and validate mqlite identity, format and required features before returning a handle. |
+| `Database::open` | Requires an existing database directory. Check mqlite identity, format and required features through a read-only native handle before opening the directory for writable recovery. |
 | `Database::close` | Release connections, cursors and transactions first. If any remain, close returns `InUse`. Successful close retires the shared handle. |
 | `checkpoint` and `compact` | Require a drained database. Checkpoint flushes native work. Compaction reports whether the directory shrank. |
 

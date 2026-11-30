@@ -1,8 +1,6 @@
 # mqlite system design
 
-Design version 0.3 · 2026-11-29 · `ktmlm <hui.fan@mail.ru>`
-
-mqlite provides local relational storage to Rust applications with multiple threads and connections in one process. PostgreSQL 18 is the reference for its supported SQL subset. Linux x86_64 on a local filesystem is the first acceptance platform. [Functional acceptance](research/functional-completion.md) · [Release verification](research/release-verification.md)
+mqlite provides local relational storage to Rust applications with multiple threads and connections in one process. PostgreSQL 18 is the reference for its supported SQL subset. The acceptance platform is Linux x86_64 on a local filesystem.
 
 ## 1. Goals and architecture
 
@@ -12,7 +10,7 @@ The target workload combines primary-key lookups, short index scans and small tr
 |---|---|
 | Synchronous Rust API | Each connection executes one statement at a time. Other threads can use their own connections to the same database. |
 | SQL frontend and logical format | The SQL layer owns binding, planning, constraints and savepoints. MMDB supplies snapshots, ordered keys and atomic writes. |
-| MMDB storage engine | Each database occupies a directory managed by published MMDB 6.0.7. Optimistic writers overlap and validate reads and writes before a fused `WalSync` batch and snapshot capture. Conflicts return `SerializationFailure`. |
+| MMDB storage engine | Each database occupies one MMDB directory. A transaction keeps its snapshot across commits by other connections. |
 
 ## 2. Modules and call path
 
@@ -59,22 +57,7 @@ Use `Error::kind()` and the optional `sqlstate()` to distinguish failed admissio
 
 ## 5. Physical layout and catalog
 
-MMDB stores four active logical key spaces in one ordered keyspace (`FORMAT_VERSION = 2`). A one-byte prefix identifies each space, and native SST prefix filters extract the 9-byte `[table_prefix: 1B][object_id: 8B]` prefix for `Rows` and `Indexes`. DDL updates catalog and data atomically.
-
-| Key space and prefix byte | Key suffix | Value |
-|---|---|---|
-| Meta (`00`) | Metadata key | Store identity, format version (`2`), required features, next object ID and catalog version |
-| Catalog (`01`) | Object kind plus normalized name or ID | Table and index mappings, column definitions, primary key and constraints |
-| Rows (`02`) | Table ID and primary-key tuple | Optional compact NULL bitmap, constant-offset fixed fields, variable end-offsets and payloads |
-| Indexes (`03`) | Secondary index ID and index tuple (plus primary-key suffix for non-unique or NULL-containing entries) | Encoded primary-key tuple for non-NULL unique entries; empty value otherwise |
-
-**Key encoding.** Object IDs are big-endian `u64`. Columns declared `NOT NULL` (including all primary-key columns) omit the nullability tag; nullable columns start with `00` when non-NULL and `01` when NULL. Signed integers flip the sign bit before big-endian encoding. BOOL uses one payload byte. TEXT uses UTF-8 byte order and BYTEA uses raw byte order, escaping embedded zero bytes as `00 FF` and terminating variable-length components with `00 00`. Because nullable non-NULL keys carry `00` and NULL carries `01`, non-NULL unique keys (`[index_id][idx_cols] -> [pk_cols]`) and NULL-containing unique keys (`[index_id][idx_cols][pk_cols] -> b""`) are strictly disjoint within `Indexes` while preserving SQL ordering.
-
-Scans use half-open bounds. To find a prefix's exclusive upper bound, increment its last byte below `FF` and discard the suffix. An all-`FF` prefix has no finite upper bound. Encode every equality-bound component, including variable-length terminators, before computing the bound. [Worked scan example](reference/query-engine.md#verify-a-limit-with-four-index-entries)
-
-**Row encoding.** Format version 2 omits per-row version headers and uses a precomputed per-table `RowLayout`. Tables without nullable columns omit the NULL bitmap; otherwise a bitmap of `ceil(nullable_count / 8)` bytes precedes the column data in nullable-column order, least significant bit first. Fixed-width columns (`BOOLEAN` 1B, `INTEGER` 4B little-endian, `BIGINT` 8B little-endian) occupy constant byte offsets, followed by `u32` little-endian end-offsets and contiguous payloads for variable-width (`TEXT`, `BYTEA`) columns. Validated cached rows support `O(projection)` random-access field projection, column-masked scan decoding (`ColumnMask`) and in-place fixed-column patching. [Codec and test vectors](../src/storage/codec.rs)
-
-**Catalog identity.** Dropping and recreating a committed object assigns a fresh ID. A writer's private DDL and savepoint rollback can change bindings within a transaction. A read snapshot continues to resolve the catalog it opened. Database open validates the native and logical formats independently. [Lifecycle and format checks](reference/lifecycle.md)
+DDL updates the catalog, rows and indexes atomically. Dropping and recreating a committed object assigns a fresh ID. Each transaction resolves names against its own catalog, including its private DDL and savepoint changes. [Physical storage format](reference/storage-format.md) · [Open and restore checks](reference/lifecycle.md)
 
 ## 6. SQL semantics and execution
 
@@ -90,28 +73,10 @@ The crate implements the following subset through its Rust API. PostgreSQL wire-
 
 WHERE keeps TRUE. CHECK rejects FALSE and accepts UNKNOWN. Primary keys require non-NULL components. Ordinary UNIQUE permits multiple NULL tuples. A NULL component of a composite foreign key skips the parent lookup under MATCH SIMPLE. ORDER BY defaults to NULLS LAST ascending and NULLS FIRST descending. Without ORDER BY the result order is unspecified. [SQL differential tests](../tests/postgres18.rs)
 
-**Reading.** Full primary-key equality can read one row directly. A non-NULL unique lookup resolves its owning primary key directly from the unified `Indexes` entry payload. A covering scan can satisfy projection, filtering and ordering from an index alone, while uncovered scans decode only columns referenced by predicates, joins or projections. Count rows toward LIMIT after the applicable filters, joins, grouping and sorting. [Read path and operation counts](reference/query-engine.md#read-path)
-
-**Writing.** Updates and deletes identify targets from the statement-start view and visit each target at most once. A same-value UPDATE counts its match. A primary-key move updates the row and every associated index entry. Foreign-key checks and index maintenance share the writer's transaction. [Write path](reference/query-engine.md#write-path)
+Updates and deletes visit each target in the statement-start view at most once. A same-value UPDATE counts its match. Moving a primary key also updates its index entries. [Read and write paths](reference/query-engine.md)
 
 ## 7. Resources, recovery and backup
 
-`DatabaseOptions` sets separate limits for native cache, statement working data and savepoint undo. The MMDB writer also bounds private mutation and dependency data. `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges. Measure process memory and peak file size separately. [Options and defaults](../src/storage/mod.rs)
+Plan for at least 1 GiB of memory per database. The default cache budget is 1 GiB and grows on demand. `DatabaseOptions` sets separate limits for native cache, statement working data and savepoint undo. The MMDB writer also bounds private mutation and dependency data. `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges. Measure process memory and peak file size separately. [Options and defaults](../src/storage/mod.rs)
 
-Use a cold backup to restore the native directory format at a fresh path. Use logical export/import to rebuild a fresh database from one committed snapshot. During migration, stop application writes before exporting and keep them stopped until the verified target takes over. [Backup publication, restore and logical stream format](reference/lifecycle.md)
-
-## 8. Implementation and acceptance
-
-M0 covers file and transaction lifecycle. M1 adds the first prepared SQL and cross-table write path. M2 adds the application query, constraint, savepoint and backup contracts. The [functional acceptance matrix](research/functional-completion.md#acceptance-matrix) maps each contract to its tests.
-
-| Boundary case | Required observation |
-|---|---|
-| Two writers claim an empty range, reserve a unique key, or check whether another worker is on duty | The committed history admits a serial ordering. A rejected writer makes no partial change. |
-| A child insert races a parent delete, or a unique index build finds duplicates | The committed state has no orphan rows or partially built index. |
-| DDL and DML roll back to nested or duplicate savepoints | Rows, indexes and catalog agree at the target. Repeated rollback works. A partial undo failure cannot commit. |
-| A cursor outlives a statement or a writer moves an indexed key | The reader keeps its snapshot. Each mutation target changes at most once and obsolete index entries disappear. |
-| A request times out, a commit faults or a reply is lost | Distinguish admission failure, confirmed rollback and uncertain commit. Compare external receipts with recovered state. |
-
-Verification compares indexed plans with a full scan in the same snapshot and shared SQL behavior with PostgreSQL 18 under C collation. Check sequences for total orders, multisets within ties, and multisets for unordered queries. Recovery tests reconcile external receipts with the catalog, rows and indexes after reopening. [Test guide](../tests/README.md) · [Recovery evidence](research/release-verification.md)
-
-mqlite targets databases with a memory budget of at least 1 GiB. Deployment-specific power-loss verification remains open.
+Use a cold backup to restore the native directory format at a fresh path. Use logical export/import to rebuild a fresh database from one committed snapshot. [Backup publication, restore and logical stream format](reference/lifecycle.md)

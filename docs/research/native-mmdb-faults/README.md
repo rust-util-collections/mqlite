@@ -9,12 +9,11 @@ The [test-only patch](mmdb-wal-test-hooks.patch) adds a one-shot native WAL erro
 
 At mqlite revision `1f8b286`, all previously confirmed rows survived. The eight-writer synchronization case in the recorded run returned unknown for all eight writers and recovered all eight complete transactions. The append-failure case returned four unknown and four known rejections, and no new transaction survived. Group membership can vary with scheduling; the reconciliation rules are invariant.
 
-To reproduce using a local checkout of the pinned MMDB Git repository:
+To rerun the historical probe, use the mqlite checkout that pins MMDB 6.0.5 and contains the matching probe lockfile. The runner also needs a local MMDB repository containing the revision above and the locked Cargo dependencies in the local cache.
 
 ```sh
-bash docs/research/native-mmdb-faults/run.sh /path/to/mmdb
+git worktree add --detach ../mqlite-wal-study ff4d2b77652050e27ed0173b5a41455ed0383aad
+bash ../mqlite-wal-study/docs/research/native-mmdb-faults/run.sh /path/to/mmdb
 ```
 
-The script archives native source into a new temporary directory and builds an independent probe with the recorded Rust dependency lock. No source in the MMDB checkout is modified. Keep the resulting scratch path and output with the development evidence. The test uses only its own temporary databases; it does not inject failures into the host device or other processes.
-
-These native I/O injections and process-recovery tests are stronger than a mock coordinator error, but they are not a physical power-loss or hardware write-cache test. The latter remains a separate target-device verification requirement.
+The runner patches a temporary archive of the native source and executes the probe against disposable databases. [Release evidence and limitations](../release-verification.md#recovery-and-consistency-evidence)

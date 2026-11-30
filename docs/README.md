@@ -1,8 +1,10 @@
 # Documentation map
 
-| Question | Start here |
+| Question | Where to look |
 |---|---|
-| What SQL, transactions and Rust APIs does mqlite support? | [System design](design.md) |
-| Where is each contract implemented and tested? | [Engineering reference](reference/README.md) · [Test guide](../tests/README.md) |
-| What has been verified? | [Verification and measured results](research/README.md) |
-| How are changes reviewed and maintained? | [Contributor guide](../AGENTS.md) · [Audit registry](audit.md) |
+| How do I use mqlite? | [Rust quick start](../README.md#use-from-rust) and [API reference](https://docs.rs/mqlite) |
+| What SQL, isolation and resource guarantees can an application rely on? | [System design](design.md) |
+| How do queries, storage, transactions and recovery work? | [Engineering reference](reference/README.md) |
+| How do I run checks or find the test for a contract? | [Test guide](../tests/README.md) |
+| What has been measured, and under which conditions? | [Research and verification records](research/README.md) |
+| How do I maintain the repository? | [Contributor guide and skills](../AGENTS.md), [Git scopes and validation](ai/workflows.md), [correctness review](ai/review.md) and [audit registry](audit.md) |
