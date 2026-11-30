@@ -274,7 +274,14 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
                         },
                     )
                 } else {
-                    (source.on.as_ref(), &[][..])
+                    // A fallible ON expression must be evaluated for every
+                    // candidate pair, so it cannot contribute index bounds that
+                    // skip a row before a runtime error (e.g. division by zero)
+                    // surfaces. Infallible predicates keep their indexed access.
+                    (
+                        source.on.as_ref().filter(|on| is_infallible_expr(on)),
+                        &[][..],
+                    )
                 };
                 access.push(access::choose(
                     &source.table,

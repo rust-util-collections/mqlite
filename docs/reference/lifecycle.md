@@ -28,7 +28,7 @@ Process termination leaves the operating system's cache intact. Device power-los
 
 ## Cold backup and restore
 
-`backup(destination)` uses `NoWait` and returns `InUse` while connections are active. To wait for them to drain, use `backup_with_wait(destination, wait)`. A drain timeout returns before native close and restores admission.
+`backup(destination)` uses `NoWait` and returns `InUse` while connections are active. To wait for them to drain, use `backup_with_wait(destination, wait)`. A drain timeout returns before native close and restores admission. Connections or transactions that remain live at the deadline, or whose final release completes only afterwards, cause `InUse`.
 
 ```mermaid
 flowchart TD

@@ -260,12 +260,22 @@ struct State {
     writers: BTreeMap<u64, Instant>,
     readers: BTreeMap<u64, Instant>,
     connections: BTreeMap<u64, Arc<ConnectionActivity>>,
+    drained_at: Option<Instant>,
     stats: DatabaseStats,
 }
 
 impl State {
     fn drained(&self) -> bool {
         self.stats.connections == 0 && self.readers.is_empty() && self.writers.is_empty()
+    }
+
+    /// Record when a release completed the drain under maintenance, so a
+    /// timeout cannot admit a drain that finished after its deadline even if
+    /// the waiter only reacquires the mutex afterwards.
+    fn note_drain(&mut self) {
+        if self.lifecycle == Lifecycle::Maintenance && self.drained() && self.drained_at.is_none() {
+            self.drained_at = Some(Instant::now());
+        }
     }
 }
 
@@ -301,6 +311,7 @@ impl Default for Shared {
 impl Shared {
     fn set_lifecycle(&self, state: &mut State, lifecycle: Lifecycle) {
         state.lifecycle = lifecycle;
+        state.drained_at = None;
         self.lifecycle.store(lifecycle as u8, Ordering::Release);
     }
 
@@ -351,11 +362,14 @@ impl ConnectionPermit {
 impl Drop for ConnectionRegistration {
     fn drop(&mut self) {
         let mut state = self.admission.0.state.lock().unwrap();
+        #[cfg(test)]
+        tests::connection_drop_gate();
         let local = self.activity.writer_stats.lock().unwrap();
         local.merge_into(&mut state.stats);
         drop(local);
         state.connections.remove(&self.ticket);
         state.stats.connections -= 1;
+        state.note_drain();
         self.admission.0.changed.notify_all();
     }
 }
@@ -481,6 +495,7 @@ impl Permit {
                 }
                 state.writers.remove(ticket);
                 state.stats.record_hold(hold, *ddl);
+                state.note_drain();
                 *finished = true;
                 *released = true;
                 admission.0.changed.notify_all();
@@ -524,6 +539,7 @@ impl Drop for Permit {
             Self::Read { admission, ticket } => {
                 let mut state = admission.0.state.lock().unwrap();
                 state.readers.remove(ticket);
+                state.note_drain();
                 admission.0.changed.notify_all();
             }
             Self::Write {
@@ -544,6 +560,7 @@ impl Drop for Permit {
                 if *started && !*finished {
                     state.stats.rolled_back_writes += 1;
                 }
+                state.note_drain();
                 admission.0.changed.notify_all();
             }
         }
@@ -789,6 +806,20 @@ impl Admission {
                 return Err(ready(&state).unwrap_err());
             }
             if state.drained() {
+                // The final release records when it completed the drain while
+                // the waiter is asleep. A drain that completed at or after the
+                // deadline must not be admitted just because the waiter only
+                // reacquires the mutex afterwards.
+                if let Some(end) = deadline
+                    && state.drained_at.is_some_and(|at| at >= end)
+                {
+                    self.0.set_lifecycle(&mut state, Lifecycle::Open);
+                    self.0.changed.notify_all();
+                    return Err(Error::new(
+                        ErrorKind::InUse,
+                        "database did not drain before maintenance deadline",
+                    ));
+                }
                 break;
             }
             if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -907,11 +938,24 @@ mod tests {
 
     thread_local! {
         static WRITER_START: Cell<Option<mpsc::Sender<Instant>>> = const { Cell::new(None) };
+        /// Holds the admission lock inside a connection release until the test
+        /// allows the release to complete.
+        static CONNECTION_DROP_GATE: std::cell::RefCell<
+            Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
     pub(super) fn notify_writer_start(start: Instant) {
         if let Some(sender) = WRITER_START.take() {
             sender.send(start).unwrap();
+        }
+    }
+
+    pub(super) fn connection_drop_gate() {
+        let gate = CONNECTION_DROP_GATE.with(|slot| slot.borrow_mut().take());
+        if let Some((locked, release)) = gate {
+            let _ = locked.send(());
+            let _ = release.recv();
         }
     }
 
@@ -955,6 +999,66 @@ mod tests {
         assert_eq!(stats.writer_rejected_waits.observations(), 1);
         assert_eq!(stats.writer_cancelled_waits.observations(), 1);
         assert!(stats.writer_wait >= timeout * 2);
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_deadline_rejects_a_drain_released_after_expiry()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::{BackupPublication, Database, DatabaseOptions};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create_new(&dir.path().join("source"), DatabaseOptions::default())?;
+        let connection = db.connect()?;
+        let target = dir.path().join("backup");
+        let timeout = Duration::from_millis(1_000);
+
+        let source = db.clone();
+        let backup_target = target.clone();
+        let waiter = thread::spawn(move || {
+            source.backup_with_wait(&backup_target, WriteWait::Timeout(timeout))
+        });
+
+        // Wait until maintenance owns admission before blocking the last release.
+        let wait_until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(db.connect(), Err(error) if error.kind() == ErrorKind::InUse) {
+                break;
+            }
+            assert!(Instant::now() < wait_until, "maintenance never started");
+            thread::yield_now();
+        }
+
+        // Hold the admission lock in the final release across the deadline so
+        // the waiter can only reacquire it after an over-deadline drain.
+        let (locked, lock_observed) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let releaser = thread::spawn(move || {
+            CONNECTION_DROP_GATE.with(|slot| {
+                assert!(slot.borrow_mut().replace((locked, released)).is_none());
+            });
+            drop(connection);
+        });
+        lock_observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        thread::sleep(timeout + Duration::from_millis(200));
+        release.send(()).unwrap();
+        releaser.join().unwrap();
+
+        // MQ-0146: the drain completed after the deadline, so maintenance must
+        // fail without closing the source or publishing the target.
+        let error = waiter.join().unwrap().unwrap_err();
+        assert_eq!(error.publication, BackupPublication::NotPublished);
+        assert!(error.source_available);
+        assert_eq!(error.operation_error().unwrap().kind(), ErrorKind::InUse);
+        assert!(!target.exists(), "rejected maintenance must not publish");
+
+        let mut connection = db.connect()?;
+        connection.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &[])?;
+        connection.execute("INSERT INTO t VALUES (1)", &[])?;
+        drop(connection);
+        db.backup(&dir.path().join("fresh"))?;
+        db.close()?;
         Ok(())
     }
 }

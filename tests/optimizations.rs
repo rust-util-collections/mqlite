@@ -801,6 +801,30 @@ fn review_regressions_error_observability_offset_batches_and_budgets() -> Result
         ErrorKind::DivisionByZero
     );
 
+    // MQ-0141: The same fallible ON clause must still raise after an index
+    // provides an equality bound on the join key; the bound may not prune the
+    // inner row before the division is evaluated.
+    conn.execute("CREATE INDEX jr_k_idx ON jr (k)", &[])?;
+    let error = collect_rows(
+        &mut conn,
+        "SELECT jl.id FROM jl JOIN jr ON 1 / jr.d > 0 AND jl.k = jr.k",
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DivisionByZero);
+    assert_eq!(error.sqlstate(), Some("22012"));
+    // An infallible ON predicate keeps its indexed join access.
+    let plan = conn
+        .query_optional("EXPLAIN SELECT jl.id FROM jl JOIN jr ON jl.k = jr.k", &[])?
+        .unwrap();
+    match plan.get(0) {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("IndexScan(jr.jr_k_idx)"),
+            "expected indexed join access, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+
     // MQ-0002: OFFSET crossing a 32-row batch boundary must recompute remaining
     // so key 34's division-by-zero is never touched by LIMIT 1 OFFSET 32.
     conn.execute(

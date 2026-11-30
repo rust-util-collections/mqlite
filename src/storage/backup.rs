@@ -102,6 +102,7 @@ pub(super) enum BackupTestPhase {
     AfterFirstCopyChunk,
     BeforeRename,
     AfterRenameBeforeParentSync,
+    BeforeDirectoryPublish,
 }
 
 #[cfg(test)]
@@ -220,16 +221,25 @@ pub(crate) fn publish_logical_target(source: &Path, target: &Path) -> Result<()>
     sync_dir(parent(target)).map_err(|error| Error::caused_by(ErrorKind::CommitUnknown, error))
 }
 
-#[cfg(target_os = "linux")]
+/// Publish a fully staged directory without replacing an existing target.
+///
+/// Linux `renameat2(RENAME_NOREPLACE)` and Darwin `renameatx_np(RENAME_EXCL)`
+/// combine the existence check and rename in one atomic operation, so a target
+/// that appears after the caller's earlier check cannot be replaced.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn publish_directory(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(test)]
+    backup_test_phase(BackupTestPhase::BeforeDirectoryPublish)?;
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE)
         .map_err(|e| Error::io(std::io::Error::from(e)))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn publish_directory(source: &Path, target: &Path) -> Result<()> {
     check_new_path(target)?;
+    #[cfg(test)]
+    backup_test_phase(BackupTestPhase::BeforeDirectoryPublish)?;
     fs::rename(source, target).map_err(Error::io)
 }
 

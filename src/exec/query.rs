@@ -67,6 +67,10 @@ impl QueryStream {
         stats: &mut StatementStats,
         output: &mut Vec<Value>,
     ) -> Result<bool> {
+        // The caller still holds the previously projected row here. Release it
+        // before any input pull so its payload is gone before the next decoded
+        // row is charged.
+        output.clear();
         if self.limit.is_some_and(|limit| self.produced >= limit) {
             return Ok(false);
         }
@@ -84,6 +88,10 @@ impl QueryStream {
         let params_bytes = row_size(&self.params)?;
         with_params(&self.params, |params| {
             loop {
+                debug_assert!(
+                    output.is_empty(),
+                    "the previous projected row must be released before the next input pull"
+                );
                 // Recompute remaining before every pull so consuming OFFSET across
                 // a batch boundary never over-requests keys on subsequent refills.
                 let remaining = self
@@ -106,7 +114,6 @@ impl QueryStream {
                     self.offset -= 1;
                     continue;
                 }
-                output.clear();
                 let base_live = row_size(row)?.saturating_add(params_bytes);
                 budget(base_live, cap)?;
                 let mut output_bytes = 0usize;
@@ -180,6 +187,9 @@ impl StreamAggCursor {
         stats: &mut StatementStats,
         output: &mut Vec<Value>,
     ) -> Result<bool> {
+        // Release the previous projected row before any input pull or boundary
+        // handling; the caller cannot observe it once it re-enters the cursor.
+        output.clear();
         if self.exhausted || self.limit.is_some_and(|limit| self.produced >= limit) {
             self.exhausted = true;
             return Ok(false);
@@ -210,6 +220,10 @@ impl StreamAggCursor {
                     self.pending_key = Some(bkey);
                     self.pending_group = Some(next_group);
                 }
+                debug_assert!(
+                    output.is_empty(),
+                    "the previous projected row must be released before the next input pull"
+                );
                 match self.input.next(
                     statement,
                     access,
@@ -270,7 +284,6 @@ impl StreamAggCursor {
                             self.offset -= 1;
                             continue;
                         }
-                        output.clear();
                         for expression in &statement.projection {
                             output.push(expression.eval(&fkey, params, &fgroup.totals)?);
                         }
@@ -280,6 +293,10 @@ impl StreamAggCursor {
                     }
                     None => {
                         self.exhausted = true;
+                        debug_assert!(
+                            self.input.row.is_empty(),
+                            "the decoded input row must be released before final-group projection"
+                        );
                         let Some((fkey, fgroup)) =
                             self.pending_key.take().zip(self.pending_group.take())
                         else {
@@ -294,7 +311,6 @@ impl StreamAggCursor {
                             self.offset -= 1;
                             return Ok(false);
                         }
-                        output.clear();
                         for expression in &statement.projection {
                             output.push(expression.eval(&fkey, params, &fgroup.totals)?);
                         }
@@ -492,8 +508,11 @@ impl JoinLevel {
     fn hash_bytes(&self) -> usize {
         match self {
             Self::Hash {
-                table: Some(build), ..
-            } => build.bytes,
+                table, probe_key, ..
+            } => table
+                .as_ref()
+                .map_or(0, |build| build.bytes)
+                .saturating_add(probe_key.as_ref().map_or(0, join_key_size)),
             _ => 0,
         }
     }
@@ -598,6 +617,10 @@ impl InputRows {
             }
             self.done = true;
             self.single = None;
+            // Exhaustion releases the last decoded row. A streaming group has
+            // already consumed its boundary row before the pull that returns
+            // None, so the final projection cannot still need this buffer.
+            self.row.clear();
             return Ok(None);
         }
         if !self.started {
@@ -993,11 +1016,30 @@ fn top_n(
     let cap = txn.statement_limit();
     let mut order_buf: Vec<Value> = Vec::with_capacity(select.order.len());
     let mut computed_buf: smallvec::SmallVec<[(usize, Value); 4]> = smallvec::SmallVec::new();
-    while let Some((values, hash_bytes)) =
-        input.next_with_hash_bytes(select, access, source_masks, hash_joins, txn, params, stats)?
-    {
-        let working = row_size(values)?;
+    loop {
+        // Release the previous candidate's sort keys and computed projections
+        // before pulling the next input row. A discarded candidate may carry
+        // wide scratch payloads that would otherwise stay live across the next
+        // decode and the final heap conversion.
         order_buf.clear();
+        computed_buf.clear();
+        debug_assert!(
+            order_buf.is_empty() && computed_buf.is_empty(),
+            "sort and projection scratch must be released before the next input pull"
+        );
+        let Some((values, hash_bytes)) = input.next_with_hash_bytes(
+            select,
+            access,
+            source_masks,
+            hash_joins,
+            txn,
+            params,
+            stats,
+        )?
+        else {
+            break;
+        };
+        let working = row_size(values)?;
         let mut order_bytes = 0usize;
         for term in &select.order {
             let v = term.expr.eval(values, params, &[])?;
@@ -1006,7 +1048,6 @@ fn top_n(
                 .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
             order_buf.push(v);
         }
-        computed_buf.clear();
         let mut proj_bytes = 0usize;
         for (idx, expr) in select.projection.iter().enumerate() {
             let elem_size = match &expr.kind {
@@ -1062,6 +1103,9 @@ fn top_n(
             worst.ordinal = cur_ordinal;
             worst.payload = stored;
             retained += stored;
+            // The evicted row's sort keys now live in the scratch buffer; drop
+            // them immediately instead of holding them until the next pull.
+            order_buf.clear();
         } else {
             if heap.len() == heap.capacity() {
                 // Reserve geometrically, bounded by the actual inputs, K and free bytes.
@@ -1104,6 +1148,10 @@ fn top_n(
         }
     }
     drop(input);
+    debug_assert!(
+        order_buf.is_empty() && computed_buf.is_empty(),
+        "sort and projection scratch must be released before final heap conversion"
+    );
     // The sorted heap and the vector of result-row headers can coexist
     // while ownership of the projected values is transferred.
     budget(
@@ -1336,12 +1384,21 @@ pub(super) fn materialize(
                 emit_group(
                     prev_key,
                     prev_group,
-                    next_bytes.saturating_add(hash_bytes),
+                    // The decoded boundary row stays live until the next input
+                    // pull, so it coexists with the emitted projection, the next
+                    // group state and any join state.
+                    row_bytes
+                        .saturating_add(next_bytes)
+                        .saturating_add(hash_bytes),
                     &mut used,
                     &mut rows,
                 )?;
             }
         }
+        debug_assert!(
+            input.row.is_empty(),
+            "exhaustion must release the decoded row before final-group projection"
+        );
         drop(input);
         if let (Some(last_key), Some(last_group)) = (current_key.take(), current_group.take()) {
             emit_group(last_key, last_group, 0, &mut used, &mut rows)?;
@@ -1349,41 +1406,91 @@ pub(super) fn materialize(
     } else if grouped {
         let mut groups: HashMap<Vec<Value>, Group, FastBuildHasher> = HashMap::default();
         let mut key_buf: Vec<Value> = Vec::with_capacity(select.group.len());
-        while let Some(row) = input.next(
-            select,
-            access,
-            source_masks,
-            hash_joins,
-            txn,
-            params,
-            stats,
-            None,
-        )? {
-            key_buf.clear();
+        loop {
+            debug_assert!(
+                key_buf.is_empty(),
+                "temporary group key must be released before the next input pull"
+            );
+            let Some((row, hash_bytes)) = input.next_with_hash_bytes(
+                select,
+                access,
+                source_masks,
+                hash_joins,
+                txn,
+                params,
+                stats,
+            )?
+            else {
+                break;
+            };
             for expr in &select.group {
                 key_buf.push(expr.eval(row, params, &[])?);
             }
+            let row_bytes = row_size(row)?;
+            let key_bytes = row_size(&key_buf)?;
             if let Some(group) = groups.get_mut(key_buf.as_slice()) {
+                let totals_before = row_size(&group.totals)?;
                 group.add(select, row, params)?;
+                let totals_after = row_size(&group.totals)?;
+                used = used
+                    .saturating_sub(totals_before)
+                    .saturating_add(totals_after);
+                // The temporary lookup key coexists with its charged owned copy,
+                // and the input row plus join state stay live for this iteration.
+                budget(
+                    used.saturating_add(row_bytes)
+                        .saturating_add(key_bytes)
+                        .saturating_add(hash_bytes),
+                    cap,
+                )?;
+                // The retained group owns its key. Release the temporary values
+                // before the next input pull or the final output projection so
+                // they cannot outlive their accounting window.
+                key_buf.clear();
                 continue;
             }
             let mut group = Group::new(select);
-            used = used.saturating_add(group_cost(&key_buf, &group)?);
             group.add(select, row, params)?;
+            let group_bytes = group_cost(&key_buf, &group)?;
             let owned_key = std::mem::replace(&mut key_buf, Vec::with_capacity(select.group.len()));
             groups.insert(owned_key, group);
-            budget(used.saturating_add(input.total_hash_bytes()), cap)?;
+            used = used.saturating_add(group_bytes);
+            // The owned key and group state are charged through `group_bytes`;
+            // the input row and retained join hashes remain live until the next
+            // pull replaces the row.
+            budget(
+                used.saturating_add(row_bytes).saturating_add(hash_bytes),
+                cap,
+            )?;
         }
         drop(input);
+        debug_assert!(
+            key_buf.is_empty(),
+            "temporary group key must be released before output projection"
+        );
         for (key, group) in groups {
+            let group_bytes = group_cost(&key, &group)?;
+            let remaining = used.saturating_sub(group_bytes);
             if let Some(having) = &select.having
                 && having.eval_truth(&key, params, &group.totals)? != Some(true)
             {
+                // The skipped group's key and state are dropped here. Retire
+                // their charge so later projections are not overcounted.
+                used = remaining;
                 continue;
             }
             let row = output_row(select, &key, params, &group.totals, sort)?;
-            used = used.saturating_add(output_size(&row)?);
-            budget(used, cap)?;
+            let row_bytes = output_size(&row)?;
+            // The projected group still owns its key and state while the row is
+            // built; the remaining groups and buffered output stay charged.
+            // Once this iteration drops the group, only its output remains.
+            budget(
+                remaining
+                    .saturating_add(group_bytes)
+                    .saturating_add(row_bytes),
+                cap,
+            )?;
+            used = remaining.saturating_add(row_bytes);
             rows.push(row);
         }
     } else {
@@ -1397,9 +1504,18 @@ pub(super) fn materialize(
             stats,
             None,
         )? {
+            // The decoded input row stays live while the projection and sort
+            // keys are built beside earlier buffered output and join state.
+            let row_bytes = row_size(row)?;
             let row = output_row(select, row, params, &[], sort)?;
-            used = used.saturating_add(output_size(&row)?);
-            budget(used.saturating_add(input.total_hash_bytes()), cap)?;
+            let output_bytes = output_size(&row)?;
+            budget(
+                used.saturating_add(row_bytes)
+                    .saturating_add(output_bytes)
+                    .saturating_add(input.total_hash_bytes()),
+                cap,
+            )?;
+            used = used.saturating_add(output_bytes);
             rows.push(row);
         }
     }

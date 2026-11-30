@@ -21,7 +21,13 @@ pub(crate) use mmdb_store::{
 pub struct DatabaseOptions {
     /// Total cache budget in bytes, partitioned across native block caches,
     /// write buffers, logical read and catalog caches, and conflict history.
-    /// Defaults to 1 GiB and grows on demand. Process RSS also includes working memory.
+    /// Defaults to 1 GiB. Any positive value is accepted, but individual
+    /// partitions have floors: each native block-cache tier keeps at least
+    /// 512 KiB, the write buffer and conflict history keep at least 1 MiB,
+    /// and the catalog budget keeps at least 64 KiB. The logical read cache
+    /// also accounts for at least 8 KiB of fixed metadata, so
+    /// `Database::storage_stats().logical_cache_bytes` never reports less.
+    /// Process RSS also includes working memory.
     pub cache_size: usize,
     /// Run logical catalog, row, index and constraint verification via
     /// `Database::check_integrity` while opening an existing database.

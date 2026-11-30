@@ -329,19 +329,26 @@ impl CatalogCache {
             return;
         }
         let mut extra = slice_overhead;
+        let mut retained = Vec::with_capacity(tables.len());
         for table in tables {
-            if !guard.by_id.contains_key(&table.id) {
+            if let Some(cached) = guard.by_id.get(&table.id) {
+                // A named lookup already retains and charges this descriptor.
+                // Reuse its identity so enumeration cannot retain a second,
+                // uncharged copy of the same catalog object.
+                retained.push(cached.clone());
+            } else {
                 extra = extra.saturating_add(descriptor_charge(table));
+                retained.push(table.clone());
             }
         }
         if guard.bytes.saturating_add(extra) > self.limit {
             return;
         }
-        for table in tables {
+        for table in &retained {
             guard.by_id.entry(table.id).or_insert_with(|| table.clone());
         }
         guard.bytes = guard.bytes.saturating_add(extra);
-        guard.all_tables = Some((Arc::from(tables), raw_bytes));
+        guard.all_tables = Some((Arc::from(retained), raw_bytes));
         self.charged.store(guard.bytes as u64, Ordering::Release);
     }
 
@@ -353,9 +360,15 @@ impl CatalogCache {
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
-        if guard.by_id.contains_key(&table.id) {
-            if !guard.by_name.contains_key(table.name.as_str()) {
-                guard.by_name.insert(table.name.as_str().into(), table);
+        if let Some(cached) = guard.by_id.get(&table.id).cloned() {
+            // Enumeration or a concurrent lookup may have retained and charged
+            // this descriptor while the named lookup decoded its own copy.
+            // Reuse the retained identity so the name mapping cannot keep a
+            // second, uncharged descriptor alive. The caller verified the
+            // mapping name against the decoded copy; alias only when the
+            // retained descriptor agrees with it.
+            if cached.name == table.name && !guard.by_name.contains_key(table.name.as_str()) {
+                guard.by_name.insert(table.name.as_str().into(), cached);
             }
             return;
         }

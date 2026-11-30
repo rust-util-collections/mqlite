@@ -319,6 +319,49 @@ fn backup_publication_race_and_parent_sync_failure_preserve_complete_copies()
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn backup_publication_preserves_a_directory_created_just_before_rename()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::backup::{BackupTestPhase, on_backup_phase};
+    use crate::{BackupPublication, Database, DatabaseOptions, Error, ErrorKind};
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let db = Database::create_new(&dir.path().join("source"), DatabaseOptions::default())?;
+    let mut connection = db.connect()?;
+    connection.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", &[])?;
+    connection.execute("INSERT INTO t VALUES (1)", &[])?;
+    drop(connection);
+
+    let target = dir.path().join("target");
+    let competing = target.clone();
+    // MQ-0144: create the competitor after the initial destination check but
+    // before the final publication syscall. A check-then-rename fallback would
+    // replace this empty directory and report a successful publication.
+    on_backup_phase(BackupTestPhase::BeforeDirectoryPublish, move || {
+        fs::create_dir(&competing).map_err(Error::io)
+    });
+    let error = db.backup(&target).unwrap_err();
+    assert_eq!(error.publication, BackupPublication::NotPublished);
+    assert!(error.source_available);
+    assert_eq!(
+        error.operation_error().unwrap().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(target.is_dir(), "competing directory must survive");
+    assert_eq!(fs::read_dir(&target)?.count(), 0);
+
+    // The source reopened and still accepts writes after the rejected publication.
+    let mut connection = db.connect()?;
+    connection.execute("INSERT INTO t VALUES (2)", &[])?;
+    drop(connection);
+    assert_eq!(db.check_integrity()?.rows, 2);
+    db.backup(&dir.path().join("fresh"))?;
+    db.close()?;
+    Ok(())
+}
+
 #[test]
 fn foreign_mmdb_directory_with_wal_is_rejected_without_mutating_files() -> crate::Result<()> {
     use crate::{Database, DatabaseOptions, ErrorKind};

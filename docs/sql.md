@@ -92,11 +92,11 @@ CREATE TABLE task (
 ```
 
 ```text
-CREATE [UNIQUE] INDEX [IF NOT EXISTS] index_name
+CREATE [UNIQUE] INDEX [IF NOT EXISTS] [index_name]
     ON table_name [USING btree] (column [ASC] [NULLS LAST], ...)
 ```
 
-Index columns use ascending order with NULLs last. Queries can scan an index in either direction. A unique index also enforces uniqueness on its indexed columns. With unconditional creation you can omit the index name and let mqlite generate one. Tables and indexes share a namespace. With `IF NOT EXISTS`, an existing name skips creation without checking that the existing definition matches. For an index, the named table and columns must still exist.
+Index columns use ascending order with NULLs last. Queries can scan an index in either direction. A unique index also enforces uniqueness on its indexed columns. With unconditional creation you can omit the index name and let mqlite generate one; `IF NOT EXISTS` requires a name. Tables and indexes share a namespace. With `IF NOT EXISTS`, an existing name skips creation without checking that the existing definition matches. For an index, the named table and columns must still exist.
 
 ```sql
 CREATE INDEX IF NOT EXISTS task_by_status ON task (project_id, done);

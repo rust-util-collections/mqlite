@@ -2,6 +2,38 @@
 
 use mqlite::{Database, ErrorKind, Mode, Result, ValueRef};
 
+/// Assert that a statement is rejected by the statement memory budget. A build
+/// without the accounting under test returns a row; report it instead of
+/// unwrapping the missing error. Streaming plans can surface the rejection on
+/// the first pull rather than while opening the cursor.
+fn expect_resource_limit(
+    connection: &mut mqlite::Connection,
+    sql: &str,
+    context: &str,
+) -> Result<()> {
+    let mut rows = match connection.query(sql, &[]) {
+        Ok(rows) => rows,
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{context}");
+            assert_eq!(error.sqlstate(), Some("54000"), "{context}");
+            return Ok(());
+        }
+    };
+    match rows.next() {
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{context}");
+            assert_eq!(error.sqlstate(), Some("54000"), "{context}");
+            Ok(())
+        }
+        Ok(returned) => {
+            panic!(
+                "{context}: expected ResourceLimit, query returned {:?}",
+                returned.map(|row| row.to_owned())
+            );
+        }
+    }
+}
+
 #[test]
 fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -160,6 +192,246 @@ fn grouped_output_keeps_key_and_totals_under_a_small_budget() -> Result<()> {
     // An aggregate argument that needs the base row cannot use this covering index.
     let row = c.query_optional("SELECT COUNT(note) FROM t", &[])?.unwrap();
     assert_eq!(row.get(0), Some(ValueRef::BigInt(64)));
+    Ok(())
+}
+
+#[test]
+fn hash_aggregation_charges_live_input_rows_and_temporary_group_keys() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let payload = "w".repeat(4_096);
+    let query = "SELECT k || '', k || '' FROM t GROUP BY k || ''";
+    // The count-only projection keeps the output row small, so the tight caps
+    // below observe the aggregation accounting instead of the output charge.
+    let count_query = "SELECT COUNT(*) FROM t GROUP BY k || ''";
+    {
+        let db = Database::create_new(&path, mqlite::DatabaseOptions::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute(
+            "INSERT INTO t VALUES (1, $1), (2, $1)",
+            &[ValueRef::Text(&payload)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    // MQ-0142: the input row, the temporary grouping key and the retained group
+    // state are concurrently live. At 6 KiB the expression-keyed hash aggregate
+    // must reject the row instead of admitting roughly 12 KiB. The small count
+    // projection also rejects here; a baseline that only charges the temporary
+    // key on the new-group path returns `BigInt(2)`.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 6 * 1024;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    let error = c.query(query, &[]).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    expect_resource_limit(&mut c, count_query, "count aggregate at 6 KiB")?;
+    // A single qualifying row isolates the new-group charge: the two-row
+    // fixture would reject its second row through the existing-group check even
+    // if the first group were admitted without its decoded row.
+    expect_resource_limit(
+        &mut c,
+        "SELECT COUNT(*) FROM t WHERE id < 2 GROUP BY k || ''",
+        "new-group row charge at 6 KiB",
+    )?;
+    drop(c);
+    db.close()?;
+
+    // The new-group peak (~8 KiB: retained key and state plus the decoded row)
+    // fits here, but the repeated-key peak (~12 KiB: the same state plus the
+    // temporary lookup key beside the decoded row) does not, so the rejection
+    // isolates the existing-group charge.
+    let mut between = mqlite::DatabaseOptions::default();
+    between.statement_memory_limit = 10 * 1024;
+    let db = Database::open(&path, between)?;
+    let mut c = db.connect()?;
+    expect_resource_limit(&mut c, count_query, "existing-group charge at 10 KiB")?;
+    drop(c);
+    db.close()?;
+
+    // The shared key is a single retained group. Releasing the temporary lookup
+    // key before projecting leaves room for the two owned output copies.
+    let mut moderate = mqlite::DatabaseOptions::default();
+    moderate.statement_memory_limit = 14 * 1024;
+    let db = Database::open(&path, moderate)?;
+    let mut c = db.connect()?;
+    let mut rows = c.query(query, &[])?;
+    let row = rows.next()?.unwrap();
+    assert_eq!(row.get(0), Some(ValueRef::Text(&payload)));
+    assert_eq!(row.get(1), Some(ValueRef::Text(&payload)));
+    assert!(rows.next()?.is_none());
+    drop(rows);
+    // The existing-group charge still fits at the repeated-key peak, and the
+    // small count projection returns the aggregated row.
+    assert_eq!(
+        c.query_optional(count_query, &[])?.unwrap().get(0),
+        Some(ValueRef::BigInt(2))
+    );
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 64 * 1024;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let row = c.query_optional(query, &[])?.unwrap();
+    assert_eq!(row.get(0), Some(ValueRef::Text(&payload)));
+    assert_eq!(row.get(1), Some(ValueRef::Text(&payload)));
+    assert_eq!(
+        c.query_optional(count_query, &[])?.unwrap().get(0),
+        Some(ValueRef::BigInt(2))
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn hash_aggregation_retires_projected_group_charges() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let left = "a".repeat(3 * 1024);
+    let right = "b".repeat(3 * 1024);
+    {
+        let db = Database::create_new(&path, mqlite::DatabaseOptions::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute(
+            "INSERT INTO t VALUES (1, $1), (2, $2)",
+            &[ValueRef::Text(&left), ValueRef::Text(&right)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    let query = "SELECT k || '' FROM t GROUP BY k || ''";
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 10 * 1024;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let explain = format!("EXPLAIN {query}");
+    let plan = c.query_optional(explain.as_str(), &[])?.unwrap();
+    match plan.get(0) {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("Aggregate") && !text.contains("StreamAggregate"),
+            "expected a hash aggregate, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    // MQ-0150: both 3 KiB groups fit beside the buffered output once the
+    // first group's key and state are retired as it is dropped. Charging every
+    // group until the end of the projection loop rejects the second group even
+    // though its predecessor is gone.
+    let mut rows = c.query(query, &[])?;
+    let mut keys = Vec::new();
+    while let Some(row) = rows.next()? {
+        match row.get(0) {
+            Some(ValueRef::Text(text)) => keys.push(text.to_owned()),
+            other => panic!("unexpected group key: {other:?}"),
+        }
+    }
+    keys.sort_unstable();
+    assert_eq!(keys, vec![left, right]);
+    drop(rows);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn hash_join_charges_the_retained_probe_key_through_projection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let key = "j".repeat(4 * 1024);
+    {
+        let db = Database::create_new(&path, mqlite::DatabaseOptions::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE l (id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute("CREATE TABLE r (id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute("INSERT INTO l VALUES (1, $1)", &[ValueRef::Text(&key)])?;
+        c.execute("INSERT INTO r VALUES (1, $1)", &[ValueRef::Text(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    let query = "SELECT l.k, l.k FROM l JOIN r ON l.k = r.k";
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 26 * 1024;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    let explain = format!("EXPLAIN {query}");
+    let plan = c.query_optional(explain.as_str(), &[])?.unwrap();
+    match plan.get(0) {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("HashJoin"),
+            "expected a hash join, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    // MQ-0151: the probe key is retained while the matched row is projected.
+    // At 26 KiB the joined row, hash table, probe key and two copied 4 KiB
+    // projection values exceed the budget, so the row must be rejected.
+    expect_resource_limit(&mut c, query, "join probe key at 26 KiB")?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 32 * 1024;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let mut rows = c.query(query, &[])?;
+    let row = rows.next()?.unwrap().to_owned();
+    assert_eq!(row.get(0), Some(ValueRef::Text(&key)));
+    assert_eq!(row.get(1), Some(ValueRef::Text(&key)));
+    assert!(rows.next()?.is_none());
+    drop(rows);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn full_sort_charges_the_decoded_input_row_beside_buffered_output() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let payload = "s".repeat(4_096);
+    {
+        let db = Database::create_new(&path, mqlite::DatabaseOptions::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute("INSERT INTO t VALUES (1, $1)", &[ValueRef::Text(&payload)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    // MQ-0145: the decoded input row coexists with the buffered output row and
+    // its sort key. At 6 KiB the full sort must reject the row.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 6 * 1024;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    let error = c
+        .query("SELECT k FROM t ORDER BY id + 0", &[])
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 64 * 1024;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let row = c
+        .query_optional("SELECT k FROM t ORDER BY id + 0", &[])?
+        .unwrap();
+    assert_eq!(row.get(0), Some(ValueRef::Text(&payload)));
+    drop(c);
+    db.close()?;
     Ok(())
 }
 
@@ -469,5 +741,210 @@ fn top_n_evictions_do_not_leak_spare_capacity_into_retained_budget() -> Result<(
         Some(ValueRef::Text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'b"))
     );
     assert_eq!(row.get(1), Some(ValueRef::Integer(300)));
+    Ok(())
+}
+
+#[test]
+fn streaming_group_sort_charges_the_live_boundary_row() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let wide_key = "a".repeat(3 * 1024);
+    let wide_value = "v".repeat(6 * 1024);
+    {
+        let db = Database::create_new(&path, mqlite::DatabaseOptions::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT)", &[])?;
+        c.execute(
+            "INSERT INTO t VALUES ($1, NULL), ('b', $2)",
+            &[ValueRef::Text(&wide_key), ValueRef::Text(&wide_value)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    let query = "SELECT k, k, COUNT(v) FROM t GROUP BY k ORDER BY COUNT(v)";
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 10 * 1024;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    let explain = format!("EXPLAIN {query}");
+    let plan = c.query_optional(explain.as_str(), &[])?.unwrap();
+    match plan.get(0) {
+        Some(ValueRef::Text(text)) => {
+            assert!(
+                text.contains("StreamAggregate"),
+                "expected streaming aggregation, got: {text}"
+            );
+            assert!(
+                text.contains("Sort"),
+                "expected a post-aggregate sort, got: {text}"
+            );
+        }
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    // MQ-0147: emitting the first group projects both copies of its 3 KiB key
+    // while the decoded boundary row (holding the second row's 6 KiB value),
+    // the next group state and any join hashes stay live. Charging the next
+    // group and hashes alone admits the query.
+    expect_resource_limit(&mut c, query, "streaming group emit at 10 KiB")?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 32 * 1024;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let mut rows = c.query(query, &[])?;
+    let first = rows.next()?.unwrap().to_owned();
+    assert_eq!(first.get(0), Some(ValueRef::Text(&wide_key)));
+    assert_eq!(first.get(1), Some(ValueRef::Text(&wide_key)));
+    assert_eq!(first.get(2), Some(ValueRef::BigInt(0)));
+    let second = rows.next()?.unwrap().to_owned();
+    assert_eq!(second.get(0), Some(ValueRef::Text("b")));
+    assert_eq!(second.get(1), Some(ValueRef::Text("b")));
+    assert_eq!(second.get(2), Some(ValueRef::BigInt(1)));
+    assert!(rows.next()?.is_none());
+    drop(rows);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn top_n_releases_discarded_scratch_and_preserves_ranking() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 64 * 1024;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+    let wide = |letter: char| letter.to_string().repeat(1024);
+    let insert = c.prepare("INSERT INTO t VALUES ($1, $2)")?;
+    c.with_transaction(mqlite::Mode::ReadWrite, |tx| {
+        for (index, letter) in ['d', 'e', 'f', 'c', 'b', 'b', 'z'].into_iter().enumerate() {
+            tx.execute(
+                &insert,
+                &[
+                    ValueRef::Integer(index as i32 + 1),
+                    ValueRef::Text(&wide(letter)),
+                ],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    // MQ-0148: the bounded heap discards `f` and `z`, replaces with `c`, `b`
+    // and `b`, and ranks the duplicate `b` keys in input order. Every candidate
+    // builds a wide computed sort key and wide computed projection in scratch,
+    // which must be released before the next pull and the final heap conversion.
+    let mut rows = c.query("SELECT id, k || '' FROM t ORDER BY k || '' LIMIT 2", &[])?;
+    let first = rows.next()?.unwrap().to_owned();
+    assert_eq!(first.get(0), Some(ValueRef::Integer(5)));
+    assert_eq!(first.get(1), Some(ValueRef::Text(&wide('b'))));
+    let second = rows.next()?.unwrap().to_owned();
+    assert_eq!(second.get(0), Some(ValueRef::Integer(6)));
+    assert_eq!(second.get(1), Some(ValueRef::Text(&wide('b'))));
+    assert!(rows.next()?.is_none());
+    drop(rows);
+
+    // The error row is discarded by the ranking, but its projection is still
+    // evaluated before the heap decision.
+    let error = c
+        .query("SELECT 1 / (id - 3) FROM t ORDER BY k || '' LIMIT 1", &[])
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), ErrorKind::DivisionByZero);
+    assert_eq!(error.sqlstate(), Some("22012"));
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn streaming_group_releases_rows_across_calls_and_at_eof() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let wide_value = "w".repeat(6 * 1024);
+    {
+        let db = Database::create_new(&path, mqlite::DatabaseOptions::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t (k TEXT PRIMARY KEY, id INTEGER, v TEXT)",
+            &[],
+        )?;
+        c.execute(
+            "INSERT INTO t VALUES ('a', 1, 'x'), ('b', 2, $1)",
+            &[ValueRef::Text(&wide_value)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 32 * 1024;
+    let plan = {
+        let db = Database::open(&path, options.clone())?;
+        let mut c = db.connect()?;
+        let plan = c
+            .query_optional("EXPLAIN SELECT k, COUNT(v) FROM t GROUP BY k", &[])?
+            .unwrap();
+        let plan = match plan.get(0) {
+            Some(ValueRef::Text(text)) => text.to_owned(),
+            other => panic!("unexpected EXPLAIN value: {other:?}"),
+        };
+        drop(c);
+        db.close()?;
+        plan
+    };
+    assert!(
+        plan.contains("StreamAggregate") && !plan.contains("Sort"),
+        "expected an ordered streaming aggregate, got: {plan}"
+    );
+
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    // MQ-0149: each call releases the previously projected row before pulling,
+    // and the boundary row of the final group is consumed before the pull that
+    // clears the decoded row at EOF.
+    let mut rows = c.query("SELECT k, COUNT(v) FROM t GROUP BY k", &[])?;
+    let first = rows.next()?.unwrap().to_owned();
+    assert_eq!(first.get(0), Some(ValueRef::Text("a")));
+    assert_eq!(first.get(1), Some(ValueRef::BigInt(1)));
+    let second = rows.next()?.unwrap().to_owned();
+    assert_eq!(second.get(0), Some(ValueRef::Text("b")));
+    assert_eq!(second.get(1), Some(ValueRef::BigInt(1)));
+    assert!(rows.next()?.is_none());
+    drop(rows);
+
+    // LIMIT stops the streaming cursor before the next group is consumed.
+    let mut limited = c.query("SELECT k, COUNT(v) FROM t GROUP BY k LIMIT 1", &[])?;
+    let row = limited.next()?.unwrap().to_owned();
+    assert_eq!(row.get(0), Some(ValueRef::Text("a")));
+    assert!(limited.next()?.is_none());
+    drop(limited);
+
+    // The ungrouped projection stream releases its previous row across
+    // consecutive calls the same way.
+    let mut streamed = c.query("SELECT k, v FROM t", &[])?;
+    let first = streamed.next()?.unwrap().to_owned();
+    assert_eq!(first.get(0), Some(ValueRef::Text("a")));
+    assert_eq!(first.get(1), Some(ValueRef::Text("x")));
+    let second = streamed.next()?.unwrap().to_owned();
+    assert_eq!(second.get(0), Some(ValueRef::Text("b")));
+    assert_eq!(second.get(1), Some(ValueRef::Text(&wide_value)));
+    assert!(streamed.next()?.is_none());
+    drop(streamed);
+
+    // A late aggregate-argument error surfaces on the second call, after the
+    // first group was delivered.
+    let mut failing = c.query("SELECT k, COUNT(id / (id - 2)) FROM t GROUP BY k", &[])?;
+    let row = failing.next()?.unwrap().to_owned();
+    assert_eq!(row.get(0), Some(ValueRef::Text("a")));
+    let error = failing.next().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DivisionByZero);
+    assert_eq!(error.sqlstate(), Some("22012"));
+    drop(failing);
+    drop(c);
+    db.close()?;
     Ok(())
 }

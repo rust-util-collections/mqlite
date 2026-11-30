@@ -33,6 +33,37 @@ fn storage_gauges_are_available_throughout_open_lifetime() -> mqlite::Result<()>
 }
 
 #[test]
+fn cache_size_accepts_one_byte_and_reports_the_documented_logical_floor() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut options = mqlite::DatabaseOptions::default();
+    options.cache_size = 1;
+    let db = Database::create_new(&path, options.clone())?;
+    // ReadCache::new always accounts for (512 + 256 + 256) * 8 bytes of
+    // fixed point/range/epoch metadata even when the budget is one byte.
+    assert_eq!(db.storage_stats()?.logical_cache_bytes, 8 * 1024);
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", &[])?;
+    c.execute("INSERT INTO t VALUES (1,'x')", &[])?;
+    drop(c);
+    db.close()?;
+
+    let db = Database::open(&path, options)?;
+    let reopened = db.storage_stats()?.logical_cache_bytes;
+    assert!(reopened >= 8 * 1024, "reopened={reopened}");
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional("SELECT v FROM t WHERE id=1", &[])?
+            .unwrap()
+            .get(0),
+        Some(mqlite::ValueRef::Text("x"))
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
 fn ddl_writer_hold_and_commit_metrics_are_separate_from_data_writes() -> mqlite::Result<()> {
     use mqlite::Mode;
     let dir = tempfile::tempdir().unwrap();
