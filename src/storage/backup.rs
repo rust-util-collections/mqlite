@@ -315,14 +315,23 @@ mod directory {
         file.sync_all().map_err(Error::io)
     }
 
-    fn read_manifest(path: &Path) -> Result<BTreeMap<String, Fingerprint>> {
+    fn read_manifest(
+        path: &Path,
+        names: impl Iterator<Item = impl AsRef<str>>,
+    ) -> Result<BTreeMap<String, Fingerprint>> {
         let file = File::open(path).map_err(Error::io)?;
-        const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
+        // Each native file contributes a 64-byte digest, up to 20 length digits,
+        // two spaces, its name and a newline. Preserve the original allowance
+        // for small backups and accommodate everything write_manifest can emit.
+        let canonical_limit = names.fold(DIRECTORY_MANIFEST.len() as u64 + 1, |total, name| {
+            total.saturating_add(64 + 20 + 3 + name.as_ref().len() as u64)
+        });
+        let limit = canonical_limit.max(16 * 1024 * 1024);
         let mut content = String::new();
-        file.take(MAX_MANIFEST + 1)
+        file.take(limit.saturating_add(1))
             .read_to_string(&mut content)
             .map_err(Error::io)?;
-        if content.len() as u64 > MAX_MANIFEST {
+        if content.len() as u64 > limit {
             return Err(invalid("MMDB backup manifest is too large"));
         }
         let mut lines = content.lines();
@@ -418,8 +427,8 @@ mod directory {
 
     pub(crate) fn restore_directory(backup: &Path, target: &Path) -> Result<tempfile::TempDir> {
         check_new_path(target)?;
-        let manifest = read_manifest(&backup.join(MANIFEST))?;
         let entries = directory_entries(&backup.join(ENGINE_DIR))?;
+        let manifest = read_manifest(&backup.join(MANIFEST), entries.keys())?;
         if !entries.keys().eq(manifest.keys()) {
             return Err(invalid("backup manifest and file set disagree"));
         }
@@ -450,5 +459,30 @@ mod directory {
         sync_dir(temp.path())?;
         publish_directory(temp.path(), target)?;
         sync_dir(parent(target)).map_err(|error| Error::caused_by(ErrorKind::CommitUnknown, error))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::BufWriter;
+
+        #[test]
+        fn restore_accepts_a_manifest_for_a_large_native_file_set() -> Result<()> {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join(MANIFEST);
+            let count = 210_000;
+            let names = (1..=count).map(|number| format!("{number:06}.sst"));
+            let digest = "0".repeat(64);
+            let mut writer = BufWriter::new(File::create(&path).map_err(Error::io)?);
+            writeln!(writer, "{DIRECTORY_MANIFEST}").map_err(Error::io)?;
+            for name in names.clone() {
+                writeln!(writer, "{digest} 4194304 {name}").map_err(Error::io)?;
+            }
+            writer.flush().map_err(Error::io)?;
+            assert!(fs::metadata(&path).map_err(Error::io)?.len() > 16 * 1024 * 1024);
+            let manifest = read_manifest(&path, names)?;
+            assert_eq!(manifest.len(), count);
+            Ok(())
+        }
     }
 }
