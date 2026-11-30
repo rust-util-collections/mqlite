@@ -50,4 +50,6 @@ The [documentation map](docs/README.md) states which document owns a question. U
 | Build and test a change | [Test guide](tests/README.md) · [Contributor guide](AGENTS.md) |
 | Find a design decision, test result or experiment | [Research and verification records](docs/research/README.md) |
 
-Run `cargo test --locked` from this checkout for unit, integration and Rust documentation tests.
+Run `make ci` to check formatting, compile all targets, run Clippy and execute the tests. Use `make bench` to measure mqlite’s own query operators.
+
+`make update` refreshes the Cargo lockfile. `make package` builds and verifies the library archive locally. `make publish` releases it to crates.io.

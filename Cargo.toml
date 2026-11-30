@@ -6,6 +6,7 @@ authors = ["ktmlm <hui.fan@mail.ru>"]
 description = "An embedded SQL database with PostgreSQL-style syntax"
 license = "MIT"
 repository = "https://github.com/rust-util-collections/mqlite"
+include = ["/src/**/*.rs", "/tests/borrow_contracts.md", "/README.md", "/LICENSE"]
 
 [dependencies]
 mmdb = "6.0.7"
