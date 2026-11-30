@@ -348,6 +348,9 @@ mod postgres18 {
             true,
         )?;
         for sql in [
+            "SELECT project_id,COUNT(*) FROM tasks GROUP BY project_id ORDER BY count,project_id",
+            r#"SELECT value+1,COUNT(*) FROM tasks GROUP BY "?column?" ORDER BY "?column?""#,
+            "SELECT (project_id)::text, 1::bigint::integer FROM tasks ORDER BY project_id,int4",
             "SELECT COUNT(*)+1 AS n, COUNT(*)+1 AS n FROM tasks ORDER BY n",
             "SELECT -id AS id FROM tasks ORDER BY ((id))",
             "SELECT project_id AS grp,COUNT(*) FROM tasks GROUP BY ((grp)) ORDER BY (grp)",

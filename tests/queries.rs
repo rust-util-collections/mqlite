@@ -647,6 +647,22 @@ fn grouping_positions_alias_precedence_and_cast_boundaries_are_typed() -> mqlite
             .kind(),
         ErrorKind::AmbiguousColumn,
     );
+    assert_eq!(
+        all(
+            &mut connection,
+            "SELECT n,COUNT(*) FROM t GROUP BY n ORDER BY count DESC,n",
+            &[]
+        )?,
+        expected
+    );
+    assert_eq!(
+        all(
+            &mut connection,
+            r#"SELECT -id FROM t ORDER BY "?column?" LIMIT 1"#,
+            &[]
+        )?,
+        vec![vec![Value::Integer(-3)]],
+    );
     // GROUP BY resolves an input column before a same-named output alias.
     assert_eq!(
         connection

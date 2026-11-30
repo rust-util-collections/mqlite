@@ -116,13 +116,8 @@ impl<'a> Binder<'a> {
         for item in items {
             match item {
                 ast::SelectItem::UnnamedExpr(expr) => {
-                    let name = match expr {
-                        ast::Expr::Identifier(i) => sql::identifier(i),
-                        ast::Expr::CompoundIdentifier(ids) => sql::identifier(ids.last().unwrap()),
-                        _ => expr.to_string(),
-                    };
                     result.push(Projection {
-                        name,
+                        name: output_name(expr)?,
                         expr: self.bind(expr)?,
                     });
                 }
@@ -357,6 +352,44 @@ impl<'a> Binder<'a> {
             ty: Some(SqlType::BigInt),
         })
     }
+}
+
+// Columns and functions supply their own output name through parentheses and
+// casts. Other cast expressions take the outermost type name.
+fn output_name(mut expr: &ast::Expr) -> Result<String> {
+    let mut cast_type = None;
+    loop {
+        match expr {
+            ast::Expr::Identifier(ident) => return Ok(sql::identifier(ident)),
+            ast::Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
+                return Ok(sql::identifier(&ids[1]));
+            }
+            ast::Expr::Function(function) => return sql::object_name(&function.name),
+            ast::Expr::Nested(inner) => expr = inner,
+            ast::Expr::Cast {
+                expr: inner,
+                data_type,
+                ..
+            } => {
+                cast_type.get_or_insert(data_type);
+                expr = inner;
+            }
+            ast::Expr::TypedString(value) => {
+                cast_type.get_or_insert(&value.data_type);
+                break;
+            }
+            _ => break,
+        }
+    }
+    Ok(match cast_type.map(sql_type).transpose()? {
+        Some(SqlType::Boolean) => "bool",
+        Some(SqlType::Integer) => "int4",
+        Some(SqlType::BigInt) => "int8",
+        Some(SqlType::Bytea) => "bytea",
+        Some(SqlType::Text) => "text",
+        None => "?column?",
+    }
+    .to_owned())
 }
 
 fn integer_literal(value: i64) -> Expr {
