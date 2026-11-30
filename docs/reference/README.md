@@ -18,4 +18,4 @@ Use the [system design](../design.md) for the public SQL contract and the guides
 | M2 · Application workflows | Indexes, constraints, joins, aggregation, savepoints, bounded execution and verified restore | [Functional acceptance matrix](../research/functional-completion.md#acceptance-matrix) |
 | M3 · Release verification | Fault and recovery evidence, format fixtures and platform resource reports | [Verification matrix and open work](../research/release-verification.md) |
 
-The [test guide](../../tests/README.md) gives reproduction commands. See the [storage decision](../decisions/0001-storage-engine.md) and the [research index](../research/README.md) for the implementation rationale and verified results.
+The [test guide](../../tests/README.md) gives reproduction commands. The [research index](../research/README.md) lists verified results.

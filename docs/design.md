@@ -4,17 +4,15 @@ Design version 0.3 · 2026-11-29 · `ktmlm <hui.fan@mail.ru>`
 
 mqlite provides local relational storage to Rust applications with multiple threads and connections in one process. PostgreSQL 18 is the reference for its supported SQL subset. Linux x86_64 on a local filesystem is the first acceptance platform. [Functional acceptance](research/functional-completion.md) · [Release verification](research/release-verification.md)
 
-## 1. Goals and architecture decisions
+## 1. Goals and architecture
 
 The target workload combines primary-key lookups, short index scans and small transactions spanning multiple tables. A task claim, its event record and its index entries must commit together. A reader that already holds a snapshot can finish reading the previous state.
 
-| Decision | Application consequence |
+| Component | Application consequence |
 |---|---|
 | Synchronous Rust API | Each connection executes one statement at a time. Other threads can use their own connections to the same database. |
 | SQL frontend and logical format | The SQL layer owns binding, planning, constraints and savepoints. MMDB supplies snapshots, ordered keys and atomic writes. |
 | MMDB storage engine | Each database occupies a directory managed by published MMDB 6.0.7. Optimistic writers overlap and validate reads and writes before a fused `WalSync` batch and snapshot capture. Conflicts return `SerializationFailure`. |
-
-The [storage decision](decisions/0001-storage-engine.md) describes the SQL/storage boundary.
 
 ## 2. Modules and call path
 

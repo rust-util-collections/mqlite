@@ -1,9 +1,0 @@
-# ADR 0001 · MMDB is the storage engine
-
-mqlite builds against the published MMDB 6.0.7 crate. Creating a database exclusively claims a new directory. Opening the database checks its identity, logical format version (`2`) and required feature bits through a read-only preflight before writable recovery, enforcing the 9-byte SST prefix geometry (`adopt_manifest_geometry = false`). The application supplies a path and resource limits through `DatabaseOptions`.
-
-MMDB provides ordered binary keys, 9-byte SST prefix filters, sharded Clock block caching, zero-allocation borrowed scalar reads (`with_value`), grouped pinned lookups (`get_many_pinned_into`), immutable read snapshots, fused durable batch commit plus snapshot capture (`write_and_snapshot`), WAL synchronization, flush and compaction. mqlite owns SQL semantics, snapshot-scoped `ReadCache` and `CatalogCache`, private writes, savepoints, predicate dependencies, serializable validation and reply classification. A successful write has crossed both durable commit and SQL snapshot publication. Independent writers may overlap; a conflict yields SQLSTATE 40001.
-
-Physical restore and verified logical import publish fresh directories in format version 2 (`mmdb-v2`). [Transaction contract](../reference/transactions.md) · [Lifecycle](../reference/lifecycle.md) · [Compatibility fixture](../../tests/fixtures/README.md)
-
-MMDB exposes native commit timings through `write_with_report` and `write_and_snapshot_with_report`. The `WriteReport` records the caller's queue wait and the group's WAL append, WAL sync and memtable apply times. Calls in the same group share a `group_id`. These diagnostics preserve ordinary write semantics and the `CommitUnknown` classification. [MMDB write and durability APIs](https://github.com/rust-util-collections/mmdb/blob/v6.0.7/docs/usage.md#write-and-choose-durability)

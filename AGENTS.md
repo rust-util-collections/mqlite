@@ -1,6 +1,6 @@
 # Working on mqlite
 
-Start with the [system design](docs/design.md), [engineering reference](docs/reference/README.md) and [test guide](tests/README.md). The [documentation map](docs/README.md) states which document owns a question. MMDB is the sole engine. The [storage decision](docs/decisions/0001-storage-engine.md) defines the boundary between SQL transactions and native storage.
+Start with the [system design](docs/design.md), [engineering reference](docs/reference/README.md) and [test guide](tests/README.md). The [documentation map](docs/README.md) states which document owns a question.
 
 ## Project skills
 

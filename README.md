@@ -8,7 +8,7 @@
 
 mqlite is an embedded SQL database for Rust applications. Open one local database, share its handle across threads, and give each caller its own connection. It supports a PostgreSQL-style SQL subset with serializable transactions, secondary indexes, foreign keys and savepoints.
 
-Each database is a directory managed by the published MMDB 6.0.7 crate. Readers use committed snapshots. Writers can overlap and validate before durable group commit. A conflict returns `SerializationFailure`. [Storage decision](docs/decisions/0001-storage-engine.md)
+MMDB manages each database as a directory. Readers use committed snapshots. Writers can overlap and validate before durable group commit. A conflict returns `SerializationFailure`.
 
 ## Use from Rust
 
