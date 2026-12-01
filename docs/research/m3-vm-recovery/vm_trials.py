@@ -84,20 +84,27 @@ def handshake(root,revision):
 
 def copy_image(source, target):
     """Copy a disk image, preserving sparse/reflink layout when supported."""
+    target_path = Path(target)
     try:
-        copied = subprocess.run(
-            ['cp', '--sparse=always', '--reflink=auto', str(source), str(target)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError:
-        copied = None
-    if copied is not None and copied.returncode == 0:
-        return
-    # GNU cp options are unavailable on some controllers. Copy the same bytes
-    # without the layout hints; recovery verification compares content hashes.
-    Path(target).unlink(missing_ok=True)
-    shutil.copyfile(source, target)
+        try:
+            copied = subprocess.run(
+                ['cp', '--sparse=always', '--reflink=auto', str(source), str(target)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            copied = None
+        if copied is not None and copied.returncode == 0:
+            return
+        # GNU cp options are unavailable on some controllers. Copy the same bytes
+        # without the layout hints; recovery verification compares content hashes.
+        target_path.unlink(missing_ok=True)
+        shutil.copyfile(source, target)
+    except BaseException:
+        # An interrupted sparse or portable copy must not leave a partial
+        # destination behind: callers refuse an existing image on retry.
+        target_path.unlink(missing_ok=True)
+        raise
 
 def fresh_recovery_image(cut, opening, expected_digest):
     recovery = opening / 'recovered.raw'
@@ -113,7 +120,7 @@ def trial(root,revision,phase,round_number):
     d=root/f'{phase}-{round_number}';d.mkdir(mode=0o700)
     disk=d/'disk.raw'
     # Copy a freshly formatted, offline filesystem for this single trial.
-    if not (root/'blank.raw').is_file() or disk.exists(): raise RuntimeError('invalid test image')
+    if not (root/'blank.raw').is_file() or disk.exists() or disk.is_symlink(): raise RuntimeError('invalid test image')
     copy_image(root/'blank.raw', disk)
     journal=d/'controller.jsonl'; events=d/'events.jsonl'
     def event(kind,**fields):
