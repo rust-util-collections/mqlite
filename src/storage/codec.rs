@@ -1,4 +1,4 @@
-//! Ordered SQL keys and compact v2 row layout for the MMDB key spaces.
+//! Ordered SQL keys and compact row layout for the MMDB key spaces.
 
 use smallvec::SmallVec;
 
@@ -293,7 +293,7 @@ pub(crate) struct ColSlot {
     pub(crate) offset_or_var: u32,
 }
 
-/// Precomputed constant-offset v2 row layout for a bound `Table`.
+/// Precomputed constant-offset row layout for a bound `Table`.
 ///
 /// Format: `[null_bitmap: ceil(nullable_cols / 8)][fixed_slots][var_end_offsets: 4B LE * var_cols][var_payloads]`.
 #[derive(Debug, Clone, Default)]
@@ -498,7 +498,7 @@ fn is_valid_sql_text(text: &[u8]) -> bool {
     !tail.contains(&0) && std::str::from_utf8(tail).is_ok()
 }
 
-/// Validate canonical v2 row framing, null padding, booleans, and UTF-8 payloads.
+/// Validate canonical row framing, null padding, booleans, and UTF-8 payloads.
 pub(crate) fn validate_row_bytes(bytes: &[u8], layout: &RowLayout) -> Result<()> {
     if bytes.len() < layout.payload_base {
         return Err(corrupt());
@@ -602,7 +602,7 @@ pub(crate) fn decode_col_trusted(bytes: &[u8], layout: &RowLayout, col: usize) -
 }
 
 /// Patch a fixed-width (`Boolean` / `Integer` / `BigInt`) column in place inside a
-/// validated v2 row buffer without touching any variable-length column payloads.
+/// validated row buffer without touching any variable-length column payloads.
 pub(crate) fn patch_fixed_col(bytes: &mut [u8], layout: &RowLayout, col: usize, value: &Value) {
     let slot = &layout.slots[col];
     let off = slot.offset_or_var as usize;
@@ -718,7 +718,7 @@ pub(crate) fn project_fields_with_layout(
 }
 
 /// Compute the exact owned `Vec<Value>` byte cost of projecting `projection`
-/// from already-validated v2 row bytes, without allocating.
+/// from already-validated row bytes, without allocating.
 pub(crate) fn projected_owned_size(
     bytes: &[u8],
     layout: &RowLayout,

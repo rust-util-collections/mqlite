@@ -28,7 +28,7 @@ cargo test --locked --test postgres18 -- --ignored
 | Admission, savepoints or isolation | [Transaction-visible table names](table_names.rs) · [Optimistic SQL transactions](transactions.rs) · [Native admission](../src/txn/tests.rs) · [Savepoint reference model](savepoint_sequences.rs) · [Concurrent histories checked against serial executions](serial_histories.rs) |
 | Storage backend or metrics | [MMDB conflicts, snapshots and directory backup](mmdb.rs) · [Storage and DDL statistics](storage_stats.rs) · [Native faults and interrupted backups](../src/storage/tests.rs) |
 | File formats or recovery | [Create, reopen and close](lifecycle.rs) · [Ordered key encoding](../src/storage/codec.rs) · [External crash receipts](recovery.rs) |
-| Backup, restore or migration | [Physical backup](backup.rs) · [Archived format compatibility](format_compatibility.rs) and [fixture reproduction](fixtures/README.md) · [Logical round trips and corruption rejection](logical_migration.rs) |
+| Backup, restore or migration | [Physical backup](backup.rs) · [Logical round trips and corruption rejection](logical_migration.rs) |
 
 - The [verification matrix](../docs/research/release-verification.md) lists the observed outcomes and outstanding platform checks.
 - For formatting, Clippy and other change-specific checks, use the [maintenance guide](../docs/ai/workflows.md#choose-checks-by-change).

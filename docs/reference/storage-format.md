@@ -1,6 +1,6 @@
 # Physical storage format
 
-In format version 2, the first byte of each MMDB key selects one of four active logical spaces. Native SST prefix filters use the first nine bytes of row and index keys (the space byte followed by the eight-byte table or index ID).
+The first byte of each MMDB key selects one of four active logical spaces. Native SST prefix filters use the first nine bytes of row and index keys (the space byte followed by the eight-byte table or index ID).
 
 | Key space and prefix byte | Key suffix | Value |
 |---|---|---|

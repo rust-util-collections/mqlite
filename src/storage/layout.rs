@@ -1,4 +1,4 @@
-//! Persistent key-space prefixes (four active v2 spaces plus the retired v1 unique space).
+//! Persistent key-space prefixes.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -7,7 +7,6 @@ pub(crate) enum PhysicalTable {
     Catalog = 1,
     Rows = 2,
     Indexes = 3,
-    Unique = 4,
 }
 
 pub(super) const MARKER: &[u8] = b"mqlite";

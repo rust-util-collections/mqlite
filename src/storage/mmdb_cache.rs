@@ -872,7 +872,7 @@ impl ReadCache {
 
     /// Called by the commit coordinator before publishing the new root.
     /// Old-root reads may finish with their pinned snapshots, but can no longer
-    /// insert or acquire current entries. Point keys in `Rows`/`Unique` are
+    /// insert or acquire current entries. Point keys in `Rows` are
     /// evicted directly, while mutated `Indexes` stripes advance their
     /// `index_epochs` counter without invalidating unrelated index ranges.
     pub(super) fn publish<'a>(&self, epoch: u64, changed_keys: impl Iterator<Item = &'a [u8]>) {
@@ -880,7 +880,7 @@ impl ReadCache {
         let mut bumped = [0u64; INDEX_EPOCH_STRIPES / 64];
         for key in changed_keys {
             match key.first().copied() {
-                Some(b) if b == PhysicalTable::Rows as u8 || b == PhysicalTable::Unique as u8 => {
+                Some(b) if b == PhysicalTable::Rows as u8 => {
                     self.points.remove(key);
                 }
                 Some(b) if b == PhysicalTable::Indexes as u8 => {

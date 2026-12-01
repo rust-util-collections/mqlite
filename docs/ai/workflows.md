@@ -70,7 +70,7 @@ Run checks from the repository root against the selected snapshot. The [Makefile
 | One SQL, API or transaction behavior | Run its named test target or test filter first, for example `cargo test --locked --test transactions`. |
 | Shared Rust contracts or repository-wide overhaul | `make ci` runs the same checks locally and in GitHub Actions. |
 | PostgreSQL-facing behavior | Run the [PostgreSQL 18 differential](../../tests/README.md#compare-with-postgresql-18). Ordinary `cargo test` ignores it. Report an unavailable reference process separately from a passing test. |
-| Backup, recovery, format or migration | Select the [recovery and compatibility cases](review.md#subsystem-map). Use test-owned temporary databases and the archived fixture. Preserve the original fixture and verify an independent reopen. |
+| Backup, recovery, format or migration | Select the [recovery and compatibility cases](review.md#subsystem-map). Use test-owned temporary databases and verify an independent reopen. |
 | Documentation, registry or skills | Check the exact diff for whitespace and English text. Resolve local links and heading anchors, parse changed YAML and validate skill metadata and examples. |
 
 Reuse passing checks for the same revision and configuration. Report the actual command, backend and result, plus any remaining gap.

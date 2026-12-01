@@ -316,6 +316,10 @@ impl TxnView {
         self.native()?.visit(table, bounds, reverse, visit)
     }
 
+    pub(crate) fn has_unclaimed_space(&self) -> Result<bool> {
+        self.native()?.has_unclaimed_space()
+    }
+
     pub(crate) fn statement_limit(&self) -> usize {
         self.statement_limit
     }

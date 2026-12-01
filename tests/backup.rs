@@ -72,6 +72,18 @@ fn verified_backup_restores_without_overwriting_later_source_changes()
         c.execute("INSERT INTO parent VALUES (2,'restored')", &[])?;
     }
     restored.close()?;
+    let reopened = Database::open(&target_path, Default::default())?;
+    assert_eq!(reopened.check_integrity()?.rows, 3);
+    {
+        let mut c = reopened.connect()?;
+        assert_eq!(
+            c.query_optional("SELECT name FROM parent WHERE id=2", &[])?
+                .unwrap()
+                .values(),
+            &[Value::Text("restored".into())]
+        );
+    }
+    reopened.close()?;
     assert_eq!(
         Database::restore(&backup_path, &target_path, Default::default())
             .unwrap_err()

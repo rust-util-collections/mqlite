@@ -24,6 +24,8 @@ use crate::{Error, ErrorKind, Result};
 type Key = Vec<u8>;
 type Edits = BTreeMap<Key, Option<Vec<u8>>>;
 
+const FIRST_UNKNOWN_SPACE: u8 = PhysicalTable::Indexes as u8 + 1;
+
 fn storage_error(error: mmdb::Error) -> Error {
     let kind = match error.kind() {
         mmdb::ErrorKind::Corruption => ErrorKind::Corrupt,
@@ -124,10 +126,7 @@ impl Published {
     ) -> Result<Option<PinnedBytes>> {
         let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
         native_key.extend_from_slice(suffix);
-        let cacheable = matches!(
-            table,
-            PhysicalTable::Rows | PhysicalTable::Indexes | PhysicalTable::Unique
-        );
+        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
         let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
         let (cached, admit) = if cacheable {
             self.cache.probe_point(self.epoch, &native_key)
@@ -177,7 +176,7 @@ impl Published {
         if suffixes.is_empty() {
             return Ok(Vec::new());
         }
-        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Unique);
+        let cacheable = matches!(table, PhysicalTable::Rows);
         let mut native_keys = smallvec::SmallVec::<[super::codec::KeyBytes; 32]>::new();
         let mut results: Vec<Option<PinnedBytes>> = (0..suffixes.len()).map(|_| None).collect();
         let mut miss_slots = smallvec::SmallVec::<[(usize, bool); 32]>::new();
@@ -495,7 +494,7 @@ impl OverlayValueRef<'_> {
 #[derive(Default)]
 struct Overlay {
     changes: Edits,
-    edits_per_table: [usize; 5],
+    edits_per_table: [usize; PhysicalTable::Indexes as usize + 1],
     key_bytes: usize,
     value_bytes: usize,
     bytes: usize,
@@ -2248,10 +2247,7 @@ impl StorageTxn {
                 .point(&native_key, txn.lease.core.limit)?;
         }
         let published = self.published();
-        let cacheable = matches!(
-            table,
-            PhysicalTable::Rows | PhysicalTable::Indexes | PhysicalTable::Unique
-        );
+        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
         let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
         if cacheable && published.cache.contains_point(published.epoch, &native_key) {
             return Ok(true);
@@ -2287,10 +2283,7 @@ impl StorageTxn {
                 .point(&native_key, txn.lease.core.limit)?;
         }
         let published = self.published();
-        let cacheable = matches!(
-            table,
-            PhysicalTable::Rows | PhysicalTable::Indexes | PhysicalTable::Unique
-        );
+        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
         let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
         let (cached, admit) = if cacheable {
             published.cache.probe_point(published.epoch, &native_key)
@@ -2395,8 +2388,34 @@ impl StorageTxn {
         reverse: bool,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let fill_cache = table != PhysicalTable::Unique;
+        let fill_cache = true;
         self.visit_with_policy(table, bounds, reverse, fill_cache, visit)
+    }
+
+    pub(crate) fn has_unclaimed_space(&self) -> Result<bool> {
+        let Self::Read(published) = self else {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "unclaimed-space verification requires a read snapshot",
+            ));
+        };
+        let options = published
+            .snapshot
+            .read_options()
+            .with_fill_cache(false)
+            .with_fill_index_cache(false);
+        if published
+            .db
+            .contains_key_with_options(&options, &[])
+            .map_err(storage_error)?
+        {
+            return Ok(true);
+        }
+        let mut native = published
+            .db
+            .iter_with_range(&options, Some(&[FIRST_UNKNOWN_SPACE]), None)
+            .map_err(storage_error)?;
+        Ok(step(&mut native, false)?.is_some())
     }
 
     fn visit_with_policy(
@@ -2610,7 +2629,7 @@ impl RangeCursor {
         let state = if interval.lower >= interval.upper {
             ScanState::Empty
         } else {
-            let fill_cache = table != PhysicalTable::Unique;
+            let fill_cache = true;
             match txn {
                 StorageTxn::Read(published) => {
                     ScanState::Read(published.iter_range(&interval, fill_cache)?)

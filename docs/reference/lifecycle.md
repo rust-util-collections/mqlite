@@ -58,10 +58,8 @@ Check `source_available` separately. It indicates whether the original database 
 To restore, call `Database::restore(backup, fresh_target, options)`. It performs these steps:
 
 1. Check the manifest.
-2. Open a working copy with integrity checks enabled and validate catalog, rows, indexes (including unique entries) and foreign keys, rejecting any retired unique-space keys.
+2. Open a working copy with integrity checks enabled and validate catalog, rows, indexes (including unique entries) and foreign keys, rejecting empty keys and unknown physical key spaces.
 3. Close the verified copy, publish it without overwriting the target, sync the parent and reopen the new database.
-
-[Archived MMDB restore test](../../tests/format_compatibility.rs)
 
 ## Logical export and offline import
 
@@ -82,8 +80,8 @@ flowchart LR
 |---|---|
 | Identity and format version | 17 ASCII bytes `mqlite-logical-v1` followed by a big-endian `u32` logical format version (`2`) |
 | Source allocator, catalog generation, table descriptor count | Three big-endian `u64` values |
-| Catalog descriptors | Canonical v2 catalog descriptors in increasing table ID order, each prefixed with a big-endian `u32` byte length |
-| Rows | Tag 1, length-prefixed logical primary key and length-prefixed v2 row bytes, in strictly increasing key order |
+| Catalog descriptors | Canonical catalog descriptors in increasing table ID order, each prefixed with a big-endian `u32` byte length |
+| Rows | Tag 1, length-prefixed logical primary key and length-prefixed row bytes, in strictly increasing key order |
 | End and digest | Tag 0, big-endian `u64` row count and the 32-byte SHA-256 of all preceding fields. Reject trailing data. |
 
 - Import preserves catalog IDs and the allocator high-water mark.

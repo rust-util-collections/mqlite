@@ -427,7 +427,7 @@ fn corrupt_null_unique_payload_and_nul_text_bytes_fail_closed() -> crate::Result
     use crate::{Database, DatabaseOptions, ErrorKind};
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("corrupt_v2");
+    let path = dir.path().join("corrupt-unique");
     let db = Database::create_new(&path, DatabaseOptions::default())?;
     let mut conn = db.connect()?;
     conn.execute(
@@ -552,7 +552,55 @@ fn corrupt_null_unique_payload_and_nul_text_bytes_fail_closed() -> crate::Result
 }
 
 #[test]
-fn legacy_v1_and_mismatched_manifest_geometry_fail_cleanly_without_mutating_files()
+fn invalid_physical_keys_fail_integrity_checks() -> crate::Result<()> {
+    use crate::{Database, DatabaseOptions, ErrorKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, key) in [
+        ("empty-key", Vec::new()),
+        (
+            "first-unknown-space",
+            vec![layout::PhysicalTable::Indexes as u8 + 1],
+        ),
+        ("last-space", vec![0xff]),
+    ] {
+        let path = dir.path().join(name);
+        let db = Database::create_new(&path, DatabaseOptions::default())?;
+        let mut conn = db.connect()?;
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)", &[])?;
+        drop(conn);
+        db.close()?;
+        {
+            let native = mmdb::DB::open(
+                mmdb::DbOptions::default()
+                    .with_create_if_missing(false)
+                    .with_adopt_manifest_geometry(true),
+                &path,
+            )
+            .unwrap();
+            let mut batch = mmdb::WriteBatch::new();
+            batch.put(&key, b"invalid");
+            native
+                .write_with_options(
+                    &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                    batch,
+                )
+                .unwrap();
+            native.close().unwrap();
+        }
+        let db = Database::open(&path, DatabaseOptions::default())?;
+        assert_eq!(
+            db.check_integrity().unwrap_err().kind(),
+            ErrorKind::Corrupt,
+            "{name}"
+        );
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_format_and_mismatched_geometry_fail_cleanly_without_mutating_files()
 -> crate::Result<()> {
     use crate::{Database, DatabaseOptions, ErrorKind};
 
@@ -603,22 +651,22 @@ fn legacy_v1_and_mismatched_manifest_geometry_fail_cleanly_without_mutating_file
 
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Legacy v1 directory (`prefix_len = 1`, `FORMAT_VERSION = 1`) must return
-    // `UnsupportedFormat` from read-only preflight without touching any file.
-    let v1_path = dir.path().join("legacy-v1");
-    write_custom_mmdb(&v1_path, 1, 1);
-    let before_v1 = snapshot_dir(&v1_path);
+    // 1. An unsupported format marker must fail during read-only preflight and
+    // keep every file unchanged, even when the MANIFEST geometry also differs.
+    let unsupported_path = dir.path().join("unsupported-format");
+    write_custom_mmdb(&unsupported_path, 1, layout::FORMAT_VERSION + 1);
+    let before_unsupported = snapshot_dir(&unsupported_path);
     assert_eq!(
-        Database::open(&v1_path, DatabaseOptions::default())
+        Database::open(&unsupported_path, DatabaseOptions::default())
             .unwrap_err()
             .kind(),
         ErrorKind::UnsupportedFormat
     );
-    assert_eq!(snapshot_dir(&v1_path), before_v1);
+    assert_eq!(snapshot_dir(&unsupported_path), before_unsupported);
 
-    // 2. Directory claiming `FORMAT_VERSION = 2` whose MANIFEST has `prefix_len = 1`
-    // must report `Corrupt` (not `InvalidArgument`) when writable open rejects geometry.
-    let bad_geom_path = dir.path().join("bad-geom-v2");
+    // 2. A supported format marker with mismatched MANIFEST geometry must
+    // report `Corrupt` (not `InvalidArgument`) when writable open rejects it.
+    let bad_geom_path = dir.path().join("bad-geometry");
     write_custom_mmdb(&bad_geom_path, 1, layout::FORMAT_VERSION);
     let before_geom = snapshot_dir(&bad_geom_path);
     assert_eq!(

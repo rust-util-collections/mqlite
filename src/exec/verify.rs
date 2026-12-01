@@ -106,9 +106,9 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
         report.index_entries += 1;
         Ok(true)
     })?;
-    txn.visit(PhysicalTable::Unique, all, false, |_, _| {
-        Err(corrupt("unexpected entry in retired unique key space"))
-    })?;
+    if txn.has_unclaimed_space()? {
+        return Err(corrupt("unexpected key outside the known physical spaces"));
+    }
     Ok(report)
 }
 
