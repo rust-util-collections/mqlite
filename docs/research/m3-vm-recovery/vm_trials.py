@@ -82,11 +82,28 @@ def handshake(root,revision):
         guest.expect('online '+'0'*32);guest.send('finish '+'0'*32);guest.expect('finished '+'0'*32);guest.wait()
     print('Handshook with and shut down disposable QEMU guest.',flush=True)
 
+def copy_image(source, target):
+    """Copy a disk image, preserving sparse/reflink layout when supported."""
+    try:
+        copied = subprocess.run(
+            ['cp', '--sparse=always', '--reflink=auto', str(source), str(target)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        copied = None
+    if copied is not None and copied.returncode == 0:
+        return
+    # GNU cp options are unavailable on some controllers. Copy the same bytes
+    # without the layout hints; recovery verification compares content hashes.
+    Path(target).unlink(missing_ok=True)
+    shutil.copyfile(source, target)
+
 def fresh_recovery_image(cut, opening, expected_digest):
     recovery = opening / 'recovered.raw'
     if recovery.exists() or recovery.is_symlink():
         raise ValueError('recovery image already exists')
-    subprocess.run(['cp', '--sparse=always', '--reflink=auto', str(cut), str(recovery)], check=True)
+    copy_image(cut, recovery)
     digest = sha(recovery)
     assert_equal(digest, expected_digest)
     dump(opening / 'recovery-input.json', {'image': recovery.name, 'initial_sha256': digest})
@@ -97,7 +114,7 @@ def trial(root,revision,phase,round_number):
     disk=d/'disk.raw'
     # Copy a freshly formatted, offline filesystem for this single trial.
     if not (root/'blank.raw').is_file() or disk.exists(): raise RuntimeError('invalid test image')
-    subprocess.run(['cp','--sparse=always','--reflink=auto',str(root/'blank.raw'),str(disk)],check=True)
+    copy_image(root/'blank.raw', disk)
     journal=d/'controller.jsonl'; events=d/'events.jsonl'
     def event(kind,**fields):
         with events.open('a') as log:

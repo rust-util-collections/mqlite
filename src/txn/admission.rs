@@ -34,9 +34,9 @@ impl CancellationToken {
     }
 }
 
-/// A bounded, cumulative base-two nanosecond distribution. Each bucket's
-/// upper bound is inclusive. Quantiles derived from these counts are upper
-/// bounds, not exact individual observations.
+/// A bounded base-two nanosecond histogram. Each bucket's upper bound is
+/// inclusive. Quantiles derived from these counts are upper bounds, not exact
+/// individual observations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurationHistogram {
     counts: [u64; 65],
@@ -61,8 +61,9 @@ impl DurationHistogram {
         }
     }
 
-    /// Iterate over inclusive nanosecond upper bounds and cumulative counts
-    /// for the lifetime of this histogram, including zero-count buckets.
+    /// Iterate over inclusive nanosecond upper bounds and the count observed
+    /// in each bucket for the lifetime of this histogram, including
+    /// zero-count buckets.
     pub fn buckets(&self) -> impl ExactSizeIterator<Item = (u64, u64)> + '_ {
         self.counts.iter().enumerate().map(|(index, &count)| {
             let upper = if index == 64 {

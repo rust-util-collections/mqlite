@@ -3,8 +3,7 @@ import json
 import os
 from contextlib import ExitStack
 from pathlib import Path
-import subprocess
-from vm_trials import Guest, assert_equal, dump, sha
+from vm_trials import Guest, assert_equal, copy_image, dump, sha
 
 root=Path(__file__).resolve().parent
 for number in (1,2,3):
@@ -15,7 +14,7 @@ for number in (1,2,3):
         assert_equal(sha(disk),result['cut_image_sha256'])
         fresh=d/'profile.raw'
         if fresh.exists(): raise ValueError('profiling image already exists')
-        subprocess.run(['cp','--sparse=always','--reflink=auto',str(disk),str(fresh)],check=True)
+        copy_image(disk, fresh)
         out=d/'profile';out.mkdir()
         with ExitStack() as stack:
             guest=Guest(stack,root,out,'timing',result['run'],result['revision'],fresh)
