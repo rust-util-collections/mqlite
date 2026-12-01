@@ -97,7 +97,7 @@ impl QueryStream {
                 let remaining = self
                     .limit
                     .and_then(|limit| (limit - self.produced).checked_add(self.offset));
-                let Some(row) = self.input.next(
+                let Some((row, hash_bytes)) = self.input.next_with_hash_bytes(
                     statement,
                     access,
                     source_masks,
@@ -110,12 +110,15 @@ impl QueryStream {
                 else {
                     return Ok(false);
                 };
+                let base_live = row_size(row)?
+                    .saturating_add(params_bytes)
+                    .saturating_add(hash_bytes);
+                budget(base_live, cap)?;
                 if self.offset > 0 {
+                    eval_discarded(&statement.projection, row, params, &[], base_live, cap)?;
                     self.offset -= 1;
                     continue;
                 }
-                let base_live = row_size(row)?.saturating_add(params_bytes);
-                budget(base_live, cap)?;
                 let mut output_bytes = 0usize;
                 for expression in &statement.projection {
                     let value = expression.eval(row, params, &[])?;
@@ -128,12 +131,6 @@ impl QueryStream {
                     budget(base_live.saturating_add(output_bytes), cap)?;
                     output.push(value);
                 }
-                budget(
-                    base_live
-                        .saturating_add(output_bytes)
-                        .saturating_add(self.input.total_hash_bytes()),
-                    cap,
-                )?;
                 self.produced += 1;
                 return Ok(true);
             }
@@ -281,6 +278,14 @@ impl StreamAggCursor {
                             continue;
                         }
                         if self.offset > 0 {
+                            eval_discarded(
+                                &statement.projection,
+                                &fkey,
+                                params,
+                                &fgroup.totals,
+                                base_live,
+                                cap,
+                            )?;
                             self.offset -= 1;
                             continue;
                         }
@@ -307,18 +312,26 @@ impl StreamAggCursor {
                         {
                             return Ok(false);
                         }
+                        let base_live = params_bytes
+                            .saturating_add(group_cost(&fkey, &fgroup)?)
+                            .saturating_add(self.input.total_hash_bytes());
+                        budget(base_live, cap)?;
                         if self.offset > 0 {
+                            eval_discarded(
+                                &statement.projection,
+                                &fkey,
+                                params,
+                                &fgroup.totals,
+                                base_live,
+                                cap,
+                            )?;
                             self.offset -= 1;
                             return Ok(false);
                         }
                         for expression in &statement.projection {
                             output.push(expression.eval(&fkey, params, &fgroup.totals)?);
                         }
-                        let live = params_bytes
-                            .saturating_add(group_cost(&fkey, &fgroup)?)
-                            .saturating_add(row_size(output)?)
-                            .saturating_add(self.input.total_hash_bytes());
-                        budget(live, cap)?;
+                        budget(base_live.saturating_add(row_size(output)?), cap)?;
                         self.produced += 1;
                         return Ok(true);
                     }
@@ -355,6 +368,28 @@ fn eval_group_key(
         .iter()
         .map(|expr| expr.eval(row, params, &[]))
         .collect()
+}
+
+/// Evaluate projection expressions whose values are discarded by OFFSET.
+/// PostgreSQL computes the target list for every row it reads, so an
+/// expression error remains observable even when the row is skipped.
+fn eval_discarded(
+    expressions: &[crate::expr::Expr],
+    row: &[Value],
+    params: Params<'_>,
+    aggregates: &[Value],
+    base_live: usize,
+    cap: usize,
+) -> Result<()> {
+    let mut evaluated = 0usize;
+    for expression in expressions {
+        let value = expression.eval(row, params, aggregates)?;
+        evaluated = evaluated
+            .checked_add(value.owned_size())
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+        budget(base_live.saturating_add(evaluated), cap)?;
+    }
+    Ok(())
 }
 
 fn with_params<T>(owned: &[Value], run: impl FnOnce(Params<'_>) -> T) -> T {
@@ -398,7 +433,8 @@ pub(super) fn single_point(
     )? {
         return Ok(None);
     }
-    budget(row_size(&row)?, txn.statement_limit())?;
+    let row_bytes = row_size(&row)?;
+    budget(row_bytes, txn.statement_limit())?;
     if !access.exact_predicate && !matches_predicate(select, &row, params)? {
         return Ok(None);
     }
@@ -406,6 +442,14 @@ pub(super) fn single_point(
         let _ = term.expr.eval(&row, params, &[])?;
     }
     if offset != 0 {
+        eval_discarded(
+            &select.projection,
+            &row,
+            params,
+            &[],
+            row_bytes,
+            txn.statement_limit(),
+        )?;
         return Ok(None);
     }
     let mut output = Vec::with_capacity(select.projection.len());
@@ -546,6 +590,7 @@ impl InputRows {
         txn: &TxnView,
         params: Params<'_>,
         stats: &mut StatementStats,
+        remaining: Option<usize>,
     ) -> Result<Option<(&'a [Value], usize)>> {
         if self
             .next(
@@ -556,7 +601,7 @@ impl InputRows {
                 txn,
                 params,
                 stats,
-                None,
+                remaining,
             )?
             .is_none()
         {
@@ -1035,6 +1080,7 @@ fn top_n(
             txn,
             params,
             stats,
+            None,
         )?
         else {
             break;
@@ -1419,6 +1465,7 @@ pub(super) fn materialize(
                 txn,
                 params,
                 stats,
+                None,
             )?
             else {
                 break;
@@ -1629,6 +1676,14 @@ pub(super) fn short_range(
                 return Ok(VisitStep::Skip);
             }
             if offset > 0 {
+                if direct_cols.is_none() {
+                    let base_live = if fixed_covered {
+                        row.len().saturating_mul(size_of::<Value>())
+                    } else {
+                        row_size(row)?
+                    };
+                    eval_discarded(&select.projection, row, params, &[], base_live, row_limit)?;
+                }
                 offset -= 1;
                 return Ok(VisitStep::Accepted);
             }

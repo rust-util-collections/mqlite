@@ -61,6 +61,8 @@ Grouped queries retain the evaluated key and aggregate results. Expressions in t
 
 - An unordered input with a finite small LIMIT can use a bounded heap for an ungrouped sort.
 - The executor visits all qualifying inputs and evaluates their expressions, keeping up to `OFFSET + LIMIT` candidates.
+- Without a sort, a row discarded by OFFSET is projected before it is dropped, so its expression errors remain observable; LIMIT then stops the input without evaluating later rows.
+- Grouped output evaluates each emitted group's projection before OFFSET discards it, and materialized grouping evaluates every retained group.
 - A sort without a finite bound, a bound too large for the heap budget, or grouped output uses full sorting.
 - Ordered scans still count qualifying rows and can stop early.
 

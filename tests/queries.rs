@@ -1012,6 +1012,72 @@ fn finite_sort_matches_full_order_and_checks_discarded_projections() -> mqlite::
 }
 
 #[test]
+fn offset_evaluates_discarded_projection_expressions() -> mqlite::Result<()> {
+    use mqlite::ErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
+    c.execute("INSERT INTO t VALUES(1,0),(2,5)", &[])?;
+    // MQ-0152: OFFSET-discarded rows still compute their projection expressions
+    // across short-range, streaming, point, sorted, and grouped paths.
+    for sql in [
+        // Finite fixed-width LIMIT uses the flat short-range path.
+        "SELECT 10/(id-1) FROM t ORDER BY id LIMIT 1 OFFSET 1",
+        // No LIMIT uses the streaming cursor.
+        "SELECT 10/(id-1) FROM t ORDER BY id OFFSET 1",
+        // A TEXT result also uses the streaming cursor.
+        "SELECT (10/(id-1))::TEXT FROM t ORDER BY id LIMIT 1 OFFSET 1",
+        // A primary point lookup discards the row after OFFSET.
+        "SELECT 10/(id-1) FROM t WHERE id=1 OFFSET 1",
+        "SELECT 10/(id-1) FROM t WHERE id=1 LIMIT 1 OFFSET 1",
+        // Sorted paths evaluate every candidate projection.
+        "SELECT 10/(id-1) FROM t ORDER BY n LIMIT 1 OFFSET 1",
+        "SELECT 10/(id-1) FROM t ORDER BY n OFFSET 1",
+    ] {
+        assert_eq!(
+            all(&mut c, sql, &[]).unwrap_err().kind(),
+            ErrorKind::DivisionByZero,
+            "{sql}"
+        );
+    }
+    c.execute("CREATE TABLE g(k INTEGER PRIMARY KEY, d INTEGER)", &[])?;
+    c.execute("INSERT INTO g VALUES(1,0),(2,5)", &[])?;
+    for sql in [
+        // Ordered and unordered streaming aggregation skip the first group.
+        "SELECT 10/(k-1), COUNT(*) FROM g GROUP BY k ORDER BY k LIMIT 1 OFFSET 1",
+        "SELECT 10/(k-1), COUNT(*) FROM g GROUP BY k LIMIT 1 OFFSET 1",
+        // Final group discarded by OFFSET still evaluates its projection.
+        "SELECT 10/(k-2), COUNT(*) FROM g GROUP BY k ORDER BY k OFFSET 2",
+        // Materialized grouping evaluates every group projection.
+        "SELECT 10/(k-1), COUNT(*) FROM g GROUP BY k ORDER BY COUNT(*) LIMIT 1 OFFSET 1",
+    ] {
+        assert_eq!(
+            all(&mut c, sql, &[]).unwrap_err().kind(),
+            ErrorKind::DivisionByZero,
+            "{sql}"
+        );
+    }
+    // LIMIT 0 does not read rows in the reference.
+    assert!(all(&mut c, "SELECT 10/(id-1) FROM t LIMIT 0 OFFSET 1", &[])?.is_empty());
+    assert!(all(&mut c, "SELECT 10/(k-1) FROM g GROUP BY k LIMIT 0", &[])?.is_empty());
+    // Skipped rows still deliver the surviving result.
+    assert_eq!(
+        all(
+            &mut c,
+            "SELECT 10/(id+1) FROM t ORDER BY id LIMIT 1 OFFSET 1",
+            &[]
+        )?,
+        vec![vec![Value::Integer(3)]]
+    );
+    assert_eq!(
+        all(&mut c, "SELECT n FROM t ORDER BY id LIMIT 1 OFFSET 1", &[])?,
+        vec![vec![Value::Integer(5)]]
+    );
+    Ok(())
+}
+
+#[test]
 fn zero_column_select_preserves_row_count_and_cardinality_checks() -> mqlite::Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create_new(&dir.path().join("zero_col"), Default::default())?;
