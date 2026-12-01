@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use super::scan::{SourceContext, SourceScan, VisitStep};
+use super::scan::{DecodeBudget, SourceContext, SourceScan, VisitStep};
 use super::{StatementStats, budget, row_size};
 use crate::expr::compare;
 use crate::plan::{Access, Aggregate, HashJoinSpec, Order, PhysicalPlan, Select};
@@ -612,6 +612,34 @@ struct InputRows {
     started: bool,
 }
 
+/// Drop completed hash tables held by deeper join sources so a candidate at an
+/// outer source can use their memory before decoding. Nothing below the outer
+/// source has produced output for the incoming candidate, so replacing those
+/// levels with nested-loop scans preserves row order and multiplicity.
+fn release_hash_tables(levels: &mut [JoinLevel]) -> usize {
+    let mut freed = 0usize;
+    for level in levels {
+        if let JoinLevel::Hash {
+            table,
+            fallback,
+            fallback_scan,
+            probe_key,
+            match_index,
+            probing,
+        } = level
+            && let Some(built) = table.take()
+        {
+            freed = freed.saturating_add(built.bytes);
+            *fallback = true;
+            *fallback_scan = None;
+            *probe_key = None;
+            *match_index = 0;
+            *probing = false;
+        }
+    }
+    freed
+}
+
 impl InputRows {
     fn total_hash_bytes(&self) -> usize {
         self.levels
@@ -720,17 +748,27 @@ impl InputRows {
             let ctx = query.source(depth);
             self.row.truncate(source.offset);
             let outer_live = row_size(&self.row)?;
-            let other_hash = self.total_hash_bytes();
-            // Size the next source's decode allowance from the bytes actually
-            // live in this join: caller-owned values, the accumulated outer
-            // rows and the hash tables built so far. An equal division of the
-            // cap rejects rows that do fit beside a small outer row.
-            let scan_budget = cap
+            let shallow_hash = self.levels[..depth]
+                .iter()
+                .fold(0usize, |acc, lvl| acc.saturating_add(lvl.hash_bytes()));
+            let level_hash = self.levels[depth].hash_bytes();
+            let deeper_hash = self.levels[depth + 1..]
+                .iter()
+                .fold(0usize, |acc, lvl| acc.saturating_add(lvl.hash_bytes()));
+            // Size the next source's live decode allowance from all currently
+            // live bytes: caller-owned values, accumulated outer rows, and live
+            // hash tables. Completed tables strictly below `depth` can be
+            // released before decoding when a wider candidate needs their
+            // budget; hash state at or above `depth` stays charged.
+            let expanded_budget = cap
                 .saturating_sub(retained)
                 .saturating_sub(outer_live)
-                .saturating_sub(other_hash);
+                .saturating_sub(shallow_hash)
+                .saturating_sub(level_hash);
+            let current_budget = expanded_budget.saturating_sub(deeper_hash);
+            let (head, deeper) = self.levels.split_at_mut(depth + 1);
             let mut matched = false;
-            match &mut self.levels[depth] {
+            match &mut head[depth] {
                 JoinLevel::Scan(slot) => {
                     let scan = if let Some(scan) = slot {
                         scan
@@ -744,7 +782,18 @@ impl InputRows {
                             stats,
                         )?)
                     };
-                    if scan.next_into(&ctx, scan_budget, stats, &mut self.scratch)? {
+                    let has_row = if deeper_hash > 0 {
+                        let mut release_deeper = || {
+                            release_hash_tables(deeper);
+                            expanded_budget
+                        };
+                        let mut decode_budget =
+                            DecodeBudget::expandable(current_budget, &mut release_deeper);
+                        scan.next_into_budget(&ctx, &mut decode_budget, stats, &mut self.scratch)?
+                    } else {
+                        scan.next_into(&ctx, current_budget, stats, &mut self.scratch)?
+                    };
+                    if has_row {
                         self.row.append(&mut self.scratch);
                         matched = true;
                     } else {
@@ -778,6 +827,7 @@ impl InputRows {
                         // table may use the headroom left beside the live outer
                         // row and caller-owned bytes; the probe path falls back
                         // to a nested-loop scan when a joined row no longer fits.
+                        let scan_budget = current_budget;
                         let level_cap = hash_budget.min(scan_budget);
                         if level_cap == 0 {
                             *fallback = true;
@@ -792,10 +842,10 @@ impl InputRows {
                                 // The partial table's owned rows, keys and headers
                                 // are live beside the outer row, caller-owned values
                                 // and completed hash tables. Charge them before the
-                                // next decode; if an encoded candidate does not fit
-                                // beside a non-empty partial table, drop the table
-                                // before decoding and fall back to a nested loop so
-                                // queries that fit without hashing still succeed.
+                                // next decode; if a candidate does not fit beside a
+                                // non-empty partial table, drop the table before
+                                // decoding and fall back to a nested loop so queries
+                                // that fit without hashing still succeed.
                                 let allowance = scan_budget.saturating_sub(used);
                                 let has_row = match build_scan.next_into(
                                     &ctx,
@@ -819,34 +869,43 @@ impl InputRows {
                                 else {
                                     // An equality join cannot match a NULL key
                                     // component. Release the decoded candidate
-                                    // before the next pull; a candidate whose
-                                    // decode outgrew the remaining allowance is
-                                    // already over the statement limit.
-                                    if row_size(&self.scratch)? > allowance {
-                                        return Err(Error::new(
-                                            ErrorKind::ResourceLimit,
-                                            "statement memory budget exceeded",
-                                        ));
-                                    }
+                                    // before the next pull. One that no longer
+                                    // fits beside the partial table drops it and
+                                    // replays as a nested loop; only a row that
+                                    // cannot fit without hashing is fatal.
+                                    let row_bytes = row_size(&self.scratch)?;
                                     self.scratch.clear();
+                                    if row_bytes > allowance {
+                                        if row_bytes > scan_budget {
+                                            return Err(Error::new(
+                                                ErrorKind::ResourceLimit,
+                                                "statement memory budget exceeded",
+                                            ));
+                                        }
+                                        exceeded = true;
+                                        break;
+                                    }
                                     continue;
                                 };
                                 let inner_row = std::mem::take(&mut self.scratch);
-                                let bucket = map.entry(key);
-                                let entry_cost = row_size(&inner_row)?
+                                let row_bytes = row_size(&inner_row)?;
+                                let key_overhead = if map.contains_key(&key) {
+                                    0
+                                } else {
+                                    join_key_size(&key).saturating_add(64)
+                                };
+                                let entry_cost = row_bytes
                                     .saturating_add(size_of::<Vec<Value>>())
-                                    .saturating_add(match &bucket {
-                                        std::collections::hash_map::Entry::Occupied(_) => 0,
-                                        std::collections::hash_map::Entry::Vacant(entry) => {
-                                            join_key_size(entry.key()).saturating_add(64)
-                                        }
-                                    });
-                                used = used.saturating_add(entry_cost);
-                                if used > level_cap {
-                                    // A decoded row can outgrow its encoding; charge
-                                    // the partial table with that row before deciding
-                                    // whether only the strategy cap was reached.
-                                    if used > scan_budget {
+                                    .saturating_add(key_overhead);
+                                let next_used = used.saturating_add(entry_cost);
+                                if next_used > level_cap {
+                                    // Hash entry overhead (key, vector header, and
+                                    // map slot) or a partial table can push `next_used`
+                                    // above the remaining budget even though the row
+                                    // itself still fits beside the outer row. Drop the
+                                    // table and replay as a nested loop unless the row
+                                    // alone exceeds `scan_budget`.
+                                    if row_bytes > scan_budget {
                                         return Err(Error::new(
                                             ErrorKind::ResourceLimit,
                                             "statement memory budget exceeded",
@@ -855,7 +914,8 @@ impl InputRows {
                                     exceeded = true;
                                     break;
                                 }
-                                bucket.or_default().push(inner_row);
+                                used = next_used;
+                                map.entry(key).or_default().push(inner_row);
                             }
                             drop(build_scan);
                             if exceeded {
@@ -879,7 +939,23 @@ impl InputRows {
                                 stats,
                             )?)
                         };
-                        if scan.next_into(&ctx, scan_budget, stats, &mut self.scratch)? {
+                        let has_row = if deeper_hash > 0 {
+                            let mut release_deeper = || {
+                                release_hash_tables(deeper);
+                                expanded_budget
+                            };
+                            let mut decode_budget =
+                                DecodeBudget::expandable(current_budget, &mut release_deeper);
+                            scan.next_into_budget(
+                                &ctx,
+                                &mut decode_budget,
+                                stats,
+                                &mut self.scratch,
+                            )?
+                        } else {
+                            scan.next_into(&ctx, current_budget, stats, &mut self.scratch)?
+                        };
+                        if has_row {
                             self.row.append(&mut self.scratch);
                             matched = true;
                         } else {
@@ -896,6 +972,31 @@ impl InputRows {
                             && let Some(rows) = build.map.get(key)
                             && *match_index < rows.len()
                         {
+                            let match_bytes = row_size(&rows[*match_index])?;
+                            let mut needed = outer_live
+                                .saturating_add(match_bytes)
+                                .saturating_add(shallow_hash)
+                                .saturating_add(build.bytes)
+                                .saturating_add(deeper_hash)
+                                .saturating_add(retained);
+                            if needed > cap && deeper_hash > 0 {
+                                let freed = release_hash_tables(deeper);
+                                needed = needed.saturating_sub(freed);
+                            }
+                            if needed > cap {
+                                if *match_index == 0 {
+                                    // Before any match has been emitted for this outer
+                                    // row, release the hash table before cloning the
+                                    // match and replay the probe as a nested-loop scan.
+                                    *table = None;
+                                    *fallback = true;
+                                    *probing = false;
+                                    *probe_key = None;
+                                    *match_index = 0;
+                                    continue;
+                                }
+                                budget(needed, cap)?;
+                            }
                             self.row.extend(rows[*match_index].iter().cloned());
                             *match_index += 1;
                             matched = true;
@@ -910,31 +1011,6 @@ impl InputRows {
             if matched {
                 let row_bytes = row_size(&self.row)?;
                 let total_hash = self.total_hash_bytes();
-                if row_bytes
-                    .saturating_add(total_hash)
-                    .saturating_add(retained)
-                    > cap
-                    && let JoinLevel::Hash {
-                        table,
-                        fallback,
-                        probe_key,
-                        match_index,
-                        probing,
-                        ..
-                    } = &mut self.levels[depth]
-                    && !*fallback
-                    && *match_index == 1
-                {
-                    // Before any match has been emitted for this outer row, release
-                    // the hash table and replay the probe as a nested-loop scan so
-                    // wider outer rows do not hit ResourceLimit unnecessarily.
-                    *table = None;
-                    *fallback = true;
-                    *probing = false;
-                    *probe_key = None;
-                    *match_index = 0;
-                    continue;
-                }
                 budget(
                     row_bytes
                         .saturating_add(total_hash)

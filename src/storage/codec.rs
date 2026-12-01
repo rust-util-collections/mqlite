@@ -717,6 +717,33 @@ pub(crate) fn project_fields_with_layout(
     Ok(fields)
 }
 
+/// Compute the exact owned `Vec<Value>` byte cost of `decode_row_masked`
+/// from already-validated row bytes, without allocating.
+pub(crate) fn masked_owned_size(
+    bytes: &[u8],
+    layout: &RowLayout,
+    mask: &ColumnMask,
+) -> Result<usize> {
+    let mut total = 0usize;
+    for (col, slot) in layout.slots.iter().enumerate() {
+        let payload = if !mask.contains(col) || layout.is_null_trusted(bytes, slot) {
+            0
+        } else {
+            match slot.ty {
+                SqlType::Text | SqlType::Bytea => {
+                    let (s, e) = layout.var_bounds_trusted(bytes, slot.offset_or_var as usize);
+                    e - s
+                }
+                SqlType::Boolean | SqlType::Integer | SqlType::BigInt => 0,
+            }
+        };
+        total = total
+            .checked_add(size_of::<Value>().saturating_add(payload))
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+    }
+    Ok(total)
+}
+
 /// Compute the exact owned `Vec<Value>` byte cost of projecting `projection`
 /// from already-validated row bytes, without allocating.
 pub(crate) fn projected_owned_size(

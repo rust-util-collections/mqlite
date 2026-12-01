@@ -2052,6 +2052,210 @@ fn hash_join_falls_back_before_overbudget_build_decode() -> Result<()> {
 }
 
 #[test]
+fn hash_join_falls_back_when_its_entry_exceeds_the_remaining_budget() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let pad = "p".repeat(1200);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+        c.execute(
+            "CREATE TABLE r(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)",
+            &[],
+        )?;
+        c.execute("INSERT INTO l VALUES (1, 10), (2, 20)", &[])?;
+        c.execute(
+            "INSERT INTO r VALUES (1, 10, $1), (2, 20, $1)",
+            &[ValueRef::Text(&pad)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+    // The residual decodes `pad`, so each inner row owns 1,296 bytes and the
+    // outer row 64. The hash entry additionally owns its Vec header, key and
+    // map slot, which lifts the first build entry above the 1,436 bytes the
+    // 1,500-byte statement budget leaves after the outer row. The 1,296-byte
+    // row itself still fits, so the build must release the partial table and
+    // replay the source as a nested loop instead of failing the statement.
+    let hashed = "SELECT l.id FROM l JOIN r ON l.k = r.k WHERE r.pad IS NOT NULL";
+    let nested = "SELECT l.id FROM l JOIN r ON l.k = r.k + 0 WHERE r.pad IS NOT NULL";
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 1500;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    for (sql, marker) in [(hashed, "HashJoin"), (nested, "NestedLoop")] {
+        let explain = format!("EXPLAIN {sql}");
+        match c.query_optional(explain.as_str(), &[])?.unwrap().get(0) {
+            Some(ValueRef::Text(text)) => assert!(
+                text.contains(marker),
+                "expected a {marker} plan, got: {text}"
+            ),
+            other => panic!("unexpected EXPLAIN value: {other:?}"),
+        }
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next_row()?.is_none());
+        drop(rows);
+    }
+    // At 1,350 bytes the outer and inner rows alone exceed the budget, so the
+    // fallback must still report ResourceLimit rather than bypass the limit.
+    drop(c);
+    db.close()?;
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 1350;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    for (sql, context) in [
+        (hashed, "hash join oversize row"),
+        (nested, "nested-loop oversize row"),
+    ] {
+        expect_resource_limit(&mut c, sql, context)?;
+    }
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn hash_join_releases_a_completed_table_for_a_wider_outer_row() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let pad = "w".repeat(1200);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE l(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)",
+            &[],
+        )?;
+        c.execute("CREATE TABLE r(id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+        c.execute("INSERT INTO l VALUES (1, 10, 'a')", &[])?;
+        c.execute("INSERT INTO l VALUES (2, 20, $1)", &[ValueRef::Text(&pad)])?;
+        c.execute("INSERT INTO r VALUES (1, 10), (2, 20), (3, 20)", &[])?;
+        drop(c);
+        db.close()?;
+    }
+    // The first outer row is narrow, so the 64-byte rows of `r` build a hash
+    // table while it probes. Its match is emitted, then the 1,296-byte second
+    // outer row arrives while that completed table is still live. The executor
+    // must release the completed deeper table before decoding the wide outer
+    // row and replay `r` as a nested loop, returning both matches exactly once.
+    let hashed = "SELECT l.id FROM l JOIN r ON l.k = r.k WHERE l.pad IS NOT NULL";
+    let nested = "SELECT l.id FROM l JOIN r ON l.k = r.k + 0 WHERE l.pad IS NOT NULL";
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 1500;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    for (sql, marker) in [(hashed, "HashJoin"), (nested, "NestedLoop")] {
+        let explain = format!("EXPLAIN {sql}");
+        match c.query_optional(explain.as_str(), &[])?.unwrap().get(0) {
+            Some(ValueRef::Text(text)) => assert!(
+                text.contains(marker),
+                "expected a {marker} plan, got: {text}"
+            ),
+            other => panic!("unexpected EXPLAIN value: {other:?}"),
+        }
+        let mut rows = c.query(sql, &[])?;
+        for expected in [1, 2, 2] {
+            assert_eq!(
+                rows.next_row()?.unwrap().get(0),
+                Some(ValueRef::Integer(expected))
+            );
+        }
+        assert!(rows.next_row()?.is_none());
+        drop(rows);
+    }
+    // At 1,350 bytes the wide row plus even the smallest inner row exceeds the
+    // budget without hashing, so releasing the table must not bypass the limit.
+    drop(c);
+    db.close()?;
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 1350;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    for (sql, context) in [
+        (hashed, "hash join wide outer row"),
+        (nested, "nested-loop wide outer row"),
+    ] {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(1)),
+            "{context}"
+        );
+        let error = rows.next_row().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{context}");
+        assert_eq!(error.sqlstate(), Some("54000"), "{context}");
+        drop(rows);
+    }
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn hash_join_falls_back_before_skipping_an_overbudget_null_key_candidate() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let pad = "p".repeat(1100);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+        c.execute(
+            "CREATE TABLE r(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)",
+            &[],
+        )?;
+        c.execute("INSERT INTO l VALUES (1, 10), (2, 20)", &[])?;
+        c.execute("INSERT INTO r VALUES (1, 10, 'small')", &[])?;
+        c.execute(
+            "INSERT INTO r VALUES (2, NULL, $1)",
+            &[ValueRef::Text(&pad)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+    // The partial table holds the 10-keyed row before the NULL-key candidate
+    // decodes. At 1,500 bytes that candidate's 1,196-byte row no longer fits
+    // in the build allowance left beside the partial table, although it fits
+    // beside the 64-byte outer row. The build must release the table and replay
+    // the source, not reject the statement.
+    let hashed = "SELECT l.id FROM l JOIN r ON l.k = r.k WHERE r.pad IS NOT NULL";
+    let nested = "SELECT l.id FROM l JOIN r ON l.k = r.k + 0 WHERE r.pad IS NOT NULL";
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 1500;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let mut scans = Vec::new();
+    for (sql, marker) in [(hashed, "HashJoin"), (nested, "NestedLoop")] {
+        let explain = format!("EXPLAIN {sql}");
+        match c.query_optional(explain.as_str(), &[])?.unwrap().get(0) {
+            Some(ValueRef::Text(text)) => assert!(
+                text.contains(marker),
+                "expected a {marker} plan, got: {text}"
+            ),
+            other => panic!("unexpected EXPLAIN value: {other:?}"),
+        }
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(rows.next_row()?.is_none());
+        drop(rows);
+        scans.push((marker, c.last_statement_stats().row_scans));
+    }
+    assert!(
+        scans[0].1 > scans[1].1,
+        "expected the hashed plan to replay the source as a nested loop, got {scans:?}"
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
 fn hash_join_releases_skipped_null_key_candidate_before_next_pull() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

@@ -8,8 +8,8 @@ use crate::plan::{Access, AccessPath, KeyRange, Select};
 use crate::storage::{
     PhysicalTable, RangeCursor, StorageBytes,
     codec::{
-        ColumnMask, KeyBytes, decode_row_masked, decode_row_with_layout, push_col_key,
-        read_col_key, validate_col_key_slice,
+        ColumnMask, KeyBytes, decode_row_masked, decode_row_with_layout, masked_owned_size,
+        push_col_key, read_col_key, validate_col_key_slice, validate_row_bytes,
     },
 };
 use crate::txn::TxnView;
@@ -364,10 +364,55 @@ struct BatchedIndex {
     exhausted: bool,
 }
 
+/// Live decode allowance for a [`SourceScan`]. When deeper join hash tables can
+/// be traded for nested-loop replay, `release` drops those tables and returns
+/// the expanded allowance *before* any candidate allocation occurs.
+pub(super) struct DecodeBudget<'a> {
+    current: usize,
+    release: Option<&'a mut dyn FnMut() -> usize>,
+}
+
+impl<'a> DecodeBudget<'a> {
+    pub(super) fn fixed(limit: usize) -> Self {
+        Self {
+            current: limit,
+            release: None,
+        }
+    }
+
+    pub(super) fn expandable(limit: usize, release: &'a mut dyn FnMut() -> usize) -> Self {
+        Self {
+            current: limit,
+            release: Some(release),
+        }
+    }
+
+    pub(super) fn limit(&self) -> usize {
+        self.current
+    }
+
+    /// Drop releasable deeper hash tables if `needed` exceeds the current live
+    /// allowance, without failing if `needed` is only a conservative upper bound.
+    fn prepare_for(&mut self, needed: usize) {
+        if needed > self.current
+            && let Some(release) = self.release.as_deref_mut()
+        {
+            self.current = release();
+            self.release = None;
+        }
+    }
+
+    /// Ensure `needed` fits within the live decode allowance, releasing deeper
+    /// hash tables first when available.
+    pub(super) fn reserve(&mut self, needed: usize) -> Result<()> {
+        self.prepare_for(needed);
+        super::budget(needed, self.current)
+    }
+}
+
 /// One refill request for a [`BatchedIndex`] scan.
 struct BatchFetch<'a> {
     index: &'a Index,
-    budget: usize,
     cap: usize,
     filter: Option<&'a Select>,
 }
@@ -379,47 +424,52 @@ impl BatchedIndex {
         &mut self,
         ctx: &SourceContext<'_>,
         fetch: &BatchFetch<'_>,
+        budget: &mut DecodeBudget<'_>,
         stats: &mut StatementStats,
         scratch: &mut Vec<Value>,
     ) -> Result<()> {
-        let BatchFetch {
-            index,
-            budget,
-            cap,
-            filter,
-        } = *fetch;
+        let BatchFetch { index, cap, filter } = *fetch;
         let mut keys = smallvec::SmallVec::<[KeyBytes; MAX_BATCH_KEYS]>::new();
         let table_prefix = ctx.table.id.to_be_bytes();
-        let byte_cap = (budget / 4).max(1);
         let mut batch_bytes = 0usize;
         while keys.len() < cap {
-            let step = self.range.next(ctx.txn.native()?, budget, |key, value| {
-                stats.index_visits += 1;
-                super::budget(key.len().saturating_add(value.len()), budget)?;
-                let pk = if let Some(select) = filter {
-                    scratch.clear();
-                    let pk = decode_index_entry_masked(
-                        ctx.table,
-                        index,
-                        key,
-                        value,
-                        &ColumnMask::all(),
-                        scratch,
-                    )?;
-                    super::budget(super::row_size(scratch)?, budget)?;
-                    let matched = super::query::matches_predicate(select, scratch, ctx.params)?;
-                    scratch.clear();
-                    if !matched {
-                        return Ok(None);
-                    }
-                    pk
-                } else {
-                    validate_and_extract_pk(ctx.table, index, key, value)?
-                };
-                let mut row_id = KeyBytes::from_slice(&table_prefix);
-                row_id.extend_from_slice(pk);
-                Ok(Some(row_id))
-            });
+            let step = self.range.next_with(
+                ctx.txn.native()?,
+                budget,
+                |b, len| b.reserve(len),
+                |b, key, value| {
+                    stats.index_visits += 1;
+                    let entry_len = key.len().saturating_add(value.len());
+                    b.reserve(entry_len)?;
+                    let pk = if let Some(select) = filter {
+                        scratch.clear();
+                        let decoded_upper = entry_len.saturating_add(
+                            ctx.table.columns.len().saturating_mul(size_of::<Value>()),
+                        );
+                        b.prepare_for(decoded_upper);
+                        let pk = decode_index_entry_masked(
+                            ctx.table,
+                            index,
+                            key,
+                            value,
+                            &ColumnMask::all(),
+                            scratch,
+                        )?;
+                        b.reserve(super::row_size(scratch)?)?;
+                        let matched = super::query::matches_predicate(select, scratch, ctx.params)?;
+                        scratch.clear();
+                        if !matched {
+                            return Ok(None);
+                        }
+                        pk
+                    } else {
+                        validate_and_extract_pk(ctx.table, index, key, value)?
+                    };
+                    let mut row_id = KeyBytes::from_slice(&table_prefix);
+                    row_id.extend_from_slice(pk);
+                    Ok(Some(row_id))
+                },
+            );
             match step {
                 Ok(Some(Some(row_id))) => {
                     // Account for both `keys` and the physical key buffer built by `read_many_pinned`.
@@ -428,8 +478,9 @@ impl BatchedIndex {
                         .saturating_mul(2)
                         .saturating_add(size_of::<KeyBytes>() * 2 + 64);
                     if keys.is_empty() {
-                        super::budget(row_id.len(), budget)?;
+                        budget.reserve(row_id.len())?;
                     }
+                    let byte_cap = (budget.limit() / 4).max(1);
                     keys.push(row_id);
                     batch_bytes = batch_bytes.saturating_add(key_cost);
                     if batch_bytes >= byte_cap {
@@ -572,14 +623,15 @@ impl SourceScan {
                             cur
                         }
                     };
+                    let mut refill_budget = DecodeBudget::fixed(scan_budget);
                     batched.refill(
                         ctx,
                         &BatchFetch {
                             index,
-                            budget: scan_budget,
                             cap,
                             filter: ctx.access.index_residual.then_some(select),
                         },
+                        &mut refill_budget,
                         stats,
                         row,
                     )?;
@@ -648,6 +700,16 @@ impl SourceScan {
         stats: &mut StatementStats,
         row: &mut Vec<Value>,
     ) -> Result<bool> {
+        self.next_into_budget(ctx, &mut DecodeBudget::fixed(budget), stats, row)
+    }
+
+    pub(super) fn next_into_budget(
+        &mut self,
+        ctx: &SourceContext<'_>,
+        budget: &mut DecodeBudget<'_>,
+        stats: &mut StatementStats,
+        row: &mut Vec<Value>,
+    ) -> Result<bool> {
         let txn = ctx.txn;
         let table = ctx.table;
         let access = ctx.access;
@@ -671,10 +733,14 @@ impl SourceScan {
                             let Some(primary) = value else {
                                 return Ok(false);
                             };
-                            super::budget(key.len().saturating_add(primary.len()), budget)?;
+                            let entry_len = key.len().saturating_add(primary.len());
+                            budget.reserve(entry_len)?;
                             if access.covered {
+                                budget.prepare_for(entry_len.saturating_add(
+                                    table.columns.len().saturating_mul(size_of::<Value>()),
+                                ));
                                 decode_index_masked(table, index, &key, Some(primary), mask, row)?;
-                                super::budget(super::row_size(row)?, budget)?;
+                                budget.reserve(super::row_size(row)?)?;
                             } else {
                                 let pk = validate_and_extract_pk_parts(
                                     table,
@@ -708,17 +774,17 @@ impl SourceScan {
                     if batched.exhausted {
                         return Ok(false);
                     }
-                    let budget_cap = batch_key_limit(budget, batched.max_row_len);
+                    let budget_cap = batch_key_limit(budget.limit(), batched.max_row_len);
                     let cap = batched.batch_size.min(budget_cap);
                     batched.batch_size = (batched.batch_size * 2).min(MAX_BATCH_KEYS);
                     batched.refill(
                         ctx,
                         &BatchFetch {
                             index,
-                            budget,
                             cap,
                             filter: None,
                         },
+                        budget,
                         stats,
                         row,
                     )?;
@@ -732,9 +798,8 @@ impl SourceScan {
                 let Some(bytes) = batched.pending.pop_front().unwrap() else {
                     return Err(missing_row());
                 };
-                super::budget(bytes.as_slice().len(), budget)?;
                 let trusted = bytes.is_validated_for(table.id);
-                decode_row_masked(bytes.as_slice(), &table.layout, mask, trusted, row)?;
+                decode_checked_row(bytes.as_slice(), table, mask, trusted, budget, row)?;
                 if !trusted {
                     bytes.mark_validated_for(table.id);
                 }
@@ -742,25 +807,36 @@ impl SourceScan {
             }
             State::Range(range) => {
                 let item = match &access.path {
-                    AccessPath::RowRange => range.next(txn.native()?, budget, |_, bytes| {
-                        stats.row_visits += 1;
-                        super::budget(bytes.len(), budget)?;
-                        decode_row_masked(bytes, &table.layout, mask, false, row)
-                    }),
-                    AccessPath::IndexRange(index) => {
-                        range.next(txn.native()?, budget, |key, value| {
+                    AccessPath::RowRange => range.next_with(
+                        txn.native()?,
+                        budget,
+                        |b, len| b.reserve(len),
+                        |b, _, bytes| {
+                            stats.row_visits += 1;
+                            decode_checked_row(bytes, table, mask, false, b, row)
+                        },
+                    ),
+                    AccessPath::IndexRange(index) => range.next_with(
+                        txn.native()?,
+                        budget,
+                        |b, len| b.reserve(len),
+                        |b, key, value| {
                             stats.index_visits += 1;
-                            super::budget(key.len().saturating_add(value.len()), budget)?;
+                            let entry_len = key.len().saturating_add(value.len());
+                            b.reserve(entry_len)?;
                             if access.covered {
+                                b.prepare_for(entry_len.saturating_add(
+                                    table.columns.len().saturating_mul(size_of::<Value>()),
+                                ));
                                 decode_index_entry_masked(table, index, key, value, mask, row)?;
-                                super::budget(super::row_size(row)?, budget)?;
+                                b.reserve(super::row_size(row)?)?;
                             } else {
                                 let pk = validate_and_extract_pk(table, index, key, value)?;
-                                fetch_primary(txn, table, pk, mask, budget, row, stats)?;
+                                fetch_primary(txn, table, pk, mask, b, row, stats)?;
                             }
                             Ok(())
-                        })
-                    }
+                        },
+                    ),
                     _ => {
                         return Err(Error::new(
                             ErrorKind::InvalidState,
@@ -774,20 +850,36 @@ impl SourceScan {
     }
 }
 
+pub(super) fn decode_checked_row(
+    bytes: &[u8],
+    table: &Table,
+    mask: &ColumnMask,
+    trusted: bool,
+    budget: &mut DecodeBudget<'_>,
+    row: &mut Vec<Value>,
+) -> Result<()> {
+    budget.reserve(bytes.len())?;
+    if !trusted {
+        validate_row_bytes(bytes, &table.layout)?;
+    }
+    let decoded_bytes = masked_owned_size(bytes, &table.layout, mask)?;
+    budget.reserve(decoded_bytes)?;
+    decode_row_masked(bytes, &table.layout, mask, true, row)
+}
+
 fn get_row_into(
     txn: &TxnView,
     table: &Table,
     key: &[u8],
     mask: &ColumnMask,
-    budget: usize,
+    budget: &mut DecodeBudget<'_>,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
 ) -> Result<bool> {
     stats.row_gets += 1;
     txn.with_value(PhysicalTable::Rows, key, |value| {
         if let Some(value) = value {
-            super::budget(value.len(), budget)?;
-            decode_row_masked(value, &table.layout, mask, false, row)?;
+            decode_checked_row(value, table, mask, false, budget, row)?;
             Ok(true)
         } else {
             Ok(false)
@@ -800,7 +892,7 @@ fn fetch_primary(
     table: &Table,
     primary: &[u8],
     mask: &ColumnMask,
-    budget: usize,
+    budget: &mut DecodeBudget<'_>,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
 ) -> Result<()> {
@@ -847,12 +939,13 @@ fn filtered_index_row(
     // Release decoded index columns before fetching and validating the base
     // row; `primary` borrows from the encoded index entry, not from `row`.
     row.clear();
+    let mut base_budget = DecodeBudget::fixed(limit.saturating_sub(retained));
     fetch_primary(
         ctx.txn,
         table,
         primary,
         ctx.mask,
-        limit.saturating_sub(retained),
+        &mut base_budget,
         row,
         stats,
     )?;
@@ -956,14 +1049,15 @@ pub(super) fn visit_range(
                                 cur
                             }
                         };
+                        let mut refill_budget = DecodeBudget::fixed(scan_budget);
                         batched.refill(
                             ctx,
                             &BatchFetch {
                                 index,
-                                budget: scan_budget,
                                 cap,
                                 filter: access.index_residual.then_some(select),
                             },
+                            &mut refill_budget,
                             stats,
                             &mut row,
                         )?;
@@ -1027,7 +1121,8 @@ pub(super) fn visit_range(
                     super::budget(super::row_size(&row)?.saturating_add(retained), limit)?;
                 } else {
                     let primary = validate_and_extract_pk(table, index, key, value)?;
-                    fetch_primary(txn, table, primary, mask, scan_budget, &mut row, stats)?;
+                    let mut base_budget = DecodeBudget::fixed(scan_budget);
+                    fetch_primary(txn, table, primary, mask, &mut base_budget, &mut row, stats)?;
                 }
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))
             };

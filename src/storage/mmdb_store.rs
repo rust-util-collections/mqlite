@@ -2675,13 +2675,37 @@ impl RangeCursor {
     pub(crate) fn next<T>(
         &mut self,
         txn: &StorageTxn,
-        budget: usize,
+        mut budget: usize,
         read: impl FnOnce(&[u8], &[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        self.next_with(
+            txn,
+            &mut budget,
+            |limit, len| {
+                if len > *limit {
+                    Err(Error::new(
+                        ErrorKind::ResourceLimit,
+                        "scan item exceeds statement budget",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |_, key, value| read(key, value),
+        )
+    }
+
+    pub(crate) fn next_with<B, T>(
+        &mut self,
+        txn: &StorageTxn,
+        budget: &mut B,
+        check_key: impl FnOnce(&mut B, usize) -> Result<()>,
+        read: impl FnOnce(&mut B, &[u8], &[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
         match &mut self.state {
             ScanState::Empty => Ok(None),
             ScanState::Read(iterator) => step(iterator, self.reverse)?
-                .map(|(key, value)| read(&key[1..], value))
+                .map(|(key, value)| read(budget, &key[1..], value))
                 .transpose(),
             ScanState::Write {
                 interval,
@@ -2708,15 +2732,12 @@ impl RangeCursor {
                         return Ok(None);
                     }
                     let raw_key = native.key().unwrap();
-                    if raw_key.len() > 33 && raw_key.len() - 1 > budget {
-                        return Err(Error::new(
-                            ErrorKind::ResourceLimit,
-                            "scan item exceeds statement budget",
-                        ));
+                    if raw_key.len() > 33 {
+                        check_key(budget, raw_key.len() - 1)?;
                     }
                     let key_buf = super::codec::KeyBytes::from_slice(&raw_key[1..]);
                     let value = native.value().unwrap();
-                    return read(key_buf.as_slice(), value).map(Some);
+                    return read(budget, key_buf.as_slice(), value).map(Some);
                 }
                 if *native_started && !*native_ready && last_overlay.is_none() {
                     if *native_done {
@@ -2785,18 +2806,15 @@ impl RangeCursor {
                             *last_overlay = Some(staged_key.clone());
                         }
                         if let Some(value) = staged_val {
-                            return read(&staged_key[1..], value).map(Some);
+                            return read(budget, &staged_key[1..], value).map(Some);
                         }
                         continue;
                     }
                     drop(overlay);
                     *native_ready = false;
                     let raw_key = native.key().unwrap();
-                    if raw_key.len() > 33 && raw_key.len() - 1 > budget {
-                        return Err(Error::new(
-                            ErrorKind::ResourceLimit,
-                            "scan item exceeds statement budget",
-                        ));
+                    if raw_key.len() > 33 {
+                        check_key(budget, raw_key.len() - 1)?;
                     }
                     if let Some(buf) = last_overlay.as_mut() {
                         buf.clear();
@@ -2806,7 +2824,7 @@ impl RangeCursor {
                     }
                     let key_suffix = &last_overlay.as_deref().unwrap()[1..];
                     let value = native.value().unwrap();
-                    return read(key_suffix, value).map(Some);
+                    return read(budget, key_suffix, value).map(Some);
                 }
             }
         }
