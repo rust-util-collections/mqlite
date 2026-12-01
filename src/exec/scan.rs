@@ -342,9 +342,6 @@ enum State {
     BatchedIndex {
         range: Box<RangeCursor>,
         pending: VecDeque<Option<StorageBytes>>,
-        /// Dedicated scratch buffer for index-key decoding so non-index payloads
-        /// from previously decoded base rows are never retained and charged.
-        index_scratch: Vec<Value>,
         /// Deferred candidate error so earlier qualifying rows in the batch are
         /// delivered in order before surfacing a later row's error.
         deferred_error: Option<Error>,
@@ -398,7 +395,6 @@ impl SourceScan {
                     State::BatchedIndex {
                         range: cursor,
                         pending: VecDeque::new(),
-                        index_scratch: Vec::new(),
                         deferred_error: None,
                         batch_size: 4,
                         max_row_len,
@@ -439,6 +435,11 @@ impl SourceScan {
     ///
     /// When `remaining` is `Some(n)`, batched base-row fetches are capped at
     /// `min(32, n)`, mathematically guaranteeing zero overfetch past `OFFSET + LIMIT`.
+    ///
+    /// `retained` is owned working data that the caller already holds live
+    /// (owned parameters, a retained projection, pending groups, or buffered output).
+    /// Any previous decoded candidate in `row` is released before reading the next
+    /// storage entry, and every candidate is charged together with `retained`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn next_matching(
         &mut self,
@@ -449,14 +450,15 @@ impl SourceScan {
         params: Params<'_>,
         stats: &mut StatementStats,
         remaining: Option<usize>,
+        retained: usize,
         row: &mut Vec<Value>,
     ) -> Result<bool> {
         let table = &select.sources[0].table;
         let limit = txn.statement_limit();
+        let scan_budget = limit.saturating_sub(retained);
         if let State::BatchedIndex {
             range,
             pending,
-            index_scratch,
             deferred_error,
             batch_size,
             max_row_len,
@@ -466,8 +468,12 @@ impl SourceScan {
             let AccessPath::IndexRange(index) = &access.path else {
                 unreachable!()
             };
-            let budget_cap = batch_key_limit(limit, *max_row_len);
+            let budget_cap = batch_key_limit(scan_budget, *max_row_len);
             loop {
+                // Release any previously decoded row before refilling or
+                // decoding the next pending base row so dead payloads do not
+                // coexist with storage bytes or index-filter scratch.
+                row.clear();
                 if pending.is_empty() {
                     if let Some(err) = deferred_error.take() {
                         return Err(err);
@@ -489,11 +495,11 @@ impl SourceScan {
                         txn,
                         table,
                         index,
-                        limit,
+                        scan_budget,
                         stats,
                         cap,
                         access.index_residual.then_some((select, params)),
-                        index_scratch,
+                        row,
                         pending,
                         deferred_error,
                         exhausted,
@@ -508,13 +514,13 @@ impl SourceScan {
                 let Some(bytes) = pending.pop_front().unwrap() else {
                     return Err(missing_row());
                 };
-                super::budget(bytes.as_slice().len(), limit)?;
+                super::budget(bytes.as_slice().len().saturating_add(retained), limit)?;
                 let trusted = bytes.is_validated_for(table.id);
                 decode_row_masked(bytes.as_slice(), &table.layout, mask, trusted, row)?;
                 if !trusted {
                     bytes.mark_validated_for(table.id);
                 }
-                super::budget(super::row_size(row)?, limit)?;
+                super::budget(super::row_size(row)?.saturating_add(retained), limit)?;
                 if access.exact_predicate
                     || access.index_residual
                     || super::query::matches_predicate(select, row, params)?
@@ -527,19 +533,27 @@ impl SourceScan {
             let State::Range(range) = &mut self.state else {
                 // NULL bounds can make a planned index range empty.
                 debug_assert!(matches!(self.state, State::Empty));
+                row.clear();
                 return Ok(false);
             };
-            while let Some(accepted) = range.next(txn.native()?, limit, |key, value| {
-                filtered_index_row(txn, select, access, mask, params, key, value, stats, row)
-            })? {
+            loop {
+                row.clear();
+                let Some(accepted) = range.next(txn.native()?, scan_budget, |key, value| {
+                    filtered_index_row(
+                        txn, select, access, mask, params, key, value, retained, stats, row,
+                    )
+                })?
+                else {
+                    break;
+                };
                 if accepted {
-                    super::budget(super::row_size(row)?, limit)?;
+                    super::budget(super::row_size(row)?.saturating_add(retained), limit)?;
                     return Ok(true);
                 }
             }
         } else {
-            while self.next_into(txn, table, access, mask, limit, stats, row)? {
-                super::budget(super::row_size(row)?, limit)?;
+            while self.next_into(txn, table, access, mask, scan_budget, stats, row)? {
+                super::budget(super::row_size(row)?.saturating_add(retained), limit)?;
                 if access.exact_predicate || super::query::matches_predicate(select, row, params)? {
                     return Ok(true);
                 }
@@ -559,6 +573,9 @@ impl SourceScan {
         stats: &mut StatementStats,
         row: &mut Vec<Value>,
     ) -> Result<bool> {
+        // Release any previous decoded row before reading or validating the
+        // next encoded entry so dead payloads do not coexist with storage bytes.
+        row.clear();
         match &mut self.state {
             State::Empty => Ok(false),
             State::Point(_) => {
@@ -601,7 +618,6 @@ impl SourceScan {
             State::BatchedIndex {
                 range,
                 pending,
-                index_scratch,
                 deferred_error,
                 batch_size,
                 max_row_len,
@@ -632,7 +648,7 @@ impl SourceScan {
                         stats,
                         cap,
                         None,
-                        index_scratch,
+                        row,
                         pending,
                         deferred_error,
                         exhausted,
@@ -713,6 +729,7 @@ fn refill_batched_index(
             stats.index_visits += 1;
             super::budget(key.len().saturating_add(value.len()), budget)?;
             let pk = if let Some((select, params)) = filter {
+                scratch.clear();
                 let pk = decode_index_entry_masked(
                     table,
                     index,
@@ -722,7 +739,9 @@ fn refill_batched_index(
                     scratch,
                 )?;
                 super::budget(super::row_size(scratch)?, budget)?;
-                if !super::query::matches_predicate(select, scratch, params)? {
+                let matched = super::query::matches_predicate(select, scratch, params)?;
+                scratch.clear();
+                if !matched {
                     return Ok(None);
                 }
                 pk
@@ -820,6 +839,7 @@ fn filtered_index_row(
     params: Params<'_>,
     key: &[u8],
     value: &[u8],
+    retained: usize,
     stats: &mut StatementStats,
     row: &mut Vec<Value>,
 ) -> Result<bool> {
@@ -829,16 +849,33 @@ fn filtered_index_row(
     let table = &select.sources[0].table;
     let limit = txn.statement_limit();
     stats.index_visits += 1;
-    super::budget(key.len().saturating_add(value.len()), limit)?;
-    // Clear any previously fetched base-row payloads before decoding the next
-    // index key so stale non-index columns are not charged against this candidate.
-    row.fill(Value::Null);
+    // Release any previously fetched base-row payloads before validating the
+    // next index entry so stale values neither stay live nor get charged.
+    row.clear();
+    super::budget(
+        key.len()
+            .saturating_add(value.len())
+            .saturating_add(retained),
+        limit,
+    )?;
     let primary = decode_index_entry_masked(table, index, key, value, &ColumnMask::all(), row)?;
-    super::budget(super::row_size(row)?, limit)?;
+    super::budget(super::row_size(row)?.saturating_add(retained), limit)?;
     if !super::query::matches_predicate(select, row, params)? {
+        row.clear();
         return Ok(false);
     }
-    fetch_primary(txn, table, primary, mask, limit, row, stats)?;
+    // Release decoded index columns before fetching and validating the base
+    // row; `primary` borrows from the encoded index entry, not from `row`.
+    row.clear();
+    fetch_primary(
+        txn,
+        table,
+        primary,
+        mask,
+        limit.saturating_sub(retained),
+        row,
+        stats,
+    )?;
     Ok(true)
 }
 
@@ -854,6 +891,11 @@ pub(super) enum VisitStep {
 
 /// A scoped native scan amortizes cursor setup and avoids detached guard
 /// references when the plan can consume a bounded range in one call.
+///
+/// `retained` is the caller's live output reservation. The previous decoded
+/// row is released before each candidate is validated, and every candidate is
+/// charged beside `retained` (including candidates rejected by an index-side
+/// residual before the visit closure runs).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn visit_range(
     txn: &TxnView,
@@ -864,11 +906,13 @@ pub(super) fn visit_range(
     stats: &mut StatementStats,
     physical_limit: Option<usize>,
     qualifying_limit: Option<usize>,
+    retained: usize,
     mut visit: impl FnMut(&[Value]) -> Result<VisitStep>,
 ) -> Result<()> {
     use std::ops::Bound;
     let table = &select.sources[0].table;
     let limit = txn.statement_limit();
+    let scan_budget = limit.saturating_sub(retained);
     let range = access.range(table, &[], params)?;
     let KeyRange::Range { lower, upper } = range else {
         if matches!(range, KeyRange::Empty) {
@@ -886,7 +930,8 @@ pub(super) fn visit_range(
             stats.row_scans += 1;
             txn.visit(PhysicalTable::Rows, bounds, access.reverse, |_, value| {
                 stats.row_visits += 1;
-                super::budget(value.len(), limit)?;
+                row.clear();
+                super::budget(value.len().saturating_add(retained), limit)?;
                 decode_row_masked(value, &table.layout, mask, false, &mut row)?;
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))
             })
@@ -905,13 +950,13 @@ pub(super) fn visit_range(
                     access.reverse,
                 )?;
                 let mut pending = VecDeque::new();
-                let mut index_scratch = Vec::new();
                 let mut deferred_error = None;
                 let mut exhausted = false;
                 let mut remaining = qualifying_limit;
                 let mut batch_size = 4usize;
-                let budget_cap = batch_key_limit(limit, max_row_len);
+                let budget_cap = batch_key_limit(scan_budget, max_row_len);
                 loop {
+                    row.clear();
                     if pending.is_empty() {
                         if let Some(err) = deferred_error.take() {
                             return Err(err);
@@ -933,11 +978,11 @@ pub(super) fn visit_range(
                             txn,
                             table,
                             index,
-                            limit,
+                            scan_budget,
                             stats,
                             cap,
                             access.index_residual.then_some((select, params)),
-                            &mut index_scratch,
+                            &mut row,
                             &mut pending,
                             &mut deferred_error,
                             &mut exhausted,
@@ -952,7 +997,7 @@ pub(super) fn visit_range(
                     let Some(bytes) = pending.pop_front().unwrap() else {
                         return Err(missing_row());
                     };
-                    super::budget(bytes.as_slice().len(), limit)?;
+                    super::budget(bytes.as_slice().len().saturating_add(retained), limit)?;
                     let trusted = bytes.is_validated_for(table.id);
                     decode_row_masked(bytes.as_slice(), &table.layout, mask, trusted, &mut row)?;
                     if !trusted {
@@ -979,11 +1024,11 @@ pub(super) fn visit_range(
                     access.reverse,
                     |key, value| {
                         if filtered_index_row(
-                            txn, select, access, mask, params, key, value, stats, &mut row,
+                            txn, select, access, mask, params, key, value, retained, stats,
+                            &mut row,
                         )? {
                             let cont = !matches!(visit(&row)?, VisitStep::Stop);
-                            // Clear base-row payloads before the next index-only residual probe.
-                            row.fill(Value::Null);
+                            row.clear();
                             Ok(cont)
                         } else {
                             Ok(true)
@@ -993,13 +1038,19 @@ pub(super) fn visit_range(
             }
             let read = |key: &[u8], value: &[u8]| {
                 stats.index_visits += 1;
-                super::budget(key.len().saturating_add(value.len()), limit)?;
+                row.clear();
+                super::budget(
+                    key.len()
+                        .saturating_add(value.len())
+                        .saturating_add(retained),
+                    limit,
+                )?;
                 if access.covered {
                     decode_index_entry_masked(table, index, key, value, mask, &mut row)?;
-                    super::budget(super::row_size(&row)?, limit)?;
+                    super::budget(super::row_size(&row)?.saturating_add(retained), limit)?;
                 } else {
                     let primary = validate_and_extract_pk(table, index, key, value)?;
-                    fetch_primary(txn, table, primary, mask, limit, &mut row, stats)?;
+                    fetch_primary(txn, table, primary, mask, scan_budget, &mut row, stats)?;
                 }
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))
             };

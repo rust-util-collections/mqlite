@@ -61,11 +61,15 @@ impl QueryStream {
         })
     }
 
+    /// `retained` is an owned projection that the caller still holds while
+    /// this pull runs (the first row of a cardinality probe). It is charged
+    /// beside owned parameters through every candidate and projection check.
     pub(super) fn advance(
         &mut self,
         txn: &TxnView,
         stats: &mut StatementStats,
         output: &mut Vec<Value>,
+        retained: usize,
     ) -> Result<bool> {
         // The caller still holds the previously projected row here. Release it
         // before any input pull so its payload is gone before the next decoded
@@ -85,7 +89,7 @@ impl QueryStream {
             unreachable!()
         };
         let cap = txn.statement_limit();
-        let params_bytes = row_size(&self.params)?;
+        let extra_live = row_size(&self.params)?.saturating_add(retained);
         with_params(&self.params, |params| {
             loop {
                 debug_assert!(
@@ -106,12 +110,13 @@ impl QueryStream {
                     params,
                     stats,
                     remaining,
+                    extra_live,
                 )?
                 else {
                     return Ok(false);
                 };
                 let base_live = row_size(row)?
-                    .saturating_add(params_bytes)
+                    .saturating_add(extra_live)
                     .saturating_add(hash_bytes);
                 budget(base_live, cap)?;
                 if self.offset > 0 {
@@ -178,11 +183,14 @@ impl StreamAggCursor {
         })
     }
 
+    /// `retained` is an owned projection that the caller still holds across
+    /// this pull; it is charged with owned parameters and the pending group.
     pub(super) fn advance(
         &mut self,
         txn: &TxnView,
         stats: &mut StatementStats,
         output: &mut Vec<Value>,
+        retained: usize,
     ) -> Result<bool> {
         // Release the previous projected row before any input pull or boundary
         // handling; the caller cannot observe it once it re-enters the cursor.
@@ -202,25 +210,35 @@ impl StreamAggCursor {
             unreachable!()
         };
         let cap = txn.statement_limit();
-        let params_bytes = row_size(&self.params)?;
+        let extra_live = row_size(&self.params)?.saturating_add(retained);
         with_params(&self.params, |params| {
             loop {
                 if let Some(bkey) = self.boundary_key.take() {
                     let row = &self.input.row;
                     let mut next_group = Group::new(statement);
                     next_group.add(statement, row, params)?;
-                    let live = params_bytes
+                    let live = extra_live
                         .saturating_add(group_cost(&bkey, &next_group)?)
                         .saturating_add(row_size(row)?)
                         .saturating_add(self.input.total_hash_bytes());
                     budget(live, cap)?;
                     self.pending_key = Some(bkey);
                     self.pending_group = Some(next_group);
+                    // The boundary row has been folded into the new group, so
+                    // the input buffer can release it before the next candidate
+                    // is validated and decoded.
+                    self.input.row.clear();
                 }
                 debug_assert!(
                     output.is_empty(),
                     "the previous projected row must be released before the next input pull"
                 );
+                // The pending group remains owned while the next candidate is
+                // decoded and tested against the residual predicate.
+                let pending_bytes = match (self.pending_key.as_ref(), self.pending_group.as_ref()) {
+                    (Some(key), Some(group)) => group_cost(key, group)?,
+                    _ => 0,
+                };
                 match self.input.next(
                     statement,
                     access,
@@ -230,6 +248,7 @@ impl StreamAggCursor {
                     params,
                     stats,
                     None,
+                    extra_live.saturating_add(pending_bytes),
                 )? {
                     Some(row) => {
                         if let Some(pkey) = self.pending_key.as_ref()
@@ -237,7 +256,7 @@ impl StreamAggCursor {
                         {
                             let group = self.pending_group.as_mut().unwrap();
                             group.add(statement, row, params)?;
-                            let live = params_bytes
+                            let live = extra_live
                                 .saturating_add(group_cost(
                                     self.pending_key.as_ref().unwrap(),
                                     group,
@@ -251,7 +270,7 @@ impl StreamAggCursor {
                         if self.pending_group.is_none() {
                             let mut next_group = Group::new(statement);
                             next_group.add(statement, row, params)?;
-                            let live = params_bytes
+                            let live = extra_live
                                 .saturating_add(group_cost(&key, &next_group)?)
                                 .saturating_add(row_size(row)?)
                                 .saturating_add(self.input.total_hash_bytes());
@@ -266,7 +285,7 @@ impl StreamAggCursor {
                             .saturating_add(row_size(row)?)
                             .saturating_add(2 * size_of::<Vec<Value>>());
                         let fgroup_bytes = group_cost(&fkey, &fgroup)?;
-                        let base_live = params_bytes
+                        let base_live = extra_live
                             .saturating_add(fgroup_bytes)
                             .saturating_add(boundary_bytes)
                             .saturating_add(self.input.total_hash_bytes());
@@ -312,7 +331,7 @@ impl StreamAggCursor {
                         {
                             return Ok(false);
                         }
-                        let base_live = params_bytes
+                        let base_live = extra_live
                             .saturating_add(group_cost(&fkey, &fgroup)?)
                             .saturating_add(self.input.total_hash_bytes());
                         budget(base_live, cap)?;
@@ -591,6 +610,7 @@ impl InputRows {
         params: Params<'_>,
         stats: &mut StatementStats,
         remaining: Option<usize>,
+        retained: usize,
     ) -> Result<Option<(&'a [Value], usize)>> {
         if self
             .next(
@@ -602,6 +622,7 @@ impl InputRows {
                 params,
                 stats,
                 remaining,
+                retained,
             )?
             .is_none()
         {
@@ -622,6 +643,7 @@ impl InputRows {
         params: Params<'_>,
         stats: &mut StatementStats,
         remaining: Option<usize>,
+        retained: usize,
     ) -> Result<Option<&'a [Value]>> {
         if self.done {
             return Ok(None);
@@ -656,6 +678,7 @@ impl InputRows {
                 params,
                 stats,
                 remaining,
+                retained,
                 &mut self.row,
             )? {
                 return Ok(Some(&self.row));
@@ -690,7 +713,6 @@ impl InputRows {
         let hash_level_count = hash_joins.iter().filter(|h| h.is_some()).count().max(1);
         let cap = txn.statement_limit();
         let hash_budget = (cap / 2 / hash_level_count).max(1);
-        let scan_budget = (cap / select.sources.len()).max(1);
         loop {
             let depth = self.depth;
             let source = &select.sources[depth];
@@ -699,6 +721,14 @@ impl InputRows {
             self.row.truncate(source.offset);
             let outer_live = row_size(&self.row)?;
             let other_hash = self.total_hash_bytes();
+            // Size the next source's decode allowance from the bytes actually
+            // live in this join: caller-owned values, the accumulated outer
+            // rows and the hash tables built so far. An equal division of the
+            // cap rejects rows that do fit beside a small outer row.
+            let scan_budget = cap
+                .saturating_sub(retained)
+                .saturating_sub(outer_live)
+                .saturating_sub(other_hash);
             let mut matched = false;
             match &mut self.levels[depth] {
                 JoinLevel::Scan(slot) => {
@@ -752,14 +782,11 @@ impl InputRows {
                         continue;
                     }
                     if !*fallback && table.is_none() {
-                        // Lazily build the inner hash table on first probe. Account for
-                        // the live outer row and any existing hash tables so the build
-                        // falls back cleanly before emitting any row if space is tight.
-                        let level_cap = hash_budget.min(
-                            cap.saturating_sub(other_hash)
-                                .saturating_sub(outer_live)
-                                .saturating_sub(scan_budget),
-                        );
+                        // Lazily build the inner hash table on first probe. The
+                        // table may use the headroom left beside the live outer
+                        // row and caller-owned bytes; the probe path falls back
+                        // to a nested-loop scan when a joined row no longer fits.
+                        let level_cap = hash_budget.min(scan_budget);
                         if level_cap == 0 {
                             *fallback = true;
                         } else {
@@ -769,17 +796,50 @@ impl InputRows {
                                 HashMap::default();
                             let mut used = 0usize;
                             let mut exceeded = false;
-                            while build_scan.next_into(
-                                txn,
-                                &source.table,
-                                access,
-                                mask,
-                                scan_budget,
-                                stats,
-                                &mut self.scratch,
-                            )? {
+                            loop {
+                                // The partial table's owned rows, keys and headers
+                                // are live beside the outer row, caller-owned values
+                                // and completed hash tables. Charge them before the
+                                // next decode; if an encoded candidate does not fit
+                                // beside a non-empty partial table, drop the table
+                                // before decoding and fall back to a nested loop so
+                                // queries that fit without hashing still succeed.
+                                let allowance = scan_budget.saturating_sub(used);
+                                let has_row = match build_scan.next_into(
+                                    txn,
+                                    &source.table,
+                                    access,
+                                    mask,
+                                    allowance,
+                                    stats,
+                                    &mut self.scratch,
+                                ) {
+                                    Ok(has_row) => has_row,
+                                    Err(err)
+                                        if err.kind() == ErrorKind::ResourceLimit && used > 0 =>
+                                    {
+                                        exceeded = true;
+                                        break;
+                                    }
+                                    Err(err) => return Err(err),
+                                };
+                                if !has_row {
+                                    break;
+                                }
                                 let Some(key) = extract_join_key(&self.scratch, &spec.inner_cols)
                                 else {
+                                    // An equality join cannot match a NULL key
+                                    // component. Release the decoded candidate
+                                    // before the next pull; a candidate whose
+                                    // decode outgrew the remaining allowance is
+                                    // already over the statement limit.
+                                    if row_size(&self.scratch)? > allowance {
+                                        return Err(Error::new(
+                                            ErrorKind::ResourceLimit,
+                                            "statement memory budget exceeded",
+                                        ));
+                                    }
+                                    self.scratch.clear();
                                     continue;
                                 };
                                 let inner_row = std::mem::take(&mut self.scratch);
@@ -794,6 +854,15 @@ impl InputRows {
                                     });
                                 used = used.saturating_add(entry_cost);
                                 if used > level_cap {
+                                    // A decoded row can outgrow its encoding; charge
+                                    // the partial table with that row before deciding
+                                    // whether only the strategy cap was reached.
+                                    if used > scan_budget {
+                                        return Err(Error::new(
+                                            ErrorKind::ResourceLimit,
+                                            "statement memory budget exceeded",
+                                        ));
+                                    }
                                     exceeded = true;
                                     break;
                                 }
@@ -860,7 +929,10 @@ impl InputRows {
             if matched {
                 let row_bytes = row_size(&self.row)?;
                 let total_hash = self.total_hash_bytes();
-                if row_bytes.saturating_add(total_hash) > cap
+                if row_bytes
+                    .saturating_add(total_hash)
+                    .saturating_add(retained)
+                    > cap
                     && let JoinLevel::Hash {
                         table,
                         fallback,
@@ -882,7 +954,12 @@ impl InputRows {
                     *match_index = 0;
                     continue;
                 }
-                budget(row_bytes.saturating_add(total_hash), cap)?;
+                budget(
+                    row_bytes
+                        .saturating_add(total_hash)
+                        .saturating_add(retained),
+                    cap,
+                )?;
                 if let Some(on) = &source.on
                     && on.eval_truth(&self.row, params, &[])? != Some(true)
                 {
@@ -1081,6 +1158,7 @@ fn top_n(
             params,
             stats,
             None,
+            retained.saturating_add(heap.capacity().saturating_mul(slot)),
         )?
         else {
             break;
@@ -1324,7 +1402,8 @@ pub(super) fn materialize(
         // Ungrouped aggregate (e.g. SELECT COUNT(*), SUM(x)): always produces one
         // group even on empty input, without allocating a HashMap.
         let mut group = Group::new(select);
-        budget(group_cost(&[], &group)?, cap)?;
+        let mut group_live = group_cost(&[], &group)?;
+        budget(group_live, cap)?;
         while let Some(row) = input.next(
             select,
             access,
@@ -1334,10 +1413,12 @@ pub(super) fn materialize(
             params,
             stats,
             None,
+            group_live,
         )? {
             group.add(select, row, params)?;
+            group_live = group_cost(&[], &group)?;
             budget(
-                group_cost(&[], &group)?
+                group_live
                     .saturating_add(row_size(row)?)
                     .saturating_add(input.total_hash_bytes()),
                 cap,
@@ -1351,8 +1432,10 @@ pub(super) fn materialize(
         if passes {
             let group_bytes = group_cost(&[], &group)?;
             let row = output_row(select, &[], params, &group.totals, sort)?;
-            budget(group_bytes.saturating_add(output_size(&row)?), cap)?;
+            let row_bytes = output_size(&row)?;
+            budget(group_bytes.saturating_add(row_bytes), cap)?;
             rows.push(row);
+            used = row_bytes;
         }
     } else if grouped && stream_aggregate {
         // Ordered streaming aggregate followed by a post-aggregate sort (e.g. ORDER BY COUNT(*)):
@@ -1383,16 +1466,25 @@ pub(super) fn materialize(
             rows.push(row);
             Ok(())
         };
-        while let Some(row) = input.next(
-            select,
-            access,
-            source_masks,
-            hash_joins,
-            txn,
-            params,
-            stats,
-            None,
-        )? {
+        loop {
+            let current_live = match (current_key.as_ref(), current_group.as_ref()) {
+                (Some(key), Some(group)) => group_cost(key, group)?,
+                _ => 0,
+            };
+            let Some(row) = input.next(
+                select,
+                access,
+                source_masks,
+                hash_joins,
+                txn,
+                params,
+                stats,
+                None,
+                used.saturating_add(current_live),
+            )?
+            else {
+                break;
+            };
             if let Some(ckey) = current_key.as_ref()
                 && group_key_matches(&select.group, ckey, row, params)?
             {
@@ -1466,6 +1558,7 @@ pub(super) fn materialize(
                 params,
                 stats,
                 None,
+                used,
             )?
             else {
                 break;
@@ -1550,6 +1643,7 @@ pub(super) fn materialize(
             params,
             stats,
             None,
+            used,
         )? {
             // The decoded input row stays live while the projection and sort
             // keys are built beside earlier buffered output and join state.
@@ -1569,6 +1663,17 @@ pub(super) fn materialize(
     if sort {
         rows.sort_unstable_by(|a, b| compare_order(a, b, &select.order));
     }
+    // The buffered rows stay owned while the destination vector allocates one
+    // header per delivered row. Their value buffers move rather than copy, so
+    // only the new headers are added to the output already charged in `used`.
+    let delivered = rows
+        .len()
+        .saturating_sub(offset)
+        .min(limit.unwrap_or(usize::MAX));
+    budget(
+        used.saturating_add(delivered.saturating_mul(size_of::<Vec<Value>>())),
+        cap,
+    )?;
     Ok(rows
         .into_iter()
         .skip(offset)
@@ -1651,7 +1756,8 @@ pub(super) fn short_range(
         };
     let mut checked_fixed = false;
     // The plan guarantees the native scan order, while the residual determines
-    // whether a candidate contributes to LIMIT.
+    // whether a candidate contributes to LIMIT. The reserved output slots stay
+    // live for the whole scan, so every candidate is charged beside them.
     super::scan::visit_range(
         txn,
         select,
@@ -1661,6 +1767,7 @@ pub(super) fn short_range(
         stats,
         physical_limit,
         qualifying_limit,
+        max_bytes,
         |row| {
             if fixed_covered {
                 if !checked_fixed {

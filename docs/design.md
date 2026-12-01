@@ -100,9 +100,14 @@ Plan for at least 1 GiB of memory per database. The default cache budget is 1 Gi
 - `DatabaseOptions::cache_size` accepts any positive value and partitions it across native block caches, write buffers, logical read and catalog caches, and conflict history.
 - Partitions have floors: each native block-cache tier keeps at least 512 KiB, the write buffer and conflict history keep at least 1 MiB, and the catalog budget keeps at least 64 KiB.
 - The logical read cache accounts for at least 8 KiB of fixed metadata, so `storage_stats().logical_cache_bytes` never reports less, and a smaller requested budget reserves more than its nominal size.
-- `DatabaseOptions` separately limits statement working data and savepoint undo. Execution charges concurrently live decoded input rows, grouping keys, sort keys and buffered output against the statement limit.
+- `DatabaseOptions` separately limits statement working data and savepoint undo. Execution charges concurrently live decoded input rows, grouping keys, pending groups, sort keys and buffered output against the statement limit.
+- A streaming cursor owns its parameter values, and `query_optional` retains its first projected row while probing for a second. Both are charged beside each candidate before it is decoded or filtered.
+- Reused scan input buffers release the previous decoded candidate before validating or decoding the next row or index entry, and index-side residual probes clear decoded index columns before fetching the base row.
+- A join sizes each source's decode allowance from the accumulated outer rows, live hash tables and caller-owned state rather than from an equal share of the statement limit; a lazy hash build charges its partial table before decoding the next candidate and falls back to a nested loop if the encoded candidate no longer fits beside a non-empty partial table.
+- A buffered sort charges the destination result-row headers while the sorted output is still owned; moved value storage is counted once.
+- A short-range scan reserves its output slots for the whole scan and charges them beside every candidate, including candidates an index-side residual rejects.
 - Streaming cursors clear the previously projected row on reentry; sort and projection scratch is cleared before the next pull where applicable, and single-source exhaustion clears the decoded row.
-- A streaming aggregate can retain a decoded boundary row while the previous group is projected, until the next pull replaces it.
+- A streaming aggregate can retain a decoded boundary row while the previous group is projected, until the next pull folds it into its group and releases the buffer.
 - The MMDB writer also bounds private mutation and dependency data.
 - `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges.
 - Measure process memory and peak file size separately.

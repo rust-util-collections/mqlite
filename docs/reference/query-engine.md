@@ -55,7 +55,7 @@ flowchart TD
 - The plan must prove any assumed JOIN or GROUP BY output order.
 - Retain unselected filter and sort columns internally until the responsible operator consumes them.
 
-For an uncovered single-table secondary-index range, a read-only transaction can test the whole residual on the index before looking up the base row. `EXPLAIN` labels this conditional path `ResidualFilter[index_before_fetch_if_read_only]`. A read-write transaction fetches the candidates through its usual transaction view.
+For an uncovered single-table secondary-index range, a read-only transaction can test the whole residual on the index before looking up the base row. `EXPLAIN` labels this conditional path `ResidualFilter[index_before_fetch_if_read_only]`. A read-write transaction fetches the candidates through its usual transaction view. Owned parameters, a retained cardinality-probe projection, pending groups and buffered output are charged beside each candidate before decoding, scan buffers release the previous decoded row before validating the next entry or fetching the base row, and a short-range scan charges its reserved output slots against candidates the index-side residual rejects.
 
 Grouped queries retain the evaluated key and aggregate results. Expressions in the final projection, HAVING and ordering read those values. A single-source grouping plan may use a covering index when the index supplies all inputs to the predicate, grouping keys and aggregate arguments.
 

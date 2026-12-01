@@ -948,3 +948,1111 @@ fn streaming_group_releases_rows_across_calls_and_at_eof() -> Result<()> {
     db.close()?;
     Ok(())
 }
+
+/// A one-column TEXT projection over a full scan. The first row passes the
+/// residual and is returned; the second is rejected by the same predicate.
+fn streamed_projection_fixture(
+    path: &std::path::Path,
+    returned: &str,
+    rejected: &str,
+) -> Result<()> {
+    let db = Database::create_new(path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES (1, $1), (2, $2)",
+        &[ValueRef::Text(returned), ValueRef::Text(rejected)],
+    )?;
+    drop(c);
+    db.close()
+}
+
+/// A group key with two short rows and a wide row that the residual rejects.
+fn aggregate_fixture(path: &std::path::Path, rejected: &str) -> Result<()> {
+    let db = Database::create_new(path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES (1, 'ok'), (2, 'ok'), (3, $1)",
+        &[ValueRef::Text(rejected)],
+    )?;
+    drop(c);
+    db.close()
+}
+
+#[test]
+fn query_optional_charges_retained_stream_projection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let returned = "a".repeat(200);
+    let rejected = "b".repeat(360);
+    streamed_projection_fixture(&path, &returned, &rejected)?;
+
+    // MQ-0153/MQ-0158: `Cursor::take_optional` keeps the 232-byte first
+    // projection live across the second pull. Because the scan buffer releases
+    // the 264-byte decoded first row before validating the 369-byte rejected
+    // row (424 bytes decoded), ordinary iteration peaks at 496 bytes (264 + 232
+    // during row 1's projection). Retaining the projection raises the second
+    // pull to 656 bytes (232 + 424), so at 496 the optional probe must fail
+    // while ordinary iteration succeeds.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 496;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let sql = "SELECT k FROM t WHERE k < 'b'";
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(
+            rows.next()?.unwrap().get(0),
+            Some(ValueRef::Text(&returned))
+        );
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    // LIMIT stops the cursor before the second candidate is pulled.
+    {
+        let mut rows = c.query("SELECT k FROM t WHERE k < 'b' LIMIT 1", &[])?;
+        assert_eq!(
+            rows.next()?.unwrap().get(0),
+            Some(ValueRef::Text(&returned))
+        );
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    let error = c.query_optional(sql, &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+
+    // Two matching rows still surface the cardinality contract rather than a
+    // budget error when the retained projection fits with the candidates.
+    c.execute("CREATE TABLE m(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+    c.execute("INSERT INTO m VALUES (1, 'a'), (2, 'a')", &[])?;
+    let error = c.query_optional("SELECT k FROM m", &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cardinality);
+    assert_eq!(error.sqlstate(), Some("21000"));
+
+    // An explicit read-only transaction enters Failed and recovers through a
+    // savepoint after the same budget rejection.
+    let mut reader = c.transaction(Mode::ReadOnly)?;
+    reader.execute("SAVEPOINT before_stream", &[])?;
+    assert_eq!(
+        reader.query_optional(sql, &[]).unwrap_err().kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(
+        reader
+            .query_optional("SELECT COUNT(*) FROM m", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::FailedTransaction
+    );
+    reader.execute("ROLLBACK TO before_stream", &[])?;
+    assert_eq!(
+        reader
+            .query_optional("SELECT COUNT(*) FROM m", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::BigInt(2))
+    );
+    reader.commit()?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 656;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional(sql, &[])?.unwrap().get(0),
+        Some(ValueRef::Text(&returned))
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn query_optional_charges_retained_stream_aggregate_projection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let rejected = "z".repeat(400);
+    let literal = "L".repeat(120);
+    aggregate_fixture(&path, &rejected)?;
+    let sql = format!(
+        "SELECT id, '{literal}', COUNT(*) FROM t WHERE k < 'zzz' GROUP BY id HAVING id = 1"
+    );
+
+    // MQ-0153/MQ-0155: the 216-byte first projection stays owned across the
+    // second pull of the cardinality probe. The boundary row of the second
+    // group is folded into that group and released before the next pull, so the
+    // ordinary second pull peaks at 576 bytes (the pending second group beside
+    // the rejected row); 576 admits the row and EOF for `Rows::next`, while
+    // retaining the projection raises the second pull to 792 and must fail.
+    // The first emission alone peaks at 474.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 576;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let explain = c
+        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
+        .unwrap();
+    match explain.get(0) {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("StreamAggregate") && !text.contains("Sort"),
+            "expected an ordered streaming aggregate, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    {
+        let mut rows = c.query(sql.as_str(), &[])?;
+        let row = rows.next()?.unwrap();
+        assert_eq!(row.get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(row.get(1), Some(ValueRef::Text(&literal)));
+        assert_eq!(row.get(2), Some(ValueRef::BigInt(1)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    // LIMIT stops the streaming aggregate before the second candidate group.
+    {
+        let mut rows = c.query(format!("{sql} LIMIT 1").as_str(), &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    let error = c.query_optional(sql.as_str(), &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+
+    drop(c);
+    db.close()?;
+
+    // At the first-emission threshold only the first row is delivered; the
+    // pending group plus the rejected row must fail on the second pull.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 474;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql.as_str(), &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next().unwrap_err().kind(), ErrorKind::ResourceLimit);
+        drop(rows);
+    }
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 792;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let row = c.query_optional(sql.as_str(), &[])?.unwrap();
+    assert_eq!(row.get(0), Some(ValueRef::Integer(1)));
+    assert_eq!(row.get(1), Some(ValueRef::Text(&literal)));
+    assert_eq!(row.get(2), Some(ValueRef::BigInt(1)));
+    // Without HAVING both groups qualify, so one row plus a second group is a
+    // cardinality error rather than a resource error.
+    let all_groups = "SELECT COUNT(*) FROM t WHERE k < 'zzz' GROUP BY id";
+    let error = c.query_optional(all_groups, &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cardinality);
+    assert_eq!(error.sqlstate(), Some("21000"));
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn streaming_charges_owned_params_before_residual() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let stored = "d".repeat(360);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute("INSERT INTO t VALUES (1, $1)", &[ValueRef::Text(&stored)])?;
+        drop(c);
+        db.close()?;
+    }
+    let param = "e".repeat(150);
+
+    // MQ-0154: the streaming cursor clones its parameters into owned values
+    // (32-byte slot plus 150 payload bytes). The rejected 424-byte candidate
+    // coexists with those owned parameters during the first pull, so 560
+    // bytes must reject it instead of returning EOF.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 560;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let sql = "SELECT id FROM t WHERE k = $1";
+    {
+        let mut rows = c.query(sql, &[ValueRef::Text(&param)])?;
+        assert_eq!(rows.next().unwrap_err().kind(), ErrorKind::ResourceLimit);
+        drop(rows);
+    }
+    assert_eq!(db.stats().active_readers, 0);
+    let error = c
+        .query_optional(sql, &[ValueRef::Text(&param)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 4096;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql, &[ValueRef::Text(&param)])?;
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    assert!(c.query_optional(sql, &[ValueRef::Text(&param)])?.is_none());
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn aggregate_charges_pending_groups_before_residual() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let rejected = "z".repeat(400);
+    let literal = "L".repeat(120);
+    aggregate_fixture(&path, &rejected)?;
+    // MQ-0155: the second group remains pending while the third, rejected row
+    // is read. Its 112-byte key and totals beside the 464-byte row exceed the
+    // 560-byte budget, before the group can be projected.
+    let streamed = format!(
+        "SELECT id, '{literal}', COUNT(*) FROM t WHERE k < 'zzz' GROUP BY id HAVING id = 2"
+    );
+    let ordered = format!("{streamed} ORDER BY COUNT(*)");
+    let hashed = format!(
+        "SELECT id + 0, '{literal}', COUNT(*) FROM t WHERE k < 'zzz' GROUP BY id + 0 HAVING id + 0 = 2"
+    );
+    let ungrouped = "SELECT COUNT(*) FROM t WHERE k < 'zzz'";
+
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 560;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    for (sql, expected) in [
+        (streamed.as_str(), "StreamAggregate"),
+        (ordered.as_str(), "Sort"),
+        (hashed.as_str(), "Aggregate"),
+    ] {
+        let explain = c
+            .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
+            .unwrap();
+        match explain.get(0) {
+            Some(ValueRef::Text(text)) => {
+                assert!(text.contains(expected), "expected {expected}, got: {text}");
+                if expected == "Aggregate" {
+                    assert!(
+                        !text.contains("StreamAggregate"),
+                        "expected a hash aggregate, got: {text}"
+                    );
+                }
+            }
+            other => panic!("unexpected EXPLAIN value: {other:?}"),
+        }
+        expect_resource_limit(&mut c, sql, "pending group before residual")?;
+    }
+    // MQ-0155: the ungrouped group state (80 bytes) beside the rejected row
+    // exceeds 520 bytes.
+    let mut ungrouped_options = mqlite::DatabaseOptions::default();
+    ungrouped_options.statement_memory_limit = 520;
+    drop(c);
+    db.close()?;
+    let db = Database::open(&path, ungrouped_options)?;
+    let mut c = db.connect()?;
+    expect_resource_limit(&mut c, ungrouped, "ungrouped pending group")?;
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    // With room each plan projects the second group's single count.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 4096;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    for sql in [streamed.as_str(), ordered.as_str(), hashed.as_str()] {
+        let row = c.query_optional(sql, &[])?.unwrap();
+        assert_eq!(row.get(0), Some(ValueRef::Integer(2)));
+        assert_eq!(row.get(1), Some(ValueRef::Text(&literal)));
+        assert_eq!(row.get(2), Some(ValueRef::BigInt(1)));
+    }
+    assert_eq!(
+        c.query_optional(ungrouped, &[])?.unwrap().get(0),
+        Some(ValueRef::BigInt(2))
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+/// Two rows that both satisfy the index-side residual. Each base row carries
+/// the projected `note` and an unprojected 500-byte `pad`, so the encoded base
+/// row is much wider than the masked decoded row the projection needs.
+fn index_residual_fixture(path: &std::path::Path, note: &str, pad: &str) -> Result<()> {
+    let db = Database::create_new(path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, n INTEGER, note TEXT, pad TEXT)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX by_k ON t(k)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES (1, 'a', 10, $1, $2), (3, 'a', 20, $1, $2)",
+        &[ValueRef::Text(note), ValueRef::Text(pad)],
+    )?;
+    drop(c);
+    db.close()
+}
+
+fn assert_index_residual_plan(
+    c: &mut mqlite::Connection,
+    sql: &str,
+    args: &[ValueRef<'_>],
+) -> Result<()> {
+    let explain = c
+        .query_optional(format!("EXPLAIN {sql}").as_str(), args)?
+        .unwrap();
+    match explain.get(0) {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("ResidualFilter[index_before_fetch_if_read_only]"),
+            "expected an index-side residual, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn index_residual_fetch_charges_retained_projection_before_decode() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let note = "n".repeat(150);
+    let pad = "p".repeat(500);
+    index_residual_fixture(&path, &note, &pad)?;
+    let sql = "SELECT note FROM t WHERE k >= 'a' AND id % 2 = 1";
+
+    // MQ-0153: `Cursor::take_optional` keeps the first 182-byte projection live
+    // across the second pull. The encoded base row is 672 bytes and the masked
+    // decoded row is smaller, so at 800 bytes the post-decode check would pass
+    // while the encoded fetch plus the retained projection (854) exceeds the
+    // budget. The combined check must run before the base row is decoded.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 800;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    assert_index_residual_plan(&mut c, sql, &[])?;
+    // Ordinary iteration releases the previous projection before each pull.
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Text(&note)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Text(&note)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    let error = c.query_optional(sql, &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    // With room both rows qualify, so the optional probe reports the
+    // cardinality contract instead of a resource error.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 4096;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let error = c.query_optional(sql, &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cardinality);
+    assert_eq!(error.sqlstate(), Some("21000"));
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn index_residual_fetch_charges_owned_params_before_decode() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let note = "n".repeat(150);
+    let pad = "p".repeat(500);
+    index_residual_fixture(&path, &note, &pad)?;
+    let sql = "SELECT n FROM t WHERE k >= $1 AND id % 2 = 1";
+    let bound = "A".repeat(200);
+
+    // MQ-0154: the streaming cursor owns a copy of the 200-byte bound (232
+    // bytes with its slot). The first base-row fetch must charge those owned
+    // parameters beside the 672-byte encoded row before decoding it.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 800;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    assert_index_residual_plan(&mut c, sql, &[ValueRef::Text(&bound)])?;
+    let error = c.query(sql, &[ValueRef::Text(&bound)])?.next().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 4096;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let mut rows = c.query(sql, &[ValueRef::Text(&bound)])?;
+    assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
+    assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
+    assert!(rows.next()?.is_none());
+    drop(rows);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn short_range_index_prefilter_charges_retained_output() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let key = "k".repeat(600);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, n INTEGER)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX by_k ON t(k)", &[])?;
+        c.execute("INSERT INTO t VALUES (1, $1, 7)", &[ValueRef::Text(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+    // MQ-0157: the short-range path reserves `LIMIT * width` value slots, here
+    // 64 bytes for `LIMIT 2` over one projected INTEGER. The index-side
+    // residual rejects the candidate before the visit closure runs, so the
+    // 696-byte decoded index entry plus the 64-byte reservation must fail at
+    // 700 bytes before the residual is evaluated.
+    let sql = "SELECT n FROM t WHERE k >= 'A' AND id % 2 = 0 LIMIT 2";
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 700;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    assert_index_residual_plan(&mut c, sql, &[])?;
+    let error = c.query(sql, &[]).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 4096;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert!(c.query_optional(sql, &[])?.is_none());
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn sort_charges_retained_output_before_residual() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let returned = "a".repeat(200);
+    let rejected = "b".repeat(360);
+    streamed_projection_fixture(&path, &returned, &rejected)?;
+
+    // MQ-0156: a buffered sort keeps the first 312-byte output row while the
+    // rejected 424-byte candidate is read. At 600 bytes the retained output
+    // plus the candidate exceed the limit.
+    let sort_sql = "SELECT k FROM t WHERE k < 'b' ORDER BY id + 0";
+    let top_sql = "SELECT k FROM t WHERE k < 'b' ORDER BY id + 0 LIMIT 1";
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 600;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let explain = c
+        .query_optional(format!("EXPLAIN {sort_sql}").as_str(), &[])?
+        .unwrap();
+    match explain.get(0) {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("Sort") && !text.contains("bounded_if_finite_limit"),
+            "expected a full sort, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    expect_resource_limit(&mut c, sort_sql, "full sort retained output")?;
+    assert_eq!(
+        c.query_optional(sort_sql, &[]).unwrap_err().kind(),
+        ErrorKind::ResourceLimit
+    );
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    // MQ-0156: the bounded heap retains its candidate and capacity across the
+    // second pull. At 720 bytes the retained candidate plus heap slot and the
+    // rejected candidate exceed the budget.
+    let mut top_options = mqlite::DatabaseOptions::default();
+    top_options.statement_memory_limit = 720;
+    let db = Database::open(&path, top_options)?;
+    let mut c = db.connect()?;
+    let explain = c
+        .query_optional(format!("EXPLAIN {top_sql}").as_str(), &[])?
+        .unwrap();
+    match explain.get(0) {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("bounded_if_finite_limit"),
+            "expected a bounded top-N sort, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    expect_resource_limit(&mut c, top_sql, "top-N retained output")?;
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 1024;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional(sort_sql, &[])?.unwrap().get(0),
+        Some(ValueRef::Text(&returned))
+    );
+    assert_eq!(
+        c.query_optional(top_sql, &[])?.unwrap().get(0),
+        Some(ValueRef::Text(&returned))
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn scans_release_previous_row_before_next_candidate() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let wide_path = dir.path().join("wide");
+    let first = "a".repeat(400);
+    let second = "b".repeat(400);
+    let note = "n".repeat(400);
+    {
+        let db = Database::create_new(&wide_path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT, note TEXT, n INTEGER, m INTEGER)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX by_kn ON t(k, n)", &[])?;
+        c.execute(
+            "INSERT INTO t VALUES (1, $1, $2, 10, 100), (3, $3, $2, 20, 200)",
+            &[
+                ValueRef::Text(&first),
+                ValueRef::Text(&note),
+                ValueRef::Text(&second),
+            ],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    // MQ-0158: releasing the previous decoded row before reading the next
+    // candidate keeps streaming and short-range scans bounded to one live row
+    // at a time instead of holding previous decoded + next encoded together.
+    // 1. Streaming full scan: 821-byte encoded rows fit comfortably at 821
+    //    bytes without needing 2x row size for previous decoded + next encoded.
+    let stream_sql = "SELECT id FROM t WHERE k IS NOT NULL";
+    {
+        let mut opts = mqlite::DatabaseOptions::default();
+        opts.statement_memory_limit = 821;
+        let db = Database::open(&wide_path, opts)?;
+        let mut c = db.connect()?;
+        let mut rows = c.query(stream_sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(3)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+        drop(c);
+        db.close()?;
+    }
+    // 2. Covered streaming index scan: 560-byte decoded row (5 slots + 400B k)
+    //    + 464-byte projection = 1,024 bytes (succeeds at 1,024, fails at 1,023).
+    let covered_sql = "SELECT k, n FROM t WHERE k >= 'a'";
+    {
+        let mut opts = mqlite::DatabaseOptions::default();
+        opts.statement_memory_limit = 1024;
+        let db = Database::open(&wide_path, opts)?;
+        let mut c = db.connect()?;
+        let mut rows = c.query(covered_sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(1), Some(ValueRef::Integer(10)));
+        assert_eq!(rows.next()?.unwrap().get(1), Some(ValueRef::Integer(20)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+        drop(c);
+        db.close()?;
+
+        let mut tight = mqlite::DatabaseOptions::default();
+        tight.statement_memory_limit = 1023;
+        let db = Database::open(&wide_path, tight)?;
+        let mut c = db.connect()?;
+        let mut rows = c.query(covered_sql, &[])?;
+        assert_eq!(rows.next().unwrap_err().kind(), ErrorKind::ResourceLimit);
+        drop(rows);
+        drop(c);
+        db.close()?;
+    }
+    // 3. Short-range scans (covered index, uncovered index, and index-side
+    //    residual fetch) all release the previous row before the next candidate
+    //    and clear decoded index columns before `fetch_primary`.
+    let short_covered = "SELECT n FROM t WHERE k >= 'a' LIMIT 2";
+    {
+        // Covered index entry is 560 bytes decoded; 64-byte flat output -> 624.
+        let mut opts = mqlite::DatabaseOptions::default();
+        opts.statement_memory_limit = 624;
+        let db = Database::open(&wide_path, opts)?;
+        let mut c = db.connect()?;
+        let mut rows = c.query(short_covered, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+        drop(c);
+        db.close()?;
+
+        let mut tight = mqlite::DatabaseOptions::default();
+        tight.statement_memory_limit = 623;
+        let db = Database::open(&wide_path, tight)?;
+        let mut c = db.connect()?;
+        assert_eq!(
+            c.query(short_covered, &[]).err().unwrap().kind(),
+            ErrorKind::ResourceLimit
+        );
+        drop(c);
+        db.close()?;
+    }
+    let short_uncovered = "SELECT n FROM t WHERE k >= 'a' AND note IS NOT NULL LIMIT 2";
+    {
+        // Decoded row with k + note is 960 bytes + 64-byte flat output = 1,024
+        // (far below the ~1,845 bytes needed if previous row + encoded coexisted).
+        let mut opts = mqlite::DatabaseOptions::default();
+        opts.statement_memory_limit = 1024;
+        let db = Database::open(&wide_path, opts)?;
+        let mut c = db.connect()?;
+        let mut rows = c.query(short_uncovered, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+        drop(c);
+        db.close()?;
+    }
+    let index_residual_sql = "SELECT m FROM t WHERE k >= 'a' AND id % 2 = 1";
+    {
+        // Uncovered index-side residual: decoded index entry (560 bytes) is
+        // released before fetching the 821-byte encoded base row, so 825 bytes
+        // suffices instead of demanding 560 + 821 = 1,381 bytes.
+        let mut opts = mqlite::DatabaseOptions::default();
+        opts.statement_memory_limit = 825;
+        let db = Database::open(&wide_path, opts)?;
+        let mut c = db.connect()?;
+        assert_index_residual_plan(&mut c, index_residual_sql, &[])?;
+        let mut rows = c.query(index_residual_sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(100)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(200)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+        drop(c);
+        db.close()?;
+    }
+
+    // 4. Batched fixed-width index refill reuses the cleared row buffer and
+    //    charges the retained optional projection exactly once: ordinary
+    //    iteration fits in 672 bytes (640 decoded row + 32 projection), while
+    //    `query_optional` peaks at 704 bytes (640 + 32 retained + 32 second
+    //    projection) and fails at 703.
+    let batch_path = dir.path().join("batch");
+    let columns = (0..19)
+        .map(|i| format!("c{i} INTEGER"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    {
+        let db = Database::create_new(&batch_path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            format!("CREATE TABLE t(id INTEGER PRIMARY KEY, {columns})").as_str(),
+            &[],
+        )?;
+        c.execute("CREATE INDEX by_c0 ON t(c0)", &[])?;
+        let mut values = vec!["0".to_owned(); 19];
+        values[1] = "10".to_owned();
+        c.execute(
+            format!("INSERT INTO t VALUES (1, {})", values.join(", ")).as_str(),
+            &[],
+        )?;
+        values[1] = "20".to_owned();
+        c.execute(
+            format!("INSERT INTO t VALUES (2, {})", values.join(", ")).as_str(),
+            &[],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+    let batch_sql = "SELECT c1 FROM t WHERE c0 >= 0 AND c0 % 2 = 0";
+    {
+        let mut opts = mqlite::DatabaseOptions::default();
+        opts.statement_memory_limit = 672;
+        let db = Database::open(&batch_path, opts)?;
+        let mut c = db.connect()?;
+        assert_index_residual_plan(&mut c, batch_sql, &[])?;
+        {
+            let mut rows = c.query(batch_sql, &[])?;
+            assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
+            assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
+            assert!(rows.next()?.is_none());
+            drop(rows);
+        }
+        let error = c.query_optional(batch_sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+        drop(c);
+        db.close()?;
+
+        let mut opt_tight = mqlite::DatabaseOptions::default();
+        opt_tight.statement_memory_limit = 703;
+        let db = Database::open(&batch_path, opt_tight)?;
+        let mut c = db.connect()?;
+        let error = c.query_optional(batch_sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+        drop(c);
+        db.close()?;
+
+        let mut opt_roomy = mqlite::DatabaseOptions::default();
+        opt_roomy.statement_memory_limit = 704;
+        let db = Database::open(&batch_path, opt_roomy)?;
+        let mut c = db.connect()?;
+        let error = c.query_optional(batch_sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Cardinality);
+        assert_eq!(error.sqlstate(), Some("21000"));
+        drop(c);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn sort_charges_result_row_headers_before_collection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])?;
+        c.execute("INSERT INTO t VALUES (1), (2), (3), (4)", &[])?;
+        drop(c);
+        db.close()?;
+    }
+    let sql = "SELECT id FROM t ORDER BY id + 0";
+
+    // MQ-0159: four INTEGER rows retain 448 bytes of sorted output (112 bytes
+    // per OutputRow). Collecting the result allocates one 24-byte header per
+    // row while those rows are still owned, so creation needs 544 bytes; at
+    // 480 the destination headers do not fit beside the retained output.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 480;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let error = c.query(sql, &[]).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 544;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql, &[])?;
+        for id in 1..=4 {
+            assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(id)));
+        }
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+/// A join whose inner source decodes a 496-byte payload for its residual.
+/// `l` holds only its row key (32 bytes); `r` holds the key and a 496-byte
+/// payload (a 560-byte decoded row encoded as 505 bytes).
+fn join_probe_fixture(path: &std::path::Path) -> Result<()> {
+    let payload = "z".repeat(496);
+    let db = Database::create_new(path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("CREATE TABLE r(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+    c.execute("INSERT INTO l VALUES (1), (2)", &[])?;
+    c.execute(
+        "INSERT INTO r VALUES (1, $1), (2, $1)",
+        &[ValueRef::Text(&payload)],
+    )?;
+    drop(c);
+    db.close()
+}
+
+#[test]
+fn join_scans_charge_live_state_not_equal_source_shares() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    join_probe_fixture(&path)?;
+    let sql = "SELECT l.id FROM l JOIN r ON l.id = r.id WHERE r.k IS NOT NULL";
+
+    // MQ-0160: dividing the budget equally between sources rejected the
+    // 505-byte encoded inner row at 1,000 bytes even though the 32-byte outer
+    // row and the 560-byte inner row together fit. Both probes must size each
+    // scan from the bytes actually live in the join.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 1000;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    let error = c.query_optional(sql, &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Cardinality);
+    assert_eq!(error.sqlstate(), Some("21000"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    // The combined live state genuinely exceeds the cap: the two source rows
+    // alone need 592 bytes, so the same join must be rejected at 560.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 560;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    expect_resource_limit(&mut c, sql, "join live state overflow")?;
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn parameterized_join_charges_live_state_before_source_allowance() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    join_probe_fixture(&path)?;
+    let sql = "SELECT l.id FROM l JOIN r ON l.id = r.id WHERE r.id = $1 AND r.k IS NOT NULL";
+
+    // MQ-0160: the owned INTEGER parameter (32 bytes) is charged beside the
+    // two source rows, and the same 1,000-byte budget must still find the
+    // first row instead of rejecting the inner source.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 1000;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql, &[ValueRef::Integer(1)])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    // A 400-byte text parameter (432 owned bytes) lifts the combined live
+    // state over the same cap, so the first pull must report the overflow.
+    let mut rows = c.query(
+        "SELECT l.id FROM l JOIN r ON l.id = r.id WHERE r.k = $1",
+        &[ValueRef::Text(&"q".repeat(400))],
+    )?;
+    let error = rows.next().err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    drop(rows);
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn hash_join_falls_back_before_overbudget_build_decode() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+        c.execute(
+            "CREATE TABLE r(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)",
+            &[],
+        )?;
+        c.execute("INSERT INTO l VALUES (1, 10), (2, 20)", &[])?;
+        c.execute(
+            "INSERT INTO r VALUES (1, 10, $1), (2, 20, $2)",
+            &[
+                ValueRef::Text(&"a".repeat(100)),
+                ValueRef::Text(&"b".repeat(1000)),
+            ],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+    let sql = "SELECT l.id FROM l JOIN r ON l.k = r.k";
+
+    // MQ-0161: the lazy hash build charges its partial table (296 bytes after
+    // row 1) beside the 64-byte outer row before validating the 1,013-byte
+    // second inner row.
+    // 1. At 1,076 bytes (1 byte below the nested-loop peak of 64 + 1,013), the
+    //    hash build falls back to nested-loop, row 1 matches row 1 (fitting in
+    //    1,076), and pulling row 2 of `r` must fail with ResourceLimit.
+    let mut below_nl = mqlite::DatabaseOptions::default();
+    below_nl.statement_memory_limit = 1076;
+    let db = Database::open(&path, below_nl)?;
+    let mut c = db.connect()?;
+    match c
+        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
+        .unwrap()
+        .get(0)
+    {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("HashJoin"),
+            "expected a hash join, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        let error = rows.next().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+        drop(rows);
+    }
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    // 2. At 1,100 bytes (fits nested-loop at 1,077, but partial hash table +
+    //    1,013-byte candidate = 1,373 exceeds the limit), the build must drop
+    //    the partial table BEFORE decoding row 2 and fall back to nested-loop,
+    //    returning both rows without exceeding the budget.
+    let mut fallback_opts = mqlite::DatabaseOptions::default();
+    fallback_opts.statement_memory_limit = 1100;
+    let db = Database::open(&path, fallback_opts)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    // Outer scan (1) + aborted hash build (1) + 2 nested-loop scans of `r` = 4.
+    assert!(
+        c.last_statement_stats().row_scans > 2,
+        "expected nested-loop fallback when partial hash table + candidate exceeds budget, got {} scans",
+        c.last_statement_stats().row_scans
+    );
+    drop(c);
+    db.close()?;
+
+    // 3. At 1,373 bytes (exact peak 64 + 296 + 1,013), the hash table builds
+    //    without fallback and probes both outer rows in 2 total scans.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 1373;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    assert_eq!(c.last_statement_stats().row_scans, 2);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn hash_join_releases_skipped_null_key_candidate_before_next_pull() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+        c.execute(
+            "CREATE TABLE r(id INTEGER PRIMARY KEY, k INTEGER, pad TEXT)",
+            &[],
+        )?;
+        c.execute("INSERT INTO l VALUES (1, 10)", &[])?;
+        c.execute(
+            "INSERT INTO r VALUES (1, NULL, $1), (2, NULL, $1), (3, 10, $2)",
+            &[
+                ValueRef::Text(&"x".repeat(600)),
+                ValueRef::Text(&"z".repeat(10)),
+            ],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+    let sql = "SELECT r.pad FROM l JOIN r ON l.k = r.k";
+
+    // MQ-0161: an inner row whose join key is NULL cannot match, so its
+    // 696-byte decoded candidate is charged against the remaining allowance
+    // and cleared before the next pull (exact peak 64 + 696 = 760 bytes).
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 759;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    match c
+        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
+        .unwrap()
+        .get(0)
+    {
+        Some(ValueRef::Text(text)) => assert!(
+            text.contains("HashJoin"),
+            "expected a hash join, got: {text}"
+        ),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+    expect_resource_limit(&mut c, sql, "skipped hash candidate overflow")?;
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 760;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert_eq!(
+            rows.next()?.unwrap().get(0),
+            Some(ValueRef::Text("zzzzzzzzzz"))
+        );
+        assert!(rows.next()?.is_none());
+        drop(rows);
+    }
+    drop(c);
+    db.close()?;
+    Ok(())
+}

@@ -381,11 +381,13 @@ impl Cursor {
                 txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
                 &mut self.stats,
                 &mut self.current,
+                0,
             ),
             CursorState::StreamAggregate(stream) => stream.advance(
                 txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
                 &mut self.stats,
                 &mut self.current,
+                0,
             ),
             CursorState::Flat {
                 values,
@@ -490,11 +492,14 @@ impl Cursor {
             CursorState::Stream(stream) => {
                 let view = txn
                     .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
-                if !stream.advance(view, &mut self.stats, &mut self.current)? {
+                if !stream.advance(view, &mut self.stats, &mut self.current, 0)? {
                     Ok(None)
                 } else {
                     let first = std::mem::take(&mut self.current);
-                    if stream.advance(view, &mut self.stats, &mut self.current)? {
+                    // The retained first projection stays live while the second
+                    // candidate is decoded and tested for cardinality.
+                    let retained = row_size(&first)?;
+                    if stream.advance(view, &mut self.stats, &mut self.current, retained)? {
                         Err(cardinality_error())
                     } else {
                         Ok(Some(OwnedRow::from_vec(first)))
@@ -504,11 +509,12 @@ impl Cursor {
             CursorState::StreamAggregate(stream) => {
                 let view = txn
                     .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
-                if !stream.advance(view, &mut self.stats, &mut self.current)? {
+                if !stream.advance(view, &mut self.stats, &mut self.current, 0)? {
                     Ok(None)
                 } else {
                     let first = std::mem::take(&mut self.current);
-                    if stream.advance(view, &mut self.stats, &mut self.current)? {
+                    let retained = row_size(&first)?;
+                    if stream.advance(view, &mut self.stats, &mut self.current, retained)? {
                         Err(cardinality_error())
                     } else {
                         Ok(Some(OwnedRow::from_vec(first)))
