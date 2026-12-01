@@ -12,7 +12,14 @@ Every statement binds against the transaction that will execute it. The physical
 | Execute | Plan, parameter values, and transaction view to row stream or bounded mutation set | Filter and project SELECT rows. Determine UPDATE/DELETE targets from statement-start state. Count row-table gets, index candidates visited, and physical writes separately. |
 | Return | Rows, affected count, or RETURNING buffer to Rust result | Propagate cursor read errors. Deliver explicit RETURNING after full statement success. Autocommit also requires durable commit acknowledgment. |
 
-A prepared statement retains its connection identity and parsed SQL. It caches up to four physical plans keyed by parameter types (including `NULL` specializations) and the cacheable catalog generation, while snapshots also cache decoded `Arc<Table>` descriptors across non-DDL commits. One-shot SQL statements keep their parsed AST and physical plan on the stack unless promoted to a streaming cursor. If there is no matching entry, bind and plan against the current transaction. Instantiate bounds from the actual values on every execution, including cache hits. A private DDL change or rollback must never expose a stale binding. [Session cache](../../src/session.rs) · [Binding and planning](../../src/plan/mod.rs)
+- A prepared statement retains its connection identity and parsed SQL.
+- It caches up to four physical plans keyed by parameter types (including `NULL` specializations) and the cacheable catalog generation, while snapshots also cache decoded `Arc<Table>` descriptors across non-DDL commits.
+- One-shot SQL statements keep their parsed AST and physical plan on the stack unless promoted to a streaming cursor.
+- If there is no matching entry, bind and plan against the current transaction.
+- Instantiate bounds from the actual values on every execution, including cache hits.
+- A private DDL change or rollback must never expose a stale binding.
+
+[Session cache](../../src/session.rs) · [Binding and planning](../../src/plan/mod.rs)
 
 ## Read path
 
@@ -38,15 +45,34 @@ flowchart TD
     N --> R["Yield qualifying row and stop at limit"]
 ```
 
-A scan returns a candidate, exhaustion, or a read error. Ordinary index keys and their primary-key suffix (or primary-key value payload on non-NULL unique entries) may supply all columns needed by projection, the residual filter, and order comparison. If a residual predicate needs a column absent from the index, the scan fetches the base row and decodes only columns marked in the plan's per-source `ColumnMask`, skipping allocations for unreferenced variable-width fields. Predicates and integer aggregates evaluate leaf columns and parameters by reference without cloning payloads. A full non-NULL unique-key equality lookup reads the primary key directly from its `Indexes` entry payload. A child operator can stop early for LIMIT only when subsequent operators cannot discard rows, reorder them, or change cardinality in a way that affects the result. Both inputs of ordinary, hash and index nested-loop joins use the same transaction. The plan must prove any assumed JOIN or GROUP BY output order. Retain unselected filter and sort columns internally until the responsible operator consumes them.
+- A scan returns a candidate, exhaustion, or a read error.
+- Ordinary index keys and their primary-key suffix (or primary-key value payload on non-NULL unique entries) may supply all columns needed by projection, the residual filter, and order comparison.
+- If a residual predicate needs a column absent from the index, the scan fetches the base row and decodes only columns marked in the plan's per-source `ColumnMask`, skipping allocations for unreferenced variable-width fields.
+- Predicates and integer aggregates evaluate leaf columns and parameters by reference without cloning payloads.
+- A full non-NULL unique-key equality lookup reads the primary key directly from its `Indexes` entry payload.
+- A child operator can stop early for LIMIT only when subsequent operators cannot discard rows, reorder them, or change cardinality in a way that affects the result.
+- Both inputs of ordinary, hash and index nested-loop joins use the same transaction.
+- The plan must prove any assumed JOIN or GROUP BY output order.
+- Retain unselected filter and sort columns internally until the responsible operator consumes them.
 
 For an uncovered single-table secondary-index range, a read-only transaction can test the whole residual on the index before looking up the base row. `EXPLAIN` labels this conditional path `ResidualFilter[index_before_fetch_if_read_only]`. A read-write transaction fetches the candidates through its usual transaction view.
 
 Grouped queries retain the evaluated key and aggregate results. Expressions in the final projection, HAVING and ordering read those values. A single-source grouping plan may use a covering index when the index supplies all inputs to the predicate, grouping keys and aggregate arguments.
 
-An unordered input with a finite small LIMIT can use a bounded heap for an ungrouped sort. The executor visits all qualifying inputs and evaluates their expressions, keeping up to `OFFSET + LIMIT` candidates. A sort without a finite bound, a bound too large for the heap budget, or grouped output uses full sorting. Ordered scans still count qualifying rows and can stop early.
+- An unordered input with a finite small LIMIT can use a bounded heap for an ungrouped sort.
+- The executor visits all qualifying inputs and evaluates their expressions, keeping up to `OFFSET + LIMIT` candidates.
+- A sort without a finite bound, a bound too large for the heap budget, or grouped output uses full sorting.
+- Ordered scans still count qualifying rows and can stop early.
 
-`EXPLAIN` returns a text row without executing the described SQL statement. It identifies the actual physical lookup key columns, effective equality and range terms, available columns, base-row versus index-only access, scan direction, residual/join/group filters, sorting, OFFSET, and the position of LIMIT. Parameter bounds remain `$n` references; outer-column bounds use their bound column position. Large literal text or binary values are summarized by length. A unique lookup reports only the unique index key as its address, even when an additional primary-key condition must be checked as a residual. A LIMIT after a sort or group is explicitly distinct from stopping after qualifying output. The [public EXPLAIN regression](../../tests/queries.rs) checks these descriptions and verifies that explaining an UPDATE does not mutate data.
+`EXPLAIN` returns one text row without executing the described SQL statement. The row describes:
+
+- The actual physical lookup key columns, effective equality and range terms, available columns, base-row versus index-only access, scan direction, residual/join/group filters, sorting, OFFSET, and the position of LIMIT.
+- Parameter bounds remain `$n` references; outer-column bounds use their bound column position.
+- Large literal text or binary values are summarized by length.
+- A unique lookup reports only the unique index key as its address, even when an additional primary-key condition must be checked as a residual.
+- A LIMIT after a sort or group is explicitly distinct from stopping after qualifying output.
+
+The [public EXPLAIN regression](../../tests/queries.rs) checks these descriptions and verifies that explaining an UPDATE does not mutate data.
 
 When an input column and a projection alias have the same name, GROUP BY resolves the input column first; ORDER BY resolves an unambiguous output name first. Positional references must address an actual output column, and aggregate expressions cannot be grouping keys. [SQL differential cases](../../tests/postgres18.rs)
 
@@ -99,8 +125,20 @@ flowchart TD
 3. **Apply edits.** Generate a bounded collection of key changes and projected result values per row. Skip an index when its components and the primary key remain equal. A primary-key move must relocate the row and every auxiliary entry carrying the old key. A matched same-value UPDATE retains its affected count and RETURNING rows. Route all physical mutations, including DDL catalog and index edits, through the savepoint-aware transaction entry.
 4. **Deliver or fail.** An ordinary error before autocommit commit causes rollback. A native commit error may be a confirmed rollback or an unknown outcome. An ordinary explicit statement error enters Failed until full rollback or a successful rollback to a savepoint. Handle persistent storage faults separately. Reserve the RETURNING buffer before delivery and expose rows only after full statement success, with the additional commit condition for autocommit. [Commit rules](transactions.md)
 
-A primary-key point UPDATE that leaves the key unchanged can process one row directly. If the predicate is exact, all assignments are fixed-width, the table has no CHECK constraints and the statement has no RETURNING clause, the executor validates the borrowed bytes, evaluates assignments against the old values and patches a private copy of the encoded row. It decodes the primary key and the columns needed for assignments and affected indexes or foreign keys. The ordinary transaction write records dependencies and savepoint before-images. [Point update implementation](../../src/exec/mutate.rs)
+- A primary-key point UPDATE that leaves the key unchanged can process one row directly.
+- This fast path requires an exact predicate, all assignments fixed-width, a table with no CHECK constraints and a statement with no RETURNING clause.
+- The executor validates the borrowed bytes, evaluates assignments against the old values and patches a private copy of the encoded row.
+- It decodes the primary key and the columns needed for assignments and affected indexes or foreign keys.
+- The ordinary transaction write records dependencies and savepoint before-images.
+
+[Point update implementation](../../src/exec/mutate.rs)
 
 ## Verify a plan
 
-Compare returned rows with an unindexed table in the same snapshot. Check the counters as well as the result. A covered query should perform zero base-row lookups, an update to an unrelated column should perform zero index writes, and a moving index key should be updated exactly once. The SQL suites compare [indexed and full scans](../../tests/access_paths.rs), [covering and filtered reads](../../tests/queries.rs), and [row and index writes](../../tests/constraints.rs).
+- Compare returned rows with an unindexed table in the same snapshot.
+- Check the counters as well as the result.
+- A covered query should perform zero base-row lookups.
+- An update to an unrelated column should perform zero index writes.
+- A moving index key should be updated exactly once.
+
+The SQL suites compare [indexed and full scans](../../tests/access_paths.rs), [covering and filtered reads](../../tests/queries.rs), and [row and index writes](../../tests/constraints.rs).

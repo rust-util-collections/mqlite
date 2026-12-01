@@ -39,7 +39,11 @@ SQL text can be parsed before admission. Binding and every data-dependent operat
 | `Rows::next` | Borrow a row until the cursor advances. Use `to_owned()` to retain it. Exhausting, closing or dropping an autocommit read cursor releases its snapshot. An explicit transaction keeps its snapshot. |
 | `Database::close` | Close the shared handle after all connections and active work drain. A live connection causes `InUse`. |
 
-A write in a read-only transaction returns `25006`. DML with `RETURNING` buffers all output within the statement budget. In an explicit transaction it delivers rows after the statement succeeds. Autocommit delivers them after durable commit. [Rust example](../README.md#use-from-rust) · [Borrowing examples](../tests/borrow_contracts.md)
+- A write in a read-only transaction returns `25006`.
+- DML with `RETURNING` buffers all output within the statement budget.
+- In an explicit transaction, `RETURNING` delivers rows after the statement succeeds. Autocommit delivers them after durable commit.
+
+[Rust example](../README.md#use-from-rust) · [Borrowing examples](../tests/borrow_contracts.md)
 
 ## 4. Transactions, admission and errors
 
@@ -54,7 +58,12 @@ Readers acquire an immutable committed root. Each writer sees a snapshot plus it
 | `COMMIT` in Failed | Abort the transaction. SQL reports a rollback completion. The Rust commit API reports rollback to its caller. |
 | Native commit outcome unknown | Return `CommitUnknown` (`40003`). After reopening, reconcile the unique request ID written with the business change before deciding whether to retry. |
 
-Use `Error::kind()` and the optional `sqlstate()` to distinguish failed admission, a known rollback and an unknown commit. Return `Error::application(message)` from a closure for a business rejection. The default wait policy is `Wait`. A timeout bounds admission only. An application that loses a reply may still have committed. The SDK never replays the closure. [Admission sequence, state transitions and commit error mapping](reference/transactions.md) · [Crash receipts](reference/lifecycle.md#application-receipts-and-crash-recovery)
+- Use `Error::kind()` and the optional `sqlstate()` to distinguish failed admission, a known rollback and an unknown commit.
+- Return `Error::application(message)` from a closure for a business rejection.
+- The default wait policy is `Wait`; a timeout bounds admission only.
+- An application that loses a reply may still have committed. The SDK never replays the closure.
+
+[Admission sequence, state transitions and commit error mapping](reference/transactions.md) · [Crash receipts](reference/lifecycle.md#application-receipts-and-crash-recovery)
 
 ## 5. Physical layout and catalog
 
@@ -72,12 +81,32 @@ The [SQL manual](sql.md) gives statement syntax and examples for the subset avai
 | Writes | INSERT, UPDATE, DELETE, RETURNING and targeted `ON CONFLICT (columns...) DO NOTHING` or `DO UPDATE SET`. The target must match a primary or unique key. A violation solely of another unique constraint returns `23505`. |
 | Transactions | Autocommit, explicit read-only or read-write transactions, SERIALIZABLE, SAVEPOINT, ROLLBACK TO and RELEASE. Other requested isolation levels return `0A000`. |
 
-WHERE keeps TRUE. CHECK rejects FALSE and accepts UNKNOWN. Primary keys require non-NULL components. Ordinary UNIQUE permits multiple NULL tuples. A NULL component of a composite foreign key skips the parent lookup under MATCH SIMPLE. ORDER BY defaults to NULLS LAST ascending and NULLS FIRST descending. Without ORDER BY the result order is unspecified. [SQL differential tests](../tests/postgres18.rs)
+- **Filtering and constraints.** WHERE keeps TRUE. CHECK rejects FALSE and accepts UNKNOWN. Primary keys require non-NULL components. Ordinary UNIQUE permits multiple NULL tuples.
+- **Foreign keys.** A NULL component of a composite foreign key skips the parent lookup under MATCH SIMPLE.
+- **Ordering.** ORDER BY defaults to NULLS LAST ascending and NULLS FIRST descending. Without ORDER BY the result order is unspecified.
 
-Updates and deletes visit each target in the statement-start view at most once. A same-value UPDATE counts its match. Moving a primary key also updates its index entries. [Read and write paths](reference/query-engine.md)
+[SQL differential tests](../tests/postgres18.rs)
+
+- Updates and deletes visit each target in the statement-start view at most once.
+- A same-value UPDATE counts its match.
+- Moving a primary key also updates its index entries.
+
+[Read and write paths](reference/query-engine.md)
 
 ## 7. Resources, recovery and backup
 
-Plan for at least 1 GiB of memory per database. The default cache budget is 1 GiB. `DatabaseOptions::cache_size` accepts any positive value and partitions it across native block caches, write buffers, logical read and catalog caches, and conflict history. Partitions have floors: each native block-cache tier keeps at least 512 KiB, the write buffer and conflict history keep at least 1 MiB, and the catalog budget keeps at least 64 KiB. The logical read cache also accounts for at least 8 KiB of fixed metadata, so `storage_stats().logical_cache_bytes` never reports less, and a smaller requested budget reserves more than its nominal size. `DatabaseOptions` separately limits statement working data and savepoint undo. Execution charges concurrently live decoded input rows, grouping keys, sort keys and buffered output against the statement limit. Streaming cursors clear the previously projected row on reentry; sort and projection scratch is cleared before the next pull where applicable, and single-source exhaustion clears the decoded row. A streaming aggregate can retain a decoded boundary row while the previous group is projected, until the next pull replaces it. The MMDB writer also bounds private mutation and dependency data. `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges. Measure process memory and peak file size separately. [Options and defaults](../src/storage/mod.rs)
+Plan for at least 1 GiB of memory per database. The default cache budget is 1 GiB.
+
+- `DatabaseOptions::cache_size` accepts any positive value and partitions it across native block caches, write buffers, logical read and catalog caches, and conflict history.
+- Partitions have floors: each native block-cache tier keeps at least 512 KiB, the write buffer and conflict history keep at least 1 MiB, and the catalog budget keeps at least 64 KiB.
+- The logical read cache accounts for at least 8 KiB of fixed metadata, so `storage_stats().logical_cache_bytes` never reports less, and a smaller requested budget reserves more than its nominal size.
+- `DatabaseOptions` separately limits statement working data and savepoint undo. Execution charges concurrently live decoded input rows, grouping keys, sort keys and buffered output against the statement limit.
+- Streaming cursors clear the previously projected row on reentry; sort and projection scratch is cleared before the next pull where applicable, and single-source exhaustion clears the decoded row.
+- A streaming aggregate can retain a decoded boundary row while the previous group is projected, until the next pull replaces it.
+- The MMDB writer also bounds private mutation and dependency data.
+- `Database::stats` exposes writer wait, hold and commit time and reader activity. `storage_stats` reports backend gauges.
+- Measure process memory and peak file size separately.
+
+[Options and defaults](../src/storage/mod.rs)
 
 Use a cold backup to restore the native directory format at a fresh path. Use logical export/import to rebuild a fresh database from one committed snapshot. [Backup publication, restore and logical stream format](reference/lifecycle.md)

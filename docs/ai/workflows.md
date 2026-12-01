@@ -12,7 +12,9 @@ git diff --name-status
 git ls-files --others --exclude-standard
 ```
 
-For `x-review` and `x-overhaul`, resolve a single scope before making changes. Their default is the latest commit. Keep a historical finding actionable only when its cause still exists at the revision being repaired. Report a historical regression already fixed as such.
+- For `x-review` and `x-overhaul`, resolve a single scope before making changes. Their default is the latest commit.
+- Keep a historical finding actionable only when its cause still exists at the revision being repaired.
+- Report a historical regression already fixed as such.
 
 | Scope | Evidence |
 |---|---|
@@ -23,13 +25,19 @@ For `x-review` and `x-overhaul`, resolve a single scope before making changes. T
 | `worktree` | Use `git diff HEAD` and read intended untracked files listed by `git ls-files --others --exclude-standard`. |
 | `all` | Inventory tracked files with `git ls-files`. Review their current working-tree contents, account for pending deletions, and identify deviations from HEAD. Recheck findings against that selected tree. |
 
-For an integer token use count semantics. To select an all-digit commit ID, append `^{commit}` to the ID. Verify that each revision resolves to a commit with `git rev-parse --verify --end-of-options` and a quoted commit expression. Report invalid scopes or counts outside the available history. For `all`, track coverage by subsystem, including archived reports, fixtures and tooling.
+- For an integer token use count semantics. To select an all-digit commit ID, append `^{commit}` to the ID.
+- Verify that each revision resolves to a commit with `git rev-parse --verify --end-of-options` and a quoted commit expression.
+- Report invalid scopes or counts outside the available history.
+- For `all`, track coverage by subsystem, including archived reports, fixtures and tooling.
 
 ## Preserve the selected changes
 
-Attribute findings to the tree actually inspected. Recheck a proposed repair against the current destination before editing.
-
-For a commit, select the task's intended files **and hunks**. In a partially staged file, select the staged unit first unless the request identifies other hunks. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths. Check the candidate against the intended unit before committing it. Group a repair with its regression, contract documentation and audit disposition. An explicit `$x-overhaul` invocation authorizes the [local patch version and tag](#patch-version-and-tag). Other version or tag changes, pushing, publishing and rewriting history require separate instructions.
+- Attribute findings to the tree actually inspected. Recheck a proposed repair against the current destination before editing.
+- For a commit, select the task's intended files **and hunks**.
+- In a partially staged file, select the staged unit first unless the request identifies other hunks. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths.
+- Check the candidate against the intended unit before committing it.
+- Group a repair with its regression, contract documentation and audit disposition.
+- An explicit `$x-overhaul` invocation authorizes the [local patch version and tag](#patch-version-and-tag). Other version or tag changes, pushing, publishing and rewriting history require separate instructions.
 
 ### Isolate an already-staged change
 
@@ -47,7 +55,11 @@ mkdir "$scratch/candidate"
 GIT_INDEX_FILE="$scratch/index" git checkout-index --all --prefix="$scratch/candidate/"
 ```
 
-Inspect the candidate diff and validate the exported files. Before committing, recheck HEAD and the selected blobs in the real index. Commit with the same alternate index and verify that `git rev-parse 'HEAD^{tree}'` equals `$candidate`. Check the real index and worktree against the starting baseline. For an unstaged unit, select and reconcile only its owned hunks. If a hunk cannot be separated safely, report it and continue with independent units.
+- Inspect the candidate diff and validate the exported files.
+- Before committing, recheck HEAD and the selected blobs in the real index.
+- Commit with the same alternate index and verify that `git rev-parse 'HEAD^{tree}'` equals `$candidate`.
+- Check the real index and worktree against the starting baseline.
+- For an unstaged unit, select and reconcile only its owned hunks. If a hunk cannot be separated safely, report it and continue with independent units.
 
 ## Choose checks by change
 
@@ -65,9 +77,14 @@ Reuse passing checks for the same revision and configuration. Report the actual 
 
 ## Patch version and tag
 
-At overhaul preflight, record the committed `mqlite` package version and any existing changes in the root `Cargo.toml` and `Cargo.lock`. After the last repair, compare the final commit with the most recent first-parent commit that changed `[package].version` in the root manifest (including its introduction). A compatible change to production Rust code under `src/`, a library dependency (including target-specific dependencies), or a Cargo feature makes one patch release due. Changes confined to documentation, tests, examples or tooling do not trigger a release.
+At overhaul preflight, record the committed `mqlite` package version and any existing changes in the root `Cargo.toml` and `Cargo.lock`. After the last repair, compare the final commit with the most recent first-parent commit that changed `[package].version` in the root manifest (including its introduction).
 
-For `all`, include earlier eligible changes since that version commit. For a narrower scope, require that the frozen selection includes an unreleased eligible change or that the invocation committed one. Finish the release after the review covers the selection, the required checks pass and there are no in-scope Open findings. Report any public API or persisted-format break for the maintainer's version decision.
+- A compatible change to production Rust code under `src/`, a library dependency (including target-specific dependencies), or a Cargo feature makes one patch release due.
+- Changes confined to documentation, tests, examples or tooling do not trigger a release.
+- For `all`, include earlier eligible changes since that version commit.
+- For a narrower scope, require that the frozen selection includes an unreleased eligible change or that the invocation committed one.
+- Finish the release after the review covers the selection, the required checks pass and there are no in-scope Open findings.
+- Report any public API or persisted-format break for the maintainer's version decision.
 
 1. Confirm the version still matches preflight and both release files are free of unowned edits. Increment the patch component once. Before editing, check that the intended local `vX.Y.Z` tag is available. On a conflict, preserve the existing tag and report its target.
 2. Update `[package].version` in the root manifest and the matching `mqlite` package entry in the tracked lockfile. Run `make ci` on the release candidate and verify the package version with `cargo metadata --locked --no-deps --format-version 1`. Inspect the diff and commit just those two version changes as `chore: bump version to X.Y.Z`.

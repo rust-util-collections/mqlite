@@ -2,7 +2,12 @@
 
 This manual describes the SQL in the current checkout. Targeted conflict updates, integer extrema, scalar fallbacks and membership lists were added after the 0.1.1 release. The examples build a project and task list in a fresh database. Run each statement separately on the same connection.
 
-[Types and expressions](#types-and-expressions) · [Tables and indexes](#tables-and-indexes) · [Writing rows](#writing-rows) · [Reading rows](#reading-rows) · [Transactions](#transactions) · [Dropping tables](#dropping-tables)
+- [Types and expressions](#types-and-expressions)
+- [Tables and indexes](#tables-and-indexes)
+- [Writing rows](#writing-rows)
+- [Reading rows](#reading-rows)
+- [Transactions](#transactions)
+- [Dropping tables](#dropping-tables)
 
 ## Running a statement
 
@@ -12,9 +17,19 @@ This manual describes the SQL in the current checkout. Targeted conflict updates
 | `SELECT`, `EXPLAIN`, or a write with `RETURNING` | `query(sql, params)` | A cursor. Call `next()?` to read each row. |
 | A read expected to return at most one row | `query_optional(sql, params)` | `None` for zero rows, `Some(row)` for one, a cardinality error for two or more |
 
-Pass values as `$1`, `$2`, and so on. Supply as many parameters as the highest position used, even when a position occurs more than once. Positions start at 1 and go up to 65535. Both direct calls and prepared statements use this convention. A trailing semicolon is optional. [Rust quick start](../README.md#use-from-rust)
+- Pass values as `$1`, `$2`, and so on.
+- Supply as many parameters as the highest position used, even when a position occurs more than once.
+- Positions start at 1 and go up to 65535.
+- Both direct calls and prepared statements use this convention. A trailing semicolon is optional.
 
-In the syntax summaries, lowercase words stand for names or expressions, square brackets enclose optional parts, and `...` indicates repetition. A vertical bar separates alternatives. The SQL examples use actual names and values.
+[Rust quick start](../README.md#use-from-rust)
+
+The syntax summaries use these conventions:
+
+- Lowercase words stand for names or expressions.
+- Square brackets enclose optional parts, and `...` indicates repetition.
+- A vertical bar separates alternatives.
+- The SQL examples use actual names and values.
 
 ## Types and expressions
 
@@ -26,9 +41,17 @@ In the syntax summaries, lowercase words stand for names or expressions, square 
 | `TEXT` | UTF-8 text without a NUL byte | `'Pat''s task'` |
 | `BYTEA` | Arbitrary bytes | `'\x00ff'::BYTEA` |
 
-Use `NULL` for a missing value. A decimal integer literal takes the narrowest of the two integer types that can represent it. Single quotes delimit text. Double a single quote to include it in the value. PostgreSQL-style escape strings (`E'...'`) and dollar-quoted text (`$$...$$`) are also accepted.
+- Use `NULL` for a missing value.
+- A decimal integer literal takes the narrowest of the two integer types that can represent it.
+- Single quotes delimit text. Double a single quote to include it in the value.
+- PostgreSQL-style escape strings (`E'...'`) and dollar-quoted text (`$$...$$`) are also accepted.
 
-Use unqualified names for tables and indexes. Unquoted identifiers fold ASCII letters to lowercase. Double quotes preserve the spelling of an identifier, as in `"TaskID"`. In queries, use `table.column` for an unaliased table and `alias.column` for an aliased one.
+Use these naming rules:
+
+- Use unqualified names for tables and indexes.
+- Unquoted identifiers fold ASCII letters to lowercase.
+- Double quotes preserve the spelling of an identifier, as in `"TaskID"`.
+- In queries, use `table.column` for an unaliased table and `alias.column` for an aliased one.
 
 | Expression | Behavior |
 |---|---|
@@ -40,11 +63,25 @@ Use unqualified names for tables and indexes. Unquoted identifiers fold ASCII le
 | `x IS [NOT] TRUE`, `x IS [NOT] FALSE`, `x IS [NOT] UNKNOWN` | Test a Boolean expression. Each test returns true or false even when `x` is NULL. |
 | `x \|\| y` | Concatenate two text values or two byte strings. A NULL operand yields NULL. |
 
-In queries and data changes, `COALESCE(a, b, ...)` evaluates scalar arguments from left to right and returns the first non-NULL value, or NULL if all are NULL. All arguments must bind to a common type. Mixed integer widths give `BIGINT`, and a list of entirely untyped NULLs has type `TEXT`.
+`COALESCE(a, b, ...)` applies in queries and data changes:
 
-Use `x IN (v1, v2, ...)` or `x NOT IN (v1, v2, ...)` in those same contexts. Supply at least one scalar literal or parameter, optionally parenthesized or explicitly cast. A match gives true for `IN`; with no match, a NULL comparison gives unknown. Otherwise the result is false. `NOT IN` negates true and false and preserves unknown. For example, `2 IN (NULL, 2)` is true and `2 NOT IN (3, NULL)` is unknown.
+- It evaluates scalar arguments from left to right and returns the first non-NULL value, or NULL if all are NULL.
+- All arguments must bind to a common type.
+- Mixed integer widths give `BIGINT`, and a list of entirely untyped NULLs has type `TEXT`.
 
-Write a cast as `CAST(expression AS type)` or `expression::type`. A typed string literal such as `INTEGER '42'` also converts the enclosed text. A cast of NULL yields NULL. You can convert between integer widths if the value fits, and between `TEXT` and each of the other types. Boolean text accepts case-insensitive unambiguous prefixes of `true`, `false`, `yes`, `no`, `on`, `off`, as well as `1` and `0`. A cast between `BOOLEAN` and `INTEGER` maps false to 0 and true to 1. Casting any nonzero `INTEGER` to `BOOLEAN` yields true. For binary input use text beginning with `\x` followed by pairs of hex digits, or plain text without backslashes for its UTF-8 bytes. Converting `BYTEA` to `TEXT` produces lowercase hex with a `\x` prefix.
+Use `x IN (v1, v2, ...)` or `x NOT IN (v1, v2, ...)` in those same contexts:
+
+- Supply at least one scalar literal or parameter, optionally parenthesized or explicitly cast.
+- A match gives true for `IN`; with no match, a NULL comparison gives unknown. Otherwise the result is false.
+- `NOT IN` negates true and false and preserves unknown. For example, `2 IN (NULL, 2)` is true and `2 NOT IN (3, NULL)` is unknown.
+
+Casts follow these rules:
+
+- Write a cast as `CAST(expression AS type)` or `expression::type`. A typed string literal such as `INTEGER '42'` also converts the enclosed text. A cast of NULL yields NULL.
+- You can convert between integer widths if the value fits, and between `TEXT` and each of the other types.
+- Boolean text accepts case-insensitive unambiguous prefixes of `true`, `false`, `yes`, `no`, `on`, `off`, as well as `1` and `0`.
+- A cast between `BOOLEAN` and `INTEGER` maps false to 0 and true to 1. Casting any nonzero `INTEGER` to `BOOLEAN` yields true.
+- For binary input use text beginning with `\x` followed by pairs of hex digits, or plain text without backslashes for its UTF-8 bytes. Converting `BYTEA` to `TEXT` produces lowercase hex with a `\x` prefix.
 
 ```sql
 SELECT '42'::INTEGER + 1, CAST(FALSE AS INTEGER), NULL IS UNKNOWN;
@@ -63,7 +100,10 @@ CREATE TABLE [IF NOT EXISTS] table_name (
 column_definition = column_name type [column_option ...]
 ```
 
-Give each table one explicit primary key. Use a column-level key for a single column or a table-level key for several columns. Primary-key columns are always non-NULL. Columns are otherwise nullable unless declared `NOT NULL`.
+- Give each table one explicit primary key.
+- Use a column-level key for a single column or a table-level key for several columns.
+- Primary-key columns are always non-NULL.
+- Columns are otherwise nullable unless declared `NOT NULL`.
 
 | Definition | How it applies |
 |---|---|
@@ -73,7 +113,10 @@ Give each table one explicit primary key. Use a column-level key for a single co
 | `CHECK (predicate)` | A column or table constraint evaluated against the row. False rejects the row. True and unknown pass. |
 | `REFERENCES parent [(columns)]` | Column-level foreign key. The table form is `FOREIGN KEY (columns) REFERENCES parent [(columns)]`. Create the parent first. Reference its entire primary key with matching column types. Omitting the parent column list selects its primary key in declared order. |
 
-Foreign keys use `MATCH SIMPLE`. A NULL in any child-key column skips the parent lookup. Otherwise a matching parent row must exist. Checks are immediate. You can specify `ON DELETE` and `ON UPDATE` with `RESTRICT` or `NO ACTION`. A referenced parent key cannot be deleted or changed while a child still references it.
+- Foreign keys use `MATCH SIMPLE`. A NULL in any child-key column skips the parent lookup; otherwise a matching parent row must exist.
+- Checks are immediate.
+- You can specify `ON DELETE` and `ON UPDATE` with `RESTRICT` or `NO ACTION`.
+- A referenced parent key cannot be deleted or changed while a child still references it.
 
 ```sql
 CREATE TABLE project (
@@ -96,7 +139,11 @@ CREATE [UNIQUE] INDEX [IF NOT EXISTS] [index_name]
     ON table_name [USING btree] (column [ASC] [NULLS LAST], ...)
 ```
 
-Index columns use ascending order with NULLs last. Queries can scan an index in either direction. A unique index also enforces uniqueness on its indexed columns. With unconditional creation you can omit the index name and let mqlite generate one; `IF NOT EXISTS` requires a name. Tables and indexes share a namespace. With `IF NOT EXISTS`, an existing name skips creation without checking that the existing definition matches. For an index, the named table and columns must still exist.
+- Index columns use ascending order with NULLs last. Queries can scan an index in either direction.
+- A unique index also enforces uniqueness on its indexed columns.
+- With unconditional creation you can omit the index name and let mqlite generate one; `IF NOT EXISTS` requires a name.
+- Tables and indexes share a namespace.
+- With `IF NOT EXISTS`, an existing name skips creation without checking that the existing definition matches. For an index, the named table and columns must still exist.
 
 ```sql
 CREATE INDEX IF NOT EXISTS task_by_status ON task (project_id, done);
@@ -115,7 +162,10 @@ VALUES (expression, ...) [, (expression, ...) ...]
 conflict_action = DO NOTHING | DO UPDATE SET column = expression [, column = expression ...]
 ```
 
-With a column list, supply one value per listed column. With no list, supply one per table column in declaration order. Each values expression can use literals and parameters. A conflict target must name the columns of a primary key or a unique key. `DO NOTHING` skips an input that conflicts on the target and contributes zero to the affected count. A conflict solely on a different unique key raises a unique violation.
+- With a column list, supply one value per listed column. With no list, supply one per table column in declaration order.
+- Each values expression can use literals and parameters.
+- A conflict target must name the columns of a primary key or a unique key.
+- `DO NOTHING` skips an input that conflicts on the target and contributes zero to the affected count. A conflict solely on a different unique key raises a unique violation.
 
 ```sql
 INSERT INTO project (id, name) VALUES (7, 'Release');
@@ -131,7 +181,11 @@ ON CONFLICT (project_id, id) DO NOTHING;
 
 The first task insert returns two rows, both with `done = FALSE` from the column default. The second insert skips the existing key and returns an affected count of zero.
 
-With `DO UPDATE`, a conflict updates the existing row. Qualify old values with the target table name or its alias and proposed values with `excluded`. Omitted columns retain their old values. Each successful insert or update counts once, even when assigning the same values. `RETURNING` sees the result. A multi-row upsert that would update a row already affected by that statement fails with `21000`.
+With `DO UPDATE`, a conflict updates the existing row.
+
+- Qualify old values with the target table name or its alias and proposed values with `excluded`. Omitted columns retain their old values.
+- Each successful insert or update counts once, even when assigning the same values. `RETURNING` sees the result.
+- A multi-row upsert that would update a row already affected by that statement fails with `21000`.
 
 ```sql
 INSERT INTO task (project_id, id, title, points)
@@ -150,9 +204,14 @@ DELETE FROM table_name [[AS] alias]
 [WHERE predicate] [RETURNING item, ...]
 ```
 
-Both commands affect every row that matches `WHERE`, or every row in the table when you omit it. An update evaluates all assignments using the row's old values. Each matched row counts once, including a row whose values stay the same.
+- Both commands affect every row that matches `WHERE`, or every row in the table when you omit it.
+- An update evaluates all assignments using the row's old values.
+- Each matched row counts once, including a row whose values stay the same.
 
-A `RETURNING` item can be an expression with an optional alias, `*`, or `table_or_alias.*`. Inserts and updates return the new values. Deletes return the removed values. Use `query` to obtain the rows. In autocommit mode they become available after commit. In an explicit transaction they become available after the statement succeeds.
+A `RETURNING` item can be an expression with an optional alias, `*`, or `table_or_alias.*`.
+
+- Inserts and updates return the new values. Deletes return the removed values.
+- Use `query` to obtain the rows. In autocommit mode they become available after commit. In an explicit transaction they become available after the statement succeeds.
 
 ```sql
 UPDATE task SET done = TRUE
@@ -181,11 +240,17 @@ sort_item = expression [ASC | DESC] [NULLS FIRST | NULLS LAST]
 count_or_all = count | ALL
 ```
 
-Select an expression, `*` for all source columns, or `alias.*` for one source. Use `expression AS name` to name an output. A scalar query such as `SELECT 1 + 2` produces one row without a table. An empty output list, as in `SELECT FROM task`, returns one zero-column row per match. `WHERE` takes a Boolean predicate and keeps rows for which it is true.
+- Select an expression, `*` for all source columns, or `alias.*` for one source. Use `expression AS name` to name an output.
+- A scalar query such as `SELECT 1 + 2` produces one row without a table.
+- An empty output list, as in `SELECT FROM task`, returns one zero-column row per match.
+- `WHERE` takes a Boolean predicate and keeps rows for which it is true.
 
 ### Joining tables
 
-Give a table an alias with `table_name AS alias` or `table_name alias`. Use that alias to qualify its columns. Combine sources with `JOIN ... ON predicate` or `INNER JOIN ... ON predicate` to select matching pairs. `CROSS JOIN` and comma-separated sources produce all pairs. An explicit join binds more tightly than a comma.
+- Give a table an alias with `table_name AS alias` or `table_name alias`, and use that alias to qualify its columns.
+- Combine sources with `JOIN ... ON predicate` or `INNER JOIN ... ON predicate` to select matching pairs.
+- `CROSS JOIN` and comma-separated sources produce all pairs.
+- An explicit join binds more tightly than a comma.
 
 ```sql
 SELECT p.name, t.title
@@ -206,7 +271,11 @@ This returns `('Release', 'Test')`.
 | `MIN(expression)`, `MAX(expression)` | Least or greatest non-NULL input. The argument must have type `INTEGER` or `BIGINT`, and the result retains that type. Use a cast for an untyped NULL. |
 | `SUM(integer_expression)` | Sum of the non-NULL `INTEGER` inputs, as `BIGINT`. |
 
-Use `GROUP BY` for one row per group. NULL grouping keys belong to the same group. Within a grouped result, refer to input columns through group keys or aggregates. `HAVING` keeps the groups for which its Boolean predicate is true. Write the grouping or aggregate expression itself in `HAVING`. Without an explicit grouping key, an aggregate over an empty input still produces one row with zero counts and NULL for `SUM`, `MIN` and `MAX`. These three aggregates also return NULL when every input value is NULL. With a grouping key, empty input produces zero groups.
+- Use `GROUP BY` for one row per group. NULL grouping keys belong to the same group.
+- Within a grouped result, refer to input columns through group keys or aggregates.
+- `HAVING` keeps the groups for which its Boolean predicate is true. Write the grouping or aggregate expression itself in `HAVING`.
+- Without an explicit grouping key, an aggregate over an empty input still produces one row with zero counts and NULL for `SUM`, `MIN` and `MAX`. These three aggregates also return NULL when every input value is NULL.
+- With a grouping key, empty input produces zero groups.
 
 ```sql
 SELECT project_id AS project, COUNT(*) AS tasks,
@@ -221,9 +290,10 @@ The example returns `(7, 2, 1, 3)`. Both `GROUP BY` and `ORDER BY` accept expres
 
 ### Ordering and paging
 
-`ORDER BY` defaults to `ASC NULLS LAST`. With `DESC`, the default is `NULLS FIRST`. You can set NULL placement for each sort key. Result order is unspecified without `ORDER BY`. Include a unique tie-breaker when you need stable pages.
-
-`OFFSET` skips rows and `LIMIT` caps the number returned. Both accept nonnegative integer expressions or parameters independent of the current row. `OFFSET NULL` skips zero rows and either `LIMIT ALL` or `LIMIT NULL` leaves the result uncapped.
+- `ORDER BY` defaults to `ASC NULLS LAST`. With `DESC`, the default is `NULLS FIRST`. You can set NULL placement for each sort key.
+- Result order is unspecified without `ORDER BY`. Include a unique tie-breaker when you need stable pages.
+- `OFFSET` skips rows and `LIMIT` caps the number returned. Both accept nonnegative integer expressions or parameters independent of the current row.
+- `OFFSET NULL` skips zero rows and either `LIMIT ALL` or `LIMIT NULL` leaves the result uncapped.
 
 ```sql
 SELECT id, title FROM task
@@ -240,7 +310,9 @@ EXPLAIN SELECT id FROM task WHERE project_id = 7 ORDER BY id LIMIT 1;
 
 ## Transactions
 
-Individual statements use autocommit. Use `BEGIN` or `START TRANSACTION` on a connection to group several statements in one serializable transaction. The default access mode is `READ WRITE`. Specify `READ ONLY` for a read-only snapshot. You can specify `ISOLATION LEVEL SERIALIZABLE` explicitly.
+- Individual statements use autocommit.
+- Use `BEGIN` or `START TRANSACTION` on a connection to group several statements in one serializable transaction.
+- The default access mode is `READ WRITE`. Specify `READ ONLY` for a read-only snapshot. You can specify `ISOLATION LEVEL SERIALIZABLE` explicitly.
 
 | Command | Effect |
 |---|---|
@@ -259,7 +331,13 @@ RELEASE SAVEPOINT editing;
 COMMIT;
 ```
 
-The task still has 3 points. After an ordinary statement error an explicit transaction enters the failed state. Use `ROLLBACK TO` a prior savepoint to resume, or `ROLLBACK` to end the transaction. SQL `COMMIT` in the failed state also rolls back. A serializable commit conflict reports SQLSTATE `40001`. When using a Rust transaction guard, end the transaction through the guard. [Transaction behavior](design.md#4-transactions-admission-and-errors)
+The task still has 3 points.
+
+- After an ordinary statement error an explicit transaction enters the failed state. Use `ROLLBACK TO` a prior savepoint to resume, or `ROLLBACK` to end the transaction. SQL `COMMIT` in the failed state also rolls back.
+- A serializable commit conflict reports SQLSTATE `40001`.
+- When using a Rust transaction guard, end the transaction through the guard.
+
+[Transaction behavior](design.md#4-transactions-admission-and-errors)
 
 ## Dropping tables
 
@@ -267,7 +345,9 @@ The task still has 3 points. After an ordinary statement error an explicit trans
 DROP TABLE [IF EXISTS] table_name [, table_name ...] [RESTRICT]
 ```
 
-Dropping a table removes its rows and indexes. A foreign key from a table outside the drop list prevents the drop. You can name a parent and its dependent tables together. With `IF EXISTS`, missing names are skipped.
+- Dropping a table removes its rows and indexes.
+- A foreign key from a table outside the drop list prevents the drop. You can name a parent and its dependent tables together.
+- With `IF EXISTS`, missing names are skipped.
 
 ```sql
 DROP TABLE IF EXISTS task, project;

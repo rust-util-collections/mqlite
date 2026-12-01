@@ -15,7 +15,9 @@ The process reserves directory identity across native close, backup and reopen. 
 
 ## Application receipts and crash recovery
 
-Record a unique request ID with the business change in the same transaction. After an interruption, reopen the database and reconcile the ID, payload and affected rows. An external test driver can also record which replies it received.
+- Record a unique request ID with the business change in the same transaction.
+- After an interruption, reopen the database and reconcile the ID, payload and affected rows.
+- An external test driver can also record which replies it received.
 
 | Last observation | What to expect after reopening |
 |---|---|
@@ -28,7 +30,9 @@ Process termination leaves the operating system's cache intact. Device power-los
 
 ## Cold backup and restore
 
-`backup(destination)` uses `NoWait` and returns `InUse` while connections are active. To wait for them to drain, use `backup_with_wait(destination, wait)`. A drain timeout returns before native close and restores admission. Connections or transactions that remain live at the deadline, or whose final release completes only afterwards, cause `InUse`.
+- `backup(destination)` uses `NoWait` and returns `InUse` while connections are active.
+- To wait for them to drain, use `backup_with_wait(destination, wait)`.
+- A drain timeout returns before native close and restores admission. Connections or transactions that remain live at the deadline, or whose final release completes only afterwards, cause `InUse`.
 
 ```mermaid
 flowchart TD
@@ -51,11 +55,19 @@ The backup contains a `database/` directory with the native files and a `manifes
 
 Check `source_available` separately. It indicates whether the original database can resume service. [Backup implementation](../../src/storage/backup.rs) · [Publication and reopen tests](../../tests/backup.rs)
 
-To restore, call `Database::restore(backup, fresh_target, options)`. It checks the manifest, opens a working copy with integrity checks enabled, and validates catalog, rows, indexes (including unique entries) and foreign keys, rejecting any retired unique-space keys. It closes the verified copy, publishes it without overwriting the target, syncs the parent and reopens the new database. [Archived MMDB restore test](../../tests/format_compatibility.rs)
+To restore, call `Database::restore(backup, fresh_target, options)`. It performs these steps:
+
+1. Check the manifest.
+2. Open a working copy with integrity checks enabled and validate catalog, rows, indexes (including unique entries) and foreign keys, rejecting any retired unique-space keys.
+3. Close the verified copy, publish it without overwriting the target, sync the parent and reopen the new database.
+
+[Archived MMDB restore test](../../tests/format_compatibility.rs)
 
 ## Logical export and offline import
 
-`Database::export_logical(path)` writes one committed snapshot. For a migration, stop application writes **before export** and keep them stopped until the verified destination takes over. `Database::import_logical(export, fresh_target, options)` creates the destination directory. After it accepts writes, the old source is stale.
+- `Database::export_logical(path)` writes one committed snapshot.
+- For a migration, stop application writes **before export** and keep them stopped until the verified destination takes over.
+- `Database::import_logical(export, fresh_target, options)` creates the destination directory. After it accepts writes, the old source is stale.
 
 ```mermaid
 flowchart LR
@@ -74,4 +86,10 @@ flowchart LR
 | Rows | Tag 1, length-prefixed logical primary key and length-prefixed v2 row bytes, in strictly increasing key order |
 | End and digest | Tag 0, big-endian `u64` row count and the 32-byte SHA-256 of all preceding fields. Reject trailing data. |
 
-Import preserves catalog IDs and the allocator high-water mark. It rebuilds secondary and unique index entries in bounded batches and checks foreign keys once all tables are loaded. A malformed stream or failed verification leaves the final target unpublished. If reopen fails after publication, the target remains available for inspection. The digest detects accidental damage. [Logical round trips and corruption cases](../../tests/logical_migration.rs)
+- Import preserves catalog IDs and the allocator high-water mark.
+- It rebuilds secondary and unique index entries in bounded batches and checks foreign keys once all tables are loaded.
+- A malformed stream or failed verification leaves the final target unpublished.
+- If reopen fails after publication, the target remains available for inspection.
+- The digest detects accidental damage.
+
+[Logical round trips and corruption cases](../../tests/logical_migration.rs)

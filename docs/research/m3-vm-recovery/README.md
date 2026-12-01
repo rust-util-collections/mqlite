@@ -4,14 +4,21 @@ Use a dedicated guest and a volatile block-device model to exercise lost acknowl
 
 ## Audit the records
 
-From the repository root, the first command independently checks the 12 durable journals, all 24 exports, the cut-point records, dirty-sector loss and totals. The second exercises the journal, verifier and NBD protocol against small local fixtures. Set `MQLITE_M3_PROBE` to a compiled probe binary to include the live application smoke tests.
+From the repository root:
+
+- The first command independently checks the 12 durable journals, all 24 exports, the cut-point records, dirty-sector loss and totals.
+- The second exercises the journal, verifier and NBD protocol against small local fixtures.
+- Set `MQLITE_M3_PROBE` to a compiled probe binary to include the live application smoke tests.
 
 ```sh
 python3 docs/research/m3-vm-recovery/audit_trial_set.py /path/to/captured/results
 python3 -m unittest discover -s docs/research/m3-vm-recovery -p 'test_*.py'
 ```
 
-The verifier reads `summary.json`, `reopen-timing.json` and `records.tar.gz` from the supplied results directory. New runs also record the initial image SHA-256 and the QEMU drive path separately for each reopen. The original 12-cut run used two consecutive opens of the same recovery copy. Keep the cut images and exported journals in the external experiment directory.
+- The verifier reads `summary.json`, `reopen-timing.json` and `records.tar.gz` from the supplied results directory.
+- New runs also record the initial image SHA-256 and the QEMU drive path separately for each reopen.
+- The original 12-cut run used two consecutive opens of the same recovery copy.
+- Keep the cut images and exported journals in the external experiment directory.
 
 ## Reproduce in a disposable VM
 

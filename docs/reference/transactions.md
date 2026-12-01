@@ -25,11 +25,23 @@ sequenceDiagram
     end
 ```
 
-A lone writer runs the commit on its own thread. Under contention, followers queue and one takes over as the next leader. The leader calls `DB::write_and_snapshot` to write the accepted batch and capture the resulting snapshot. It invalidates affected read-cache entries, retains the catalog cache across non-DDL commits and publishes the new root before replying. If MMDB rejects a batch before WAL append with `InvalidArgument`, the coordinator retries accepted group members individually and reports `ResourceLimit` (`54000`) to only the offending writer(s) without faulting the store. A writer whose snapshot predates retained conflict history can receive a serialization failure. [Commit coordinator](../../src/storage/mmdb_store.rs) · [Admission and error contract](../design.md#4-transactions-admission-and-errors)
+- A lone writer runs the commit on its own thread. Under contention, followers queue and one takes over as the next leader.
+- The leader calls `DB::write_and_snapshot` to write the accepted batch and capture the resulting snapshot.
+- It invalidates affected read-cache entries, retains the catalog cache across non-DDL commits and publishes the new root before replying.
+- If MMDB rejects a batch before WAL append with `InvalidArgument`, the coordinator retries accepted group members individually and reports `ResourceLimit` (`54000`) to only the offending writer(s) without faulting the store.
+- A writer whose snapshot predates retained conflict history can receive a serialization failure.
+
+[Commit coordinator](../../src/storage/mmdb_store.rs) · [Admission and error contract](../design.md#4-transactions-admission-and-errors)
 
 ## Savepoints and statement errors
 
-Each frame records the first change to each physical key. Before editing, reserve space for the prior overlay state. A key can be unmodified, deleted or set to a private value, including an empty value. `ROLLBACK TO` restores these states from the youngest frame through the most recent matching name, clears that frame and keeps its name. Previously unmodified keys leave the overlay and read from the original snapshot again. `RELEASE` merges each earliest before-image into its parent and aborts the transaction if merge allocation fails. A missing name returns `3B001`. A partial undo failure prevents commit. [Savepoint implementation](../../src/txn/savepoint.rs)
+- Each frame records the first change to each physical key. Before editing, reserve space for the prior overlay state.
+- A key can be unmodified, deleted or set to a private value, including an empty value.
+- `ROLLBACK TO` restores these states from the youngest frame through the most recent matching name, clears that frame and keeps its name. Previously unmodified keys leave the overlay and read from the original snapshot again.
+- `RELEASE` merges each earliest before-image into its parent and aborts the transaction if merge allocation fails.
+- A missing name returns `3B001`. A partial undo failure prevents commit.
+
+[Savepoint implementation](../../src/txn/savepoint.rs)
 
 | Operation | Observable state |
 |---|---|

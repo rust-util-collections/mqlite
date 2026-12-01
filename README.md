@@ -6,11 +6,16 @@
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2024_edition-orange.svg)](https://www.rust-lang.org/)
 
-mqlite is a concurrency-friendly embedded SQL database with PostgreSQL-style syntax. Readers keep a consistent snapshot while writers run concurrently. A conflict at commit returns `SerializationFailure`.
+mqlite is a concurrency-friendly embedded SQL database with PostgreSQL-style syntax.
+
+- Readers keep a consistent snapshot while writers run concurrently.
+- A conflict at commit returns `SerializationFailure`.
 
 ## Use from Rust
 
-Add the published crate with `cargo add mqlite`. Use `Database::create_new` for a fresh database directory and `Database::open` on subsequent runs. Share the database handle across threads and give each caller its own connection.
+1. Add the published crate with `cargo add mqlite`.
+2. Use `Database::create_new` for a fresh database directory and `Database::open` on subsequent runs.
+3. Share the database handle across threads and give each caller its own connection.
 
 ```rust
 use mqlite::{Database, Mode, ValueRef};
@@ -42,4 +47,7 @@ fn create_jobs(path: &Path) -> mqlite::Result<()> {
 
 ## Documentation
 
-[API reference](https://docs.rs/mqlite) · [SQL manual](https://github.com/rust-util-collections/mqlite/blob/master/docs/sql.md) · [SQL and transaction contracts](https://github.com/rust-util-collections/mqlite/blob/master/docs/design.md) · [Project documentation](https://github.com/rust-util-collections/mqlite/blob/master/docs/README.md)
+- [API reference](https://docs.rs/mqlite) — Rust API documentation.
+- [SQL manual](https://github.com/rust-util-collections/mqlite/blob/master/docs/sql.md) — supported statements and examples.
+- [SQL and transaction contracts](https://github.com/rust-util-collections/mqlite/blob/master/docs/design.md) — the public SQL, isolation and resource guarantees.
+- [Project documentation](https://github.com/rust-util-collections/mqlite/blob/master/docs/README.md) — the documentation map.

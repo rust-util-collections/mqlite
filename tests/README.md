@@ -1,12 +1,16 @@
 # Test guide
 
-From the repository root, `make ci` runs formatting, compilation, Clippy and the default tests. Run `cargo test --locked` for library, integration and documentation tests alone.
+From the repository root:
 
-To run one integration suite, append `--test` and its filename stem, for example `cargo test --locked --test transactions`.
+- `make ci` runs formatting, compilation, Clippy and the default tests.
+- `cargo test --locked` runs library, integration and documentation tests alone.
+- To run one integration suite, append `--test` and its filename stem, for example `cargo test --locked --test transactions`.
 
 ## Compare with PostgreSQL 18
 
-Set `MQLITE_PG18_BIN` to a PostgreSQL 18 installation containing `initdb`, `pg_ctl` and `psql`. The [differential test](postgres18.rs) creates a temporary cluster with C collation and a Unix socket. It is ignored in the default suite. Compare ordered results in sequence, rows within ties as multisets, and unordered results as multisets.
+- Set `MQLITE_PG18_BIN` to a PostgreSQL 18 installation containing `initdb`, `pg_ctl` and `psql`.
+- The [differential test](postgres18.rs) creates a temporary cluster with C collation and a Unix socket. It is ignored in the default suite.
+- Compare ordered results in sequence, rows within ties as multisets, and unordered results as multisets.
 
 ```sh
 export MQLITE_PG18_BIN=/path/to/postgresql18/bin
@@ -26,4 +30,5 @@ cargo test --locked --test postgres18 -- --ignored
 | File formats or recovery | [Create, reopen and close](lifecycle.rs) · [Ordered key encoding](../src/storage/codec.rs) · [External crash receipts](recovery.rs) |
 | Backup, restore or migration | [Physical backup](backup.rs) · [Archived format compatibility](format_compatibility.rs) and [fixture reproduction](fixtures/README.md) · [Logical round trips and corruption rejection](logical_migration.rs) |
 
-The [verification matrix](../docs/research/release-verification.md) lists the observed outcomes and outstanding platform checks. For formatting, Clippy and other change-specific checks, use the [maintenance guide](../docs/ai/workflows.md#choose-checks-by-change).
+- The [verification matrix](../docs/research/release-verification.md) lists the observed outcomes and outstanding platform checks.
+- For formatting, Clippy and other change-specific checks, use the [maintenance guide](../docs/ai/workflows.md#choose-checks-by-change).

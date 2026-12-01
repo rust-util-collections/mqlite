@@ -11,9 +11,19 @@ In format version 2, the first byte of each MMDB key selects one of four active 
 
 ## Key encoding
 
-Object IDs are big-endian `u64`. Columns declared `NOT NULL` (including all primary-key columns) omit the nullability tag. Nullable columns start with `00` when non-NULL and `01` when NULL. Signed integers flip the sign bit before big-endian encoding. BOOL uses one payload byte. TEXT uses UTF-8 byte order (forbidding embedded zero bytes) and BYTEA uses raw byte order with embedded zero bytes escaped as `00 FF`; both variable-length types terminate with `00 00`.
+- Object IDs are big-endian `u64`.
+- Columns declared `NOT NULL` (including all primary-key columns) omit the nullability tag. Nullable columns start with `00` when non-NULL and `01` when NULL.
+- Signed integers flip the sign bit before big-endian encoding.
+- BOOL uses one payload byte.
+- TEXT uses UTF-8 byte order (forbidding embedded zero bytes) and BYTEA uses raw byte order with embedded zero bytes escaped as `00 FF`; both variable-length types terminate with `00 00`.
 
-Scans use half-open bounds. To find a prefix's exclusive upper bound, increment its last byte below `FF` and discard the suffix. An all-`FF` prefix has no finite upper bound. Encode every equality-bound component, including variable-length terminators, before computing the bound. [Worked scan example](query-engine.md#verify-a-limit-with-four-index-entries)
+Scans follow these bound rules:
+
+- Scans use half-open bounds.
+- To find a prefix's exclusive upper bound, increment its last byte below `FF` and discard the suffix. An all-`FF` prefix has no finite upper bound.
+- Encode every equality-bound component, including variable-length terminators, before computing the bound.
+
+[Worked scan example](query-engine.md#verify-a-limit-with-four-index-entries)
 
 ## Row encoding
 

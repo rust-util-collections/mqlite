@@ -29,7 +29,12 @@ flowchart TD
 
 A prepared statement belongs to its connection. It can also execute through a transaction on that connection. [Plan cache validity](query-engine.md#compilation-products-and-validity)
 
-A Rust transaction guard owns transaction termination. Use `tx.execute`, `tx.query` or `tx.prepare` while it borrows the connection. `commit(self)` and `rollback(self)` consume the guard. Dropping an unfinished guard aborts its work. SQL transaction control on a connection uses the same session state. [Transaction states](../design.md#4-transactions-admission-and-errors)
+- A Rust transaction guard owns transaction termination.
+- Use `tx.execute`, `tx.query` or `tx.prepare` while it borrows the connection.
+- `commit(self)` and `rollback(self)` consume the guard. Dropping an unfinished guard aborts its work.
+- SQL transaction control on a connection uses the same session state.
+
+[Transaction states](../design.md#4-transactions-admission-and-errors)
 
 ## Ownership of query results
 

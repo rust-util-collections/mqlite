@@ -1,6 +1,14 @@
 # Results for implemented SQL optimizations
 
-The MMDB 6.0.5 measurements used one connection pinned to one AMD EPYC 9474F CPU on Linux x86_64. The baseline was `de53441`. Both builds ran the same prepared queries against reopened databases on local Btrfs, with 2,048 rows per table. Each sample included iteration, checking every returned field and closing the cursor. The table gives the median of eight round medians after warmup. Run the current diagnostic with `cargo run --release --locked --example query_operators`. [Original study and paired measurements](https://github.com/rust-util-collections/mqlite/blob/62fb936b88ea4fea8ac979e15f3b64900a7cd3ec/docs/research/query-operator-performance.md)
+The MMDB 6.0.5 measurements used these conditions:
+
+- One connection pinned to one AMD EPYC 9474F CPU on Linux x86_64.
+- The baseline was `de53441`.
+- Both builds ran the same prepared queries against reopened databases on local Btrfs, with 2,048 rows per table.
+- Each sample included iteration, checking every returned field and closing the cursor.
+- The table gives the median of eight round medians after warmup.
+
+Run the current diagnostic with `cargo run --release --locked --example query_operators`. [Original study and paired measurements](https://github.com/rust-util-collections/mqlite/blob/62fb936b88ea4fea8ac979e15f3b64900a7cd3ec/docs/research/query-operator-performance.md)
 
 | Query in the paired study | Before | After | Change in the work performed |
 |---|---:|---:|---|

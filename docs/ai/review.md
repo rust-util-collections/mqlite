@@ -1,6 +1,9 @@
 # Reviewing mqlite
 
-Start with the public operation that observes the change. Follow its inputs through binding, execution, storage and the caller's result. For each proposed finding, identify the supported input or interleaving, the contract it violates, and the expected and observed result. Record whether the evidence comes from a regression test or a source trace. Group symptoms that share a root cause.
+- Start with the public operation that observes the change. Follow its inputs through binding, execution, storage and the caller's result.
+- For each proposed finding, identify the supported input or interleaving, the contract it violates, and the expected and observed result.
+- Record whether the evidence comes from a regression test or a source trace.
+- Group symptoms that share a root cause.
 
 ## Subsystem map
 
@@ -17,8 +20,18 @@ Use the rows touched by the selected change. Unit tests sit alongside their modu
 
 ## Audit dispositions
 
-Give each new confirmed root cause a stable ID such as `MQ-0001`. Check existing IDs, including resolved IDs in Git history, before allocating the next one. Record severity, path and symbol, trigger, violated contract, observed consequence, evidence and a suggested regression. Use Critical for demonstrated corruption or loss of acknowledged data, High for wrong SQL results, isolation violations or deadlock, and Medium or Low for narrower contract failures according to impact.
+- Give each new confirmed root cause a stable ID such as `MQ-0001`. Check existing IDs, including resolved IDs in Git history, before allocating the next one.
+- Record severity, path and symbol, trigger, violated contract, observed consequence, evidence and a suggested regression.
+- Use Critical for demonstrated corruption or loss of acknowledged data, High for wrong SQL results, isolation violations or deadlock, and Medium or Low for narrower contract failures according to impact.
+- Reconcile only entries intersecting the selected scope.
+- Keep an actionable or blocked defect under **Open**.
+- Move a confirmed, consciously accepted limitation to **Won't Fix** with the decision and reason.
+- Remove a resolved entry with its verified fix and preserve the ID in its commit message. Remove a disproven entry with its refutation in the report.
+- An empty review has no registry edit.
 
-Reconcile only entries intersecting the selected scope. Keep an actionable or blocked defect under **Open**. Move a confirmed, consciously accepted limitation to **Won't Fix** with the decision and reason. Remove a resolved entry with its verified fix and preserve the ID in its commit message. Remove a disproven entry with its refutation in the report. An empty review has no registry edit.
+Registry handling follows these rules:
 
-A review leaves its registry edits unstaged. Preserve registry hunks owned by other work. When those edits cannot be separated, report the finding and the proposed entry instead of changing the file. A read-only review returns findings and does not edit the registry. A commit that fixes or accepts an entry includes that entry's disposition.
+- A review leaves its registry edits unstaged.
+- Preserve registry hunks owned by other work. When those edits cannot be separated, report the finding and the proposed entry instead of changing the file.
+- A read-only review returns findings and does not edit the registry.
+- A commit that fixes or accepts an entry includes that entry's disposition.
