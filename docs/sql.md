@@ -14,7 +14,7 @@ This manual describes the SQL in the current checkout. Targeted conflict updates
 | To run | Rust method | Result |
 |---|---|---|
 | Schema changes, transaction commands, or writes without `RETURNING` | `execute(sql, params)` | Affected row count for writes |
-| `SELECT`, `EXPLAIN`, or a write with `RETURNING` | `query(sql, params)` | A cursor. Call `next()?` to read each row. |
+| `SELECT`, `EXPLAIN`, or a write with `RETURNING` | `query(sql, params)` | A cursor. Call `rows.next_row()?` to read each row. |
 | A read expected to return at most one row | `query_optional(sql, params)` | `None` for zero rows, `Some(row)` for one, a cardinality error for two or more |
 
 - Pass values as `$1`, `$2`, and so on.

@@ -9,8 +9,8 @@ From the repository root:
 ## Compare with PostgreSQL 18
 
 - Set `MQLITE_PG18_BIN` to a PostgreSQL 18 installation containing `initdb`, `pg_ctl` and `psql`.
-- The [differential test](postgres18.rs) creates a temporary cluster with C collation and a Unix socket. It is ignored in the default suite.
-- Compare ordered results in sequence, rows within ties as multisets, and unordered results as multisets.
+- The [differential test](postgres18.rs) is Unix-only. It creates a temporary cluster with C collation and a Unix socket and is ignored in the default suite.
+- The harness compares ordered results in sequence and unordered results as multisets. Sequence comparison requires a deterministic order, so give an ordered case a unique tie-breaker. Reserve multiset comparison for cases that assert only row membership and multiplicity. When `LIMIT` or `OFFSET` can split a tie, the query needs a deterministic order because sorting one page afterwards cannot recover rows that paging excluded.
 
 ```sh
 export MQLITE_PG18_BIN=/path/to/postgresql18/bin

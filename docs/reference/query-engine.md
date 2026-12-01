@@ -141,6 +141,6 @@ flowchart TD
 - Check the counters as well as the result.
 - A covered query should perform zero base-row lookups.
 - An update to an unrelated column should perform zero index writes.
-- A moving index key should be updated exactly once.
+- Each target row should be updated once, and each changed index key should count as two index writes: one deletion of the old entry and one insertion of the new entry.
 
 The SQL suites compare [indexed and full scans](../../tests/access_paths.rs), [covering and filtered reads](../../tests/queries.rs), and [row and index writes](../../tests/constraints.rs).
