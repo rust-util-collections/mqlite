@@ -19,7 +19,7 @@ fn expect_resource_limit(
             return Ok(());
         }
     };
-    match rows.next() {
+    match rows.next_row() {
         Err(error) => {
             assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{context}");
             assert_eq!(error.sqlstate(), Some("54000"), "{context}");
@@ -58,9 +58,9 @@ fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes(
     {
         let mut top = connection.query("SELECT id,note FROM t ORDER BY score DESC LIMIT 3", &[])?;
         for id in [64, 63, 62] {
-            assert_eq!(top.next()?.unwrap().get(0), Some(ValueRef::Integer(id)));
+            assert_eq!(top.next_row()?.unwrap().get(0), Some(ValueRef::Integer(id)));
         }
-        assert!(top.next()?.is_none());
+        assert!(top.next_row()?.is_none());
     }
     for sql in [
         "SELECT id,note FROM t ORDER BY score DESC LIMIT 10",
@@ -178,11 +178,11 @@ fn grouped_output_keeps_key_and_totals_under_a_small_budget() -> Result<()> {
             &[],
         )?;
         for n in (3..=8).rev() {
-            let row = rows.next()?.unwrap();
+            let row = rows.next_row()?.unwrap();
             assert_eq!(row.get(0), Some(ValueRef::Integer(n * 2)));
             assert_eq!(row.get(1), Some(ValueRef::BigInt(8)));
         }
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         let stats = rows.stats();
         assert_eq!(
             (stats.index_visits, stats.row_visits),
@@ -259,10 +259,10 @@ fn hash_aggregation_charges_live_input_rows_and_temporary_group_keys() -> Result
     let db = Database::open(&path, moderate)?;
     let mut c = db.connect()?;
     let mut rows = c.query(query, &[])?;
-    let row = rows.next()?.unwrap();
+    let row = rows.next_row()?.unwrap();
     assert_eq!(row.get(0), Some(ValueRef::Text(&payload)));
     assert_eq!(row.get(1), Some(ValueRef::Text(&payload)));
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     drop(rows);
     // The existing-group charge still fits at the repeated-key peak, and the
     // small count projection returns the aggregated row.
@@ -327,7 +327,7 @@ fn hash_aggregation_retires_projected_group_charges() -> Result<()> {
     // though its predecessor is gone.
     let mut rows = c.query(query, &[])?;
     let mut keys = Vec::new();
-    while let Some(row) = rows.next()? {
+    while let Some(row) = rows.next_row()? {
         match row.get(0) {
             Some(ValueRef::Text(text)) => keys.push(text.to_owned()),
             other => panic!("unexpected group key: {other:?}"),
@@ -383,10 +383,10 @@ fn hash_join_charges_the_retained_probe_key_through_projection() -> Result<()> {
     let db = Database::open(&path, roomy)?;
     let mut c = db.connect()?;
     let mut rows = c.query(query, &[])?;
-    let row = rows.next()?.unwrap().to_owned();
+    let row = rows.next_row()?.unwrap().to_owned();
     assert_eq!(row.get(0), Some(ValueRef::Text(&key)));
     assert_eq!(row.get(1), Some(ValueRef::Text(&key)));
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     drop(rows);
     drop(c);
     db.close()?;
@@ -613,8 +613,11 @@ fn mutations_budget_encoded_rows_and_returning_with_live_values() -> Result<()> 
     let small = "s".repeat(600);
     {
         let mut output = c.query(updating, &[ValueRef::Text(&small)])?;
-        assert_eq!(output.next()?.unwrap().get(2), Some(ValueRef::Text(&small)));
-        assert!(output.next()?.is_none());
+        assert_eq!(
+            output.next_row()?.unwrap().get(2),
+            Some(ValueRef::Text(&small))
+        );
+        assert!(output.next_row()?.is_none());
     }
 
     // The first projected row remains buffered as the second row is encoded.
@@ -703,10 +706,10 @@ fn streaming_index_residual_clears_previous_base_row_before_next_probe() -> Resu
         Some(ValueRef::Text(text)) if text.contains("ResidualFilter[index_before_fetch_if_read_only]")
     ));
     let mut rows = c.query("SELECT id, note FROM t WHERE k >= 'a' AND id % 2 = 1", &[])?;
-    let first = rows.next()?.unwrap().to_owned();
+    let first = rows.next_row()?.unwrap().to_owned();
     assert_eq!(first.get(0), Some(ValueRef::Integer(1)));
     assert_eq!(first.get(1), Some(ValueRef::Text(&note1)));
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     Ok(())
 }
 
@@ -795,15 +798,15 @@ fn streaming_group_sort_charges_the_live_boundary_row() -> Result<()> {
     let db = Database::open(&path, roomy)?;
     let mut c = db.connect()?;
     let mut rows = c.query(query, &[])?;
-    let first = rows.next()?.unwrap().to_owned();
+    let first = rows.next_row()?.unwrap().to_owned();
     assert_eq!(first.get(0), Some(ValueRef::Text(&wide_key)));
     assert_eq!(first.get(1), Some(ValueRef::Text(&wide_key)));
     assert_eq!(first.get(2), Some(ValueRef::BigInt(0)));
-    let second = rows.next()?.unwrap().to_owned();
+    let second = rows.next_row()?.unwrap().to_owned();
     assert_eq!(second.get(0), Some(ValueRef::Text("b")));
     assert_eq!(second.get(1), Some(ValueRef::Text("b")));
     assert_eq!(second.get(2), Some(ValueRef::BigInt(1)));
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     drop(rows);
     drop(c);
     db.close()?;
@@ -838,13 +841,13 @@ fn top_n_releases_discarded_scratch_and_preserves_ranking() -> Result<()> {
     // builds a wide computed sort key and wide computed projection in scratch,
     // which must be released before the next pull and the final heap conversion.
     let mut rows = c.query("SELECT id, k || '' FROM t ORDER BY k || '' LIMIT 2", &[])?;
-    let first = rows.next()?.unwrap().to_owned();
+    let first = rows.next_row()?.unwrap().to_owned();
     assert_eq!(first.get(0), Some(ValueRef::Integer(5)));
     assert_eq!(first.get(1), Some(ValueRef::Text(&wide('b'))));
-    let second = rows.next()?.unwrap().to_owned();
+    let second = rows.next_row()?.unwrap().to_owned();
     assert_eq!(second.get(0), Some(ValueRef::Integer(6)));
     assert_eq!(second.get(1), Some(ValueRef::Text(&wide('b'))));
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     drop(rows);
 
     // The error row is discarded by the ranking, but its projection is still
@@ -907,40 +910,40 @@ fn streaming_group_releases_rows_across_calls_and_at_eof() -> Result<()> {
     // and the boundary row of the final group is consumed before the pull that
     // clears the decoded row at EOF.
     let mut rows = c.query("SELECT k, COUNT(v) FROM t GROUP BY k", &[])?;
-    let first = rows.next()?.unwrap().to_owned();
+    let first = rows.next_row()?.unwrap().to_owned();
     assert_eq!(first.get(0), Some(ValueRef::Text("a")));
     assert_eq!(first.get(1), Some(ValueRef::BigInt(1)));
-    let second = rows.next()?.unwrap().to_owned();
+    let second = rows.next_row()?.unwrap().to_owned();
     assert_eq!(second.get(0), Some(ValueRef::Text("b")));
     assert_eq!(second.get(1), Some(ValueRef::BigInt(1)));
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     drop(rows);
 
     // LIMIT stops the streaming cursor before the next group is consumed.
     let mut limited = c.query("SELECT k, COUNT(v) FROM t GROUP BY k LIMIT 1", &[])?;
-    let row = limited.next()?.unwrap().to_owned();
+    let row = limited.next_row()?.unwrap().to_owned();
     assert_eq!(row.get(0), Some(ValueRef::Text("a")));
-    assert!(limited.next()?.is_none());
+    assert!(limited.next_row()?.is_none());
     drop(limited);
 
     // The ungrouped projection stream releases its previous row across
     // consecutive calls the same way.
     let mut streamed = c.query("SELECT k, v FROM t", &[])?;
-    let first = streamed.next()?.unwrap().to_owned();
+    let first = streamed.next_row()?.unwrap().to_owned();
     assert_eq!(first.get(0), Some(ValueRef::Text("a")));
     assert_eq!(first.get(1), Some(ValueRef::Text("x")));
-    let second = streamed.next()?.unwrap().to_owned();
+    let second = streamed.next_row()?.unwrap().to_owned();
     assert_eq!(second.get(0), Some(ValueRef::Text("b")));
     assert_eq!(second.get(1), Some(ValueRef::Text(&wide_value)));
-    assert!(streamed.next()?.is_none());
+    assert!(streamed.next_row()?.is_none());
     drop(streamed);
 
     // A late aggregate-argument error surfaces on the second call, after the
     // first group was delivered.
     let mut failing = c.query("SELECT k, COUNT(id / (id - 2)) FROM t GROUP BY k", &[])?;
-    let row = failing.next()?.unwrap().to_owned();
+    let row = failing.next_row()?.unwrap().to_owned();
     assert_eq!(row.get(0), Some(ValueRef::Text("a")));
-    let error = failing.next().unwrap_err();
+    let error = failing.next_row().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::DivisionByZero);
     assert_eq!(error.sqlstate(), Some("22012"));
     drop(failing);
@@ -1003,20 +1006,20 @@ fn query_optional_charges_retained_stream_projection() -> Result<()> {
     {
         let mut rows = c.query(sql, &[])?;
         assert_eq!(
-            rows.next()?.unwrap().get(0),
+            rows.next_row()?.unwrap().get(0),
             Some(ValueRef::Text(&returned))
         );
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     // LIMIT stops the cursor before the second candidate is pulled.
     {
         let mut rows = c.query("SELECT k FROM t WHERE k < 'b' LIMIT 1", &[])?;
         assert_eq!(
-            rows.next()?.unwrap().get(0),
+            rows.next_row()?.unwrap().get(0),
             Some(ValueRef::Text(&returned))
         );
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     let error = c.query_optional(sql, &[]).unwrap_err();
@@ -1087,7 +1090,7 @@ fn query_optional_charges_retained_stream_aggregate_projection() -> Result<()> {
     // second pull of the cardinality probe. The boundary row of the second
     // group is folded into that group and released before the next pull, so the
     // ordinary second pull peaks at 576 bytes (the pending second group beside
-    // the rejected row); 576 admits the row and EOF for `Rows::next`, while
+    // the rejected row); 576 admits the row and EOF for `Rows::next_row`, while
     // retaining the projection raises the second pull to 792 and must fail.
     // The first emission alone peaks at 474.
     let mut options = mqlite::DatabaseOptions::default();
@@ -1106,18 +1109,18 @@ fn query_optional_charges_retained_stream_aggregate_projection() -> Result<()> {
     }
     {
         let mut rows = c.query(sql.as_str(), &[])?;
-        let row = rows.next()?.unwrap();
+        let row = rows.next_row()?.unwrap();
         assert_eq!(row.get(0), Some(ValueRef::Integer(1)));
         assert_eq!(row.get(1), Some(ValueRef::Text(&literal)));
         assert_eq!(row.get(2), Some(ValueRef::BigInt(1)));
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     // LIMIT stops the streaming aggregate before the second candidate group.
     {
         let mut rows = c.query(format!("{sql} LIMIT 1").as_str(), &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     let error = c.query_optional(sql.as_str(), &[]).unwrap_err();
@@ -1136,8 +1139,11 @@ fn query_optional_charges_retained_stream_aggregate_projection() -> Result<()> {
     let mut c = db.connect()?;
     {
         let mut rows = c.query(sql.as_str(), &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert_eq!(rows.next().unwrap_err().kind(), ErrorKind::ResourceLimit);
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(
+            rows.next_row().unwrap_err().kind(),
+            ErrorKind::ResourceLimit
+        );
         drop(rows);
     }
     drop(c);
@@ -1188,7 +1194,10 @@ fn streaming_charges_owned_params_before_residual() -> Result<()> {
     let sql = "SELECT id FROM t WHERE k = $1";
     {
         let mut rows = c.query(sql, &[ValueRef::Text(&param)])?;
-        assert_eq!(rows.next().unwrap_err().kind(), ErrorKind::ResourceLimit);
+        assert_eq!(
+            rows.next_row().unwrap_err().kind(),
+            ErrorKind::ResourceLimit
+        );
         drop(rows);
     }
     assert_eq!(db.stats().active_readers, 0);
@@ -1206,7 +1215,7 @@ fn streaming_charges_owned_params_before_residual() -> Result<()> {
     let mut c = db.connect()?;
     {
         let mut rows = c.query(sql, &[ValueRef::Text(&param)])?;
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     assert!(c.query_optional(sql, &[ValueRef::Text(&param)])?.is_none());
@@ -1352,9 +1361,15 @@ fn index_residual_fetch_charges_retained_projection_before_decode() -> Result<()
     // Ordinary iteration releases the previous projection before each pull.
     {
         let mut rows = c.query(sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Text(&note)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Text(&note)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Text(&note))
+        );
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Text(&note))
+        );
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     let error = c.query_optional(sql, &[]).unwrap_err();
@@ -1396,7 +1411,10 @@ fn index_residual_fetch_charges_owned_params_before_decode() -> Result<()> {
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
     assert_index_residual_plan(&mut c, sql, &[ValueRef::Text(&bound)])?;
-    let error = c.query(sql, &[ValueRef::Text(&bound)])?.next().unwrap_err();
+    let error = c
+        .query(sql, &[ValueRef::Text(&bound)])?
+        .next_row()
+        .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ResourceLimit);
     assert_eq!(error.sqlstate(), Some("54000"));
     assert_eq!(db.stats().active_readers, 0);
@@ -1408,9 +1426,15 @@ fn index_residual_fetch_charges_owned_params_before_decode() -> Result<()> {
     let db = Database::open(&path, roomy)?;
     let mut c = db.connect()?;
     let mut rows = c.query(sql, &[ValueRef::Text(&bound)])?;
-    assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
-    assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
-    assert!(rows.next()?.is_none());
+    assert_eq!(
+        rows.next_row()?.unwrap().get(0),
+        Some(ValueRef::Integer(10))
+    );
+    assert_eq!(
+        rows.next_row()?.unwrap().get(0),
+        Some(ValueRef::Integer(20))
+    );
+    assert!(rows.next_row()?.is_none());
     drop(rows);
     drop(c);
     db.close()?;
@@ -1576,9 +1600,9 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
         let db = Database::open(&wide_path, opts)?;
         let mut c = db.connect()?;
         let mut rows = c.query(stream_sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(3)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(3)));
+        assert!(rows.next_row()?.is_none());
         drop(rows);
         drop(c);
         db.close()?;
@@ -1592,9 +1616,15 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
         let db = Database::open(&wide_path, opts)?;
         let mut c = db.connect()?;
         let mut rows = c.query(covered_sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(1), Some(ValueRef::Integer(10)));
-        assert_eq!(rows.next()?.unwrap().get(1), Some(ValueRef::Integer(20)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(
+            rows.next_row()?.unwrap().get(1),
+            Some(ValueRef::Integer(10))
+        );
+        assert_eq!(
+            rows.next_row()?.unwrap().get(1),
+            Some(ValueRef::Integer(20))
+        );
+        assert!(rows.next_row()?.is_none());
         drop(rows);
         drop(c);
         db.close()?;
@@ -1604,7 +1634,10 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
         let db = Database::open(&wide_path, tight)?;
         let mut c = db.connect()?;
         let mut rows = c.query(covered_sql, &[])?;
-        assert_eq!(rows.next().unwrap_err().kind(), ErrorKind::ResourceLimit);
+        assert_eq!(
+            rows.next_row().unwrap_err().kind(),
+            ErrorKind::ResourceLimit
+        );
         drop(rows);
         drop(c);
         db.close()?;
@@ -1620,9 +1653,15 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
         let db = Database::open(&wide_path, opts)?;
         let mut c = db.connect()?;
         let mut rows = c.query(short_covered, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(10))
+        );
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(20))
+        );
+        assert!(rows.next_row()?.is_none());
         drop(rows);
         drop(c);
         db.close()?;
@@ -1647,9 +1686,15 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
         let db = Database::open(&wide_path, opts)?;
         let mut c = db.connect()?;
         let mut rows = c.query(short_uncovered, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(10))
+        );
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(20))
+        );
+        assert!(rows.next_row()?.is_none());
         drop(rows);
         drop(c);
         db.close()?;
@@ -1665,9 +1710,15 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
         let mut c = db.connect()?;
         assert_index_residual_plan(&mut c, index_residual_sql, &[])?;
         let mut rows = c.query(index_residual_sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(100)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(200)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(100))
+        );
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(200))
+        );
+        assert!(rows.next_row()?.is_none());
         drop(rows);
         drop(c);
         db.close()?;
@@ -1714,9 +1765,15 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
         assert_index_residual_plan(&mut c, batch_sql, &[])?;
         {
             let mut rows = c.query(batch_sql, &[])?;
-            assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
-            assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
-            assert!(rows.next()?.is_none());
+            assert_eq!(
+                rows.next_row()?.unwrap().get(0),
+                Some(ValueRef::Integer(10))
+            );
+            assert_eq!(
+                rows.next_row()?.unwrap().get(0),
+                Some(ValueRef::Integer(20))
+            );
+            assert!(rows.next_row()?.is_none());
             drop(rows);
         }
         let error = c.query_optional(batch_sql, &[]).unwrap_err();
@@ -1784,9 +1841,12 @@ fn sort_charges_result_row_headers_before_collection() -> Result<()> {
     {
         let mut rows = c.query(sql, &[])?;
         for id in 1..=4 {
-            assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(id)));
+            assert_eq!(
+                rows.next_row()?.unwrap().get(0),
+                Some(ValueRef::Integer(id))
+            );
         }
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     drop(c);
@@ -1829,9 +1889,9 @@ fn join_scans_charge_live_state_not_equal_source_shares() -> Result<()> {
     let mut c = db.connect()?;
     {
         let mut rows = c.query(sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     let error = c.query_optional(sql, &[]).unwrap_err();
@@ -1870,8 +1930,8 @@ fn parameterized_join_charges_live_state_before_source_allowance() -> Result<()>
     let mut c = db.connect()?;
     {
         let mut rows = c.query(sql, &[ValueRef::Integer(1)])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     // A 400-byte text parameter (432 owned bytes) lifts the combined live
@@ -1880,7 +1940,7 @@ fn parameterized_join_charges_live_state_before_source_allowance() -> Result<()>
         "SELECT l.id FROM l JOIN r ON l.id = r.id WHERE r.k = $1",
         &[ValueRef::Text(&"q".repeat(400))],
     )?;
-    let error = rows.next().err().unwrap();
+    let error = rows.next_row().err().unwrap();
     assert_eq!(error.kind(), ErrorKind::ResourceLimit);
     assert_eq!(error.sqlstate(), Some("54000"));
     drop(rows);
@@ -1938,8 +1998,8 @@ fn hash_join_falls_back_before_overbudget_build_decode() -> Result<()> {
     }
     {
         let mut rows = c.query(sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        let error = rows.next().unwrap_err();
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        let error = rows.next_row().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ResourceLimit);
         assert_eq!(error.sqlstate(), Some("54000"));
         drop(rows);
@@ -1958,9 +2018,9 @@ fn hash_join_falls_back_before_overbudget_build_decode() -> Result<()> {
     let mut c = db.connect()?;
     {
         let mut rows = c.query(sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     // Outer scan (1) + aborted hash build (1) + 2 nested-loop scans of `r` = 4.
@@ -1980,9 +2040,9 @@ fn hash_join_falls_back_before_overbudget_build_decode() -> Result<()> {
     let mut c = db.connect()?;
     {
         let mut rows = c.query(sql, &[])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     assert_eq!(c.last_statement_stats().row_scans, 2);
@@ -2046,10 +2106,10 @@ fn hash_join_releases_skipped_null_key_candidate_before_next_pull() -> Result<()
     {
         let mut rows = c.query(sql, &[])?;
         assert_eq!(
-            rows.next()?.unwrap().get(0),
+            rows.next_row()?.unwrap().get(0),
             Some(ValueRef::Text("zzzzzzzzzz"))
         );
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         drop(rows);
     }
     drop(c);

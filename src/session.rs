@@ -115,7 +115,11 @@ impl PreparedStatement {
         if txn.cacheable_catalog_version().is_some() {
             Ok(PlanHandle::Borrowed(self.plan_ref(txn, args)?))
         } else {
-            Ok(PlanHandle::Owned(physical_plan(&self.parsed, args, txn)?))
+            Ok(PlanHandle::Owned(Arc::new(physical_plan(
+                &self.parsed,
+                args,
+                txn,
+            )?)))
         }
     }
 }
@@ -139,16 +143,17 @@ impl<'a> From<&'a PreparedStatement> for Input<'a> {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+// A one-shot parse is boxed to keep the resolved handle small; prepared
+// statements stay borrowed from their caller.
 enum Resolved<'a> {
-    Direct(ParsedStatement),
+    Direct(Box<ParsedStatement>),
     Prepared(&'a PreparedStatement),
 }
 
 impl<'a> Resolved<'a> {
     fn new(input: Input<'a>, identity: &ConnectionIdentity) -> Result<Self> {
         let statement = match input {
-            Input::Sql(sql) => Self::Direct(sql::parse(sql)?),
+            Input::Sql(sql) => Self::Direct(Box::new(sql::parse(sql)?)),
             Input::Prepared(statement) => {
                 identity.check_owner(&statement.owner)?;
                 Self::Prepared(statement)
@@ -166,7 +171,9 @@ impl<'a> Resolved<'a> {
 
     fn plan_handle(&self, txn: &mut TxnView, args: Params<'_>) -> Result<PlanHandle<'_>> {
         match self {
-            Self::Direct(parsed) => Ok(PlanHandle::Owned(physical_plan(parsed, args, txn)?)),
+            Self::Direct(parsed) => Ok(PlanHandle::Owned(Arc::new(physical_plan(
+                parsed, args, txn,
+            )?))),
             Self::Prepared(prepared) => prepared.plan_handle(txn, args),
         }
     }
@@ -729,7 +736,6 @@ pub struct Rows<'executor> {
 }
 
 // Keep the autocommit snapshot inline to avoid another allocation per read.
-#[allow(clippy::large_enum_variant)]
 enum CursorOwner<'executor> {
     Snapshot(TxnView),
     Transaction(&'executor mut TxnView),
@@ -737,9 +743,8 @@ enum CursorOwner<'executor> {
 }
 
 impl Rows<'_> {
-    /// Lend the current row until the next call or until this cursor is dropped.
-    #[allow(clippy::should_implement_trait)] // Iterator cannot lend an item from this borrow.
-    pub fn next(&mut self) -> Result<Option<RowRef<'_>>> {
+    /// Lend the current row until the cursor advances or is dropped.
+    pub fn next_row(&mut self) -> Result<Option<RowRef<'_>>> {
         let Self { cursor, owner, .. } = self;
         let view = match owner {
             CursorOwner::Snapshot(view) => Some(&*view),

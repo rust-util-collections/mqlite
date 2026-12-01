@@ -45,14 +45,14 @@ fn key_preserving_point_update_observes_old_assignments_and_rebinds_after_ddl() 
     {
         let mut rows = c.query(&update, &[ValueRef::Integer(1)])?;
         assert_eq!(
-            rows.next()?.unwrap().to_owned().values(),
+            rows.next_row()?.unwrap().to_owned().values(),
             &[
                 Value::Integer(11),
                 Value::Integer(7),
                 Value::Text("note".into())
             ]
         );
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         assert_eq!(rows.stats().row_gets, 1);
         assert_eq!(rows.stats().row_writes, 1);
         assert_eq!(rows.stats().index_writes, 0);
@@ -84,14 +84,14 @@ fn key_preserving_point_update_observes_old_assignments_and_rebinds_after_ddl() 
     {
         let mut rows = c.query(&update, &[ValueRef::Integer(1)])?;
         assert_eq!(
-            rows.next()?.unwrap().to_owned().values(),
+            rows.next_row()?.unwrap().to_owned().values(),
             &[
                 Value::Integer(7),
                 Value::Integer(11),
                 Value::Text("note".into())
             ]
         );
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         assert_eq!(rows.stats().index_writes, 2);
     }
     assert_eq!(
@@ -200,7 +200,7 @@ fn index_key_moves_update_once_and_unchanged_indexes_are_not_rewritten() -> Resu
     let mut rows = c.query("SELECT bucket FROM t ORDER BY bucket", &[])?;
     for expected in 2..=4 {
         assert_eq!(
-            rows.next()?.unwrap().to_owned().values(),
+            rows.next_row()?.unwrap().to_owned().values(),
             &[Value::Integer(expected)]
         );
     }
@@ -300,14 +300,14 @@ fn partially_bound_composite_unique_index_remains_a_range_scan() -> Result<()> {
     c.execute("INSERT INTO t VALUES (1,10,20), (2,10,30)", &[])?;
     let mut rows = c.query("SELECT a FROM t WHERE b=10 ORDER BY a", &[])?;
     assert_eq!(
-        rows.next()?.unwrap().to_owned().values(),
+        rows.next_row()?.unwrap().to_owned().values(),
         &[Value::Integer(1)]
     );
     assert_eq!(
-        rows.next()?.unwrap().to_owned().values(),
+        rows.next_row()?.unwrap().to_owned().values(),
         &[Value::Integer(2)]
     );
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     rows.close()?;
     assert_eq!(
         c.query_optional("SELECT a FROM t WHERE b=10 AND c=30", &[])?

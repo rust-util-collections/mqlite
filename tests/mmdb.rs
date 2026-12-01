@@ -27,22 +27,22 @@ fn overlay_ranges_indexes_savepoints_and_reopen() -> Result<()> {
         let mut rows = tx.query("SELECT id FROM t WHERE bucket=7 ORDER BY id DESC", &[])?;
         for expected in [4, 3, 2] {
             assert_eq!(
-                rows.next()?.unwrap().to_owned().values(),
+                rows.next_row()?.unwrap().to_owned().values(),
                 &[Value::Integer(expected)]
             );
         }
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
     }
     tx.execute("ROLLBACK TO outer", &[])?;
     {
         let mut rows = tx.query("SELECT id FROM t WHERE bucket=7 ORDER BY id", &[])?;
         for expected in [1, 2] {
             assert_eq!(
-                rows.next()?.unwrap().to_owned().values(),
+                rows.next_row()?.unwrap().to_owned().values(),
                 &[Value::Integer(expected)]
             );
         }
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
     }
     tx.commit()?;
     assert_eq!(db.check_integrity()?.rows, 3);
@@ -102,7 +102,7 @@ fn memoized_points_and_bounded_ranges_respect_commits_and_old_snapshots() -> Res
     let reverse = reader.prepare("SELECT id FROM t WHERE bucket=$1 ORDER BY id DESC LIMIT 2")?;
     let range = |rows: &mut mqlite::Rows<'_>| -> Result<Vec<i32>> {
         let mut ids = Vec::new();
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next_row()? {
             let Some(ValueRef::Integer(id)) = row.get(0) else {
                 panic!("expected integer")
             };
@@ -433,11 +433,11 @@ fn reverse_and_forward_overlay_scans_cross_multiple_pages_without_duplicates() -
         let mut rows = tx.query(sql.as_str(), &[])?;
         for id in expectation {
             assert_eq!(
-                rows.next()?.unwrap().to_owned().values(),
+                rows.next_row()?.unwrap().to_owned().values(),
                 &[Value::Integer(id)]
             );
         }
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
     }
     tx.rollback()?;
     assert_eq!(db.check_integrity()?.rows, 200);

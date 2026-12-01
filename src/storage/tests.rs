@@ -484,7 +484,7 @@ fn corrupt_null_unique_payload_and_nul_text_bytes_fail_closed() -> crate::Result
         assert_eq!(
             conn.query("SELECT id FROM items WHERE u IS NULL", &[])
                 .and_then(|mut rows| {
-                    while rows.next()?.is_some() {}
+                    while rows.next_row()?.is_some() {}
                     Ok(())
                 })
                 .unwrap_err()

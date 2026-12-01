@@ -153,17 +153,29 @@ fn entry_mismatches_and_cursor_errors_preserve_transaction_semantics() -> mqlite
 
     {
         let mut cursor = connection.query("SELECT 10/n FROM t ORDER BY id", &[])?;
-        assert_eq!(cursor.next()?.unwrap().get(0), Some(ValueRef::Integer(5)));
-        assert_eq!(cursor.next().unwrap_err().kind(), ErrorKind::DivisionByZero);
-        assert!(cursor.next()?.is_none());
+        assert_eq!(
+            cursor.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(5))
+        );
+        assert_eq!(
+            cursor.next_row().unwrap_err().kind(),
+            ErrorKind::DivisionByZero
+        );
+        assert!(cursor.next_row()?.is_none());
     }
     assert_eq!(db.stats().active_readers, 0);
     let mut tx = connection.transaction(Mode::ReadWrite)?;
     tx.execute("SAVEPOINT s", &[])?;
     {
         let mut cursor = tx.query("SELECT 10/n FROM t ORDER BY id", &[])?;
-        assert_eq!(cursor.next()?.unwrap().get(0), Some(ValueRef::Integer(5)));
-        assert_eq!(cursor.next().unwrap_err().kind(), ErrorKind::DivisionByZero);
+        assert_eq!(
+            cursor.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(5))
+        );
+        assert_eq!(
+            cursor.next_row().unwrap_err().kind(),
+            ErrorKind::DivisionByZero
+        );
     }
     assert_eq!(
         tx.execute(change, &[]).unwrap_err().kind(),
@@ -224,7 +236,7 @@ fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqlite::Result<
     ];
     let copied = {
         let mut rows = reader.query(&stmt, &[ValueRef::Integer(1)])?;
-        let row = rows.next()?.unwrap();
+        let row = rows.next_row()?.unwrap();
         assert_eq!(row.values().len(), expected.len());
         assert_eq!(row.get(2), Some(ValueRef::Text(text)));
         assert_eq!(row.get(7), None);
@@ -232,7 +244,7 @@ fn borrowed_point_projection_keeps_types_order_and_snapshot() -> mqlite::Result<
         assert_eq!(row.get(6), Some(ValueRef::Text(text)));
         let owned = row.to_owned();
         assert_eq!(owned.values(), expected);
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
         assert_eq!(rows.stats().row_gets, 1);
         owned
     };
@@ -315,7 +327,7 @@ fn all(
 ) -> mqlite::Result<Vec<Vec<Value>>> {
     let mut rows = conn.query(sql, params)?;
     let mut values = Vec::new();
-    while let Some(row) = rows.next()? {
+    while let Some(row) = rows.next_row()? {
         values.push(row.to_owned().values().to_vec());
     }
     Ok(values)
@@ -347,9 +359,15 @@ fn covering_scan_and_residual_filter_have_the_expected_visits() -> mqlite::Resul
     let stmt = conn.prepare("SELECT id FROM task WHERE project_id = $1 ORDER BY id LIMIT 2")?;
     {
         let mut rows = conn.query(&stmt, &[ValueRef::Integer(7)])?;
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(10)));
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(20)));
-        assert!(rows.next()?.is_none());
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(10))
+        );
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(20))
+        );
+        assert!(rows.next_row()?.is_none());
         assert_eq!(rows.stats().index_visits, 2);
         assert_eq!(rows.stats().row_gets, 0);
     }
@@ -595,11 +613,11 @@ fn joins_and_grouping_match_their_relational_results() -> mqlite::Result<()> {
         &[],
     )?;
     assert_eq!(
-        rows.next()?.unwrap().to_owned().values(),
+        rows.next_row()?.unwrap().to_owned().values(),
         &[Value::Integer(10), Value::Integer(10)]
     );
     assert_eq!(
-        rows.next()?.unwrap().to_owned().values(),
+        rows.next_row()?.unwrap().to_owned().values(),
         &[Value::Integer(10), Value::Integer(11)]
     );
     rows.close()?;

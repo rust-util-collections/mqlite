@@ -11,7 +11,7 @@ fn lookup(conn: &mut Connection) -> Result<()> {
     let mut tx = conn.transaction(Mode::ReadOnly)?;
     {
         let mut rows = tx.query(&stmt, &[ValueRef::Integer(7)])?;
-        if let Some(row) = rows.next()? {
+        if let Some(row) = rows.next_row()? {
             let _saved = row.to_owned();
         }
     }
@@ -25,8 +25,8 @@ A borrowed row cannot be used after advancing the same cursor.
 use mqlite::{Result, Rows};
 
 fn advance_while_borrowed(rows: &mut Rows<'_>) -> Result<()> {
-    let first = rows.next()?;
-    let _second = rows.next()?;
+    let first = rows.next_row()?;
+    let _second = rows.next_row()?;
     drop(first);
     Ok(())
 }
@@ -40,7 +40,7 @@ use mqlite::{Result, Transaction};
 fn update_while_scanning(tx: &mut Transaction<'_>) -> Result<()> {
     let mut rows = tx.query("SELECT id FROM task", &[])?;
     tx.execute("DELETE FROM task", &[])?;
-    let _ = rows.next()?;
+    let _ = rows.next_row()?;
     Ok(())
 }
 ```
@@ -53,7 +53,7 @@ use mqlite::{Result, Transaction};
 fn commit_while_scanning(mut tx: Transaction<'_>) -> Result<()> {
     let mut rows = tx.query("SELECT id FROM task", &[])?;
     tx.commit()?;
-    let _ = rows.next()?;
+    let _ = rows.next_row()?;
     Ok(())
 }
 ```

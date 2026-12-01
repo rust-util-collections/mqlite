@@ -111,7 +111,7 @@ fn export(path: &Path) -> Result<()> {
     )?;
     {
         let mut rows = tx.query("SELECT id,state FROM task ORDER BY id", &[])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next_row()? {
             let (Some(ValueRef::Integer(key)), Some(ValueRef::Text(state))) =
                 (row.get(0), row.get(1))
             else {
@@ -122,7 +122,7 @@ fn export(path: &Path) -> Result<()> {
     }
     {
         let mut rows = tx.query("SELECT id,task_id FROM claim ORDER BY id", &[])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next_row()? {
             let (Some(ValueRef::Integer(key)), Some(ValueRef::Integer(task))) =
                 (row.get(0), row.get(1))
             else {

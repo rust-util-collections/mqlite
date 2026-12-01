@@ -11,7 +11,7 @@ fn rows(
         .query(sql, params)
         .unwrap_or_else(|error| panic!("query {sql}: {error}"));
     let mut result = Vec::new();
-    while let Some(row) = cursor.next()? {
+    while let Some(row) = cursor.next_row()? {
         result.push(row.to_owned().values().to_vec());
     }
     Ok(result)

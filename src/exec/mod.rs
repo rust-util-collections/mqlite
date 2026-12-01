@@ -17,11 +17,11 @@ use crate::types::OwnedRow;
 use crate::{Error, ErrorKind, Params, Result, RowRef, Value};
 use query::QueryStream;
 
-// Keep one-shot plans inline on the stack and borrow cached prepared plans
-// without `Arc` refcount churn unless promoted to a streaming cursor.
-#[allow(clippy::large_enum_variant)]
+// Borrow cached prepared plans without `Arc` refcount churn until promotion to
+// a streaming cursor. A one-shot plan is allocated once as a shared plan so
+// promotion only moves the handle instead of allocating a second copy.
 pub(crate) enum PlanHandle<'a> {
-    Owned(PhysicalPlan),
+    Owned(Arc<PhysicalPlan>),
     Borrowed(std::cell::Ref<'a, Arc<PhysicalPlan>>),
 }
 
@@ -37,7 +37,7 @@ impl PlanHandle<'_> {
     #[inline]
     pub(crate) fn into_shared(self) -> Arc<PhysicalPlan> {
         match self {
-            Self::Owned(plan) => Arc::new(plan),
+            Self::Owned(plan) => plan,
             Self::Borrowed(plan) => Arc::clone(&*plan),
         }
     }
@@ -119,15 +119,17 @@ pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView)
             {
                 let mut stats = StatementStats::default();
                 let rows = query::materialize(
-                    statement,
-                    access,
-                    source_masks,
-                    hash_joins,
-                    txn,
-                    params,
+                    query::QueryInput {
+                        select: statement,
+                        access,
+                        source_masks,
+                        hash_joins,
+                        txn,
+                        params,
+                    },
+                    &mut stats,
                     (*sort, *stream_aggregate),
                     (offset, limit),
-                    &mut stats,
                 )?;
                 Cursor::buffered(rows, stats)
             } else if statement.sources.len() == 1
@@ -150,14 +152,17 @@ pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView)
                 }
                 let mut stats = StatementStats::default();
                 let row = query::single_point(
-                    statement,
-                    &access[0],
-                    &source_masks[0],
-                    txn,
-                    params,
+                    query::QueryInput {
+                        select: statement,
+                        access,
+                        source_masks,
+                        hash_joins,
+                        txn,
+                        params,
+                    },
+                    &mut stats,
                     offset,
                     limit,
-                    &mut stats,
                 )?;
                 Cursor {
                     state: CursorState::Single(row),
@@ -167,14 +172,17 @@ pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView)
             } else if statement.sources.len() == 1 {
                 let mut stats = StatementStats::default();
                 if let Some(rows) = query::short_range(
-                    statement,
-                    &access[0],
-                    &source_masks[0],
-                    txn,
-                    params,
+                    query::QueryInput {
+                        select: statement,
+                        access,
+                        source_masks,
+                        hash_joins,
+                        txn,
+                        params,
+                    },
+                    &mut stats,
                     offset,
                     limit,
-                    &mut stats,
                 )? {
                     Cursor {
                         state: CursorState::Flat {

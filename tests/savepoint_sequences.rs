@@ -81,11 +81,11 @@ fn repeated_names_release_and_rollback_match_full_state_snapshots() -> Result<()
                 let mut results = tx.query(stmt, &[])?;
                 for (id, value) in expected {
                     assert_eq!(
-                        results.next()?.unwrap().to_owned().values(),
+                        results.next_row()?.unwrap().to_owned().values(),
                         &[Value::Integer(id), Value::Integer(value)]
                     );
                 }
-                assert!(results.next()?.is_none());
+                assert!(results.next_row()?.is_none());
             }
         }
         tx.commit()?;

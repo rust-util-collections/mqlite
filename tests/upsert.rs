@@ -23,10 +23,10 @@ fn upsert_binds_old_candidate_and_final_row_separately() -> Result<()> {
     ] {
         let mut rows = c.query(&prepared, &[ValueRef::Integer(1)])?;
         assert_eq!(
-            rows.next()?.unwrap().to_owned().values(),
+            rows.next_row()?.unwrap().to_owned().values(),
             &[Value::Integer(1), Value::Integer(n), old_n]
         );
-        assert!(rows.next()?.is_none());
+        assert!(rows.next_row()?.is_none());
     }
     assert_eq!(
         c.execute(
@@ -78,7 +78,7 @@ fn upsert_updates_the_secondary_unique_owner_and_checks_the_final_row() -> Resul
     let sql = format!("{input} SET n=excluded.n RETURNING id,parent,n");
     let mut rows = c.query(sql.as_str(), &[])?;
     assert_eq!(
-        rows.next()?.unwrap().to_owned().values(),
+        rows.next_row()?.unwrap().to_owned().values(),
         &[Value::Integer(1), Value::Integer(1), Value::Integer(2)]
     );
     drop(rows);
@@ -149,9 +149,12 @@ fn upsert_cardinality_follows_the_resulting_primary_key() -> Result<()> {
         &[],
     )?;
     for id in [2, 1] {
-        assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Integer(id)));
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(id))
+        );
     }
-    assert!(rows.next()?.is_none());
+    assert!(rows.next_row()?.is_none());
     drop(rows);
     tx.commit()?;
     Ok(())
@@ -184,7 +187,10 @@ fn later_upsert_exhausts_live_memory_and_savepoint_restores_earlier_edits() -> R
         "INSERT INTO t VALUES(2,$1) ON CONFLICT(id) DO UPDATE SET v=excluded.v RETURNING v",
         &[ValueRef::Text(&large)],
     )?;
-    assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::Text(&large)));
+    assert_eq!(
+        rows.next_row()?.unwrap().get(0),
+        Some(ValueRef::Text(&large))
+    );
     drop(rows);
     tx.commit()?;
     Ok(())

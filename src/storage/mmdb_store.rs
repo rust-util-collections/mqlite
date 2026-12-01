@@ -646,6 +646,17 @@ struct Request {
     reply: Option<mpsc::SyncSender<FollowerOutcome>>,
 }
 
+/// A verified multi-writer group whose combined batch MMDB rejected. Each
+/// accepted writer is retried as its own native batch in acceptance order.
+struct IndividualCommit<'a> {
+    group: &'a [Request],
+    accepted_indices: &'a [usize],
+    accepted: smallvec::SmallVec<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>,
+    initial_schema: u64,
+    initial_catalog: Arc<crate::catalog::CatalogCache>,
+    options: &'a WriteOptions,
+}
+
 impl Request {
     // Both the retained history and earlier writes in this group are sorted.
     // Probe the smaller input and keep range dependencies half-open.
@@ -1374,12 +1385,14 @@ impl Core {
                     }
                 } else {
                     self.commit_accepted_individually(
-                        group,
-                        &accepted_indices,
-                        accepted,
-                        initial_schema,
-                        prev_catalog,
-                        &options,
+                        IndividualCommit {
+                            group,
+                            accepted_indices: accepted_indices.as_slice(),
+                            accepted,
+                            initial_schema,
+                            initial_catalog: prev_catalog,
+                            options: &options,
+                        },
                         &mut direct_result,
                     );
                 }
@@ -1398,17 +1411,19 @@ impl Core {
         direct_result
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn commit_accepted_individually(
         &self,
-        group: &[Request],
-        accepted_indices: &[usize],
-        accepted: smallvec::SmallVec<[Option<mpsc::SyncSender<FollowerOutcome>>; 8]>,
-        initial_schema: u64,
-        initial_catalog: Arc<crate::catalog::CatalogCache>,
-        options: &WriteOptions,
+        commit: IndividualCommit<'_>,
         direct_result: &mut Option<Result<()>>,
     ) {
+        let IndividualCommit {
+            group,
+            accepted_indices,
+            accepted,
+            initial_schema,
+            initial_catalog,
+            options,
+        } = commit;
         let mut cur_schema = initial_schema;
         let mut cur_catalog = initial_catalog;
         let mut iter = accepted_indices.iter().copied().zip(accepted);
@@ -2597,7 +2612,6 @@ pub(crate) struct RangeCursor {
 }
 
 // Keep the native iterator inline to avoid an allocation on each range scan.
-#[allow(clippy::large_enum_variant)]
 enum ScanState {
     Empty,
     Read(DBIterator),

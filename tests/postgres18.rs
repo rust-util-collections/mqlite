@@ -195,7 +195,7 @@ mod postgres18 {
         let mut expected = text.lines().map(str::to_owned).collect::<Vec<_>>();
         let mut actual = Vec::new();
         let mut rows = connection.query(sql, &[])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next_row()? {
             actual.push(row.values().map(render).collect::<Vec<_>>().join("\t"));
         }
         if !ordered {

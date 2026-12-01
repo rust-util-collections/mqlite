@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use super::scan::{SourceScan, VisitStep};
+use super::scan::{SourceContext, SourceScan, VisitStep};
 use super::{StatementStats, budget, row_size};
 use crate::expr::compare;
 use crate::plan::{Access, Aggregate, HashJoinSpec, Order, PhysicalPlan, Select};
@@ -91,6 +91,14 @@ impl QueryStream {
         let cap = txn.statement_limit();
         let extra_live = row_size(&self.params)?.saturating_add(retained);
         with_params(&self.params, |params| {
+            let query = QueryInput {
+                select: statement,
+                access,
+                source_masks,
+                hash_joins,
+                txn,
+                params,
+            };
             loop {
                 debug_assert!(
                     output.is_empty(),
@@ -101,17 +109,9 @@ impl QueryStream {
                 let remaining = self
                     .limit
                     .and_then(|limit| (limit - self.produced).checked_add(self.offset));
-                let Some((row, hash_bytes)) = self.input.next_with_hash_bytes(
-                    statement,
-                    access,
-                    source_masks,
-                    hash_joins,
-                    txn,
-                    params,
-                    stats,
-                    remaining,
-                    extra_live,
-                )?
+                let Some((row, hash_bytes)) = self
+                    .input
+                    .next_with_hash_bytes(query, stats, remaining, extra_live)?
                 else {
                     return Ok(false);
                 };
@@ -212,6 +212,14 @@ impl StreamAggCursor {
         let cap = txn.statement_limit();
         let extra_live = row_size(&self.params)?.saturating_add(retained);
         with_params(&self.params, |params| {
+            let query = QueryInput {
+                select: statement,
+                access,
+                source_masks,
+                hash_joins,
+                txn,
+                params,
+            };
             loop {
                 if let Some(bkey) = self.boundary_key.take() {
                     let row = &self.input.row;
@@ -240,12 +248,7 @@ impl StreamAggCursor {
                     _ => 0,
                 };
                 match self.input.next(
-                    statement,
-                    access,
-                    source_masks,
-                    hash_joins,
-                    txn,
-                    params,
+                    query,
                     stats,
                     None,
                     extra_live.saturating_add(pending_bytes),
@@ -424,32 +427,49 @@ fn with_params<T>(owned: &[Value], run: impl FnOnce(Params<'_>) -> T) -> T {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The planned select, its per-source access paths and masks, and the
+/// transaction view and parameters shared by every input pull.
+#[derive(Clone, Copy)]
+pub(super) struct QueryInput<'a> {
+    pub(super) select: &'a Select,
+    pub(super) access: &'a [Access],
+    pub(super) source_masks: &'a [ColumnMask],
+    pub(super) hash_joins: &'a [Option<HashJoinSpec>],
+    pub(super) txn: &'a TxnView,
+    pub(super) params: Params<'a>,
+}
+
+impl<'a> QueryInput<'a> {
+    /// The [`SourceContext`] for one source of this select.
+    fn source(&self, depth: usize) -> SourceContext<'a> {
+        SourceContext {
+            txn: self.txn,
+            table: &self.select.sources[depth].table,
+            access: &self.access[depth],
+            mask: &self.source_masks[depth],
+            params: self.params,
+        }
+    }
+}
+
 pub(super) fn single_point(
-    select: &Select,
-    access: &Access,
-    mask: &ColumnMask,
-    txn: &TxnView,
-    params: Params<'_>,
+    query: QueryInput<'_>,
+    stats: &mut StatementStats,
     offset: usize,
     limit: Option<usize>,
-    stats: &mut StatementStats,
 ) -> Result<Option<Vec<Value>>> {
     if limit == Some(0) {
         return Ok(None);
     }
-    let table = &select.sources[0].table;
+    let select = query.select;
+    let txn = query.txn;
+    let params = query.params;
+    let ctx = query.source(0);
+    let table = ctx.table;
+    let access = ctx.access;
     let mut scan = SourceScan::new(txn, table, access, &[], params, stats)?;
     let mut row = Vec::new();
-    if !scan.next_into(
-        txn,
-        table,
-        access,
-        mask,
-        txn.statement_limit(),
-        stats,
-        &mut row,
-    )? {
+    if !scan.next_into(&ctx, txn.statement_limit(), stats, &mut row)? {
         return Ok(None);
     }
     let row_bytes = row_size(&row)?;
@@ -599,52 +619,35 @@ impl InputRows {
             .fold(0usize, |acc, lvl| acc.saturating_add(lvl.hash_bytes()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn next_with_hash_bytes<'a>(
         &'a mut self,
-        select: &Select,
-        access: &[Access],
-        source_masks: &[ColumnMask],
-        hash_joins: &[Option<HashJoinSpec>],
-        txn: &TxnView,
-        params: Params<'_>,
+        query: QueryInput<'_>,
         stats: &mut StatementStats,
         remaining: Option<usize>,
         retained: usize,
     ) -> Result<Option<(&'a [Value], usize)>> {
-        if self
-            .next(
-                select,
-                access,
-                source_masks,
-                hash_joins,
-                txn,
-                params,
-                stats,
-                remaining,
-                retained,
-            )?
-            .is_none()
-        {
+        if self.next(query, stats, remaining, retained)?.is_none() {
             return Ok(None);
         }
         let hb = self.total_hash_bytes();
         Ok(Some((&self.row, hb)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn next<'a>(
         &'a mut self,
-        select: &Select,
-        access: &[Access],
-        source_masks: &[ColumnMask],
-        hash_joins: &[Option<HashJoinSpec>],
-        txn: &TxnView,
-        params: Params<'_>,
+        query: QueryInput<'_>,
         stats: &mut StatementStats,
         remaining: Option<usize>,
         retained: usize,
     ) -> Result<Option<&'a [Value]>> {
+        let QueryInput {
+            select,
+            access,
+            hash_joins,
+            txn,
+            params,
+            ..
+        } = query;
         if self.done {
             return Ok(None);
         }
@@ -671,11 +674,8 @@ impl InputRows {
                 )?)
             };
             if scan.next_matching(
-                txn,
+                &query.source(0),
                 select,
-                access,
-                &source_masks[0],
-                params,
                 stats,
                 remaining,
                 retained,
@@ -717,7 +717,7 @@ impl InputRows {
             let depth = self.depth;
             let source = &select.sources[depth];
             let access = &access[depth];
-            let mask = &source_masks[depth];
+            let ctx = query.source(depth);
             self.row.truncate(source.offset);
             let outer_live = row_size(&self.row)?;
             let other_hash = self.total_hash_bytes();
@@ -744,15 +744,7 @@ impl InputRows {
                             stats,
                         )?)
                     };
-                    if scan.next_into(
-                        txn,
-                        &source.table,
-                        access,
-                        mask,
-                        scan_budget,
-                        stats,
-                        &mut self.scratch,
-                    )? {
+                    if scan.next_into(&ctx, scan_budget, stats, &mut self.scratch)? {
                         self.row.append(&mut self.scratch);
                         matched = true;
                     } else {
@@ -806,10 +798,7 @@ impl InputRows {
                                 // queries that fit without hashing still succeed.
                                 let allowance = scan_budget.saturating_sub(used);
                                 let has_row = match build_scan.next_into(
-                                    txn,
-                                    &source.table,
-                                    access,
-                                    mask,
+                                    &ctx,
                                     allowance,
                                     stats,
                                     &mut self.scratch,
@@ -890,15 +879,7 @@ impl InputRows {
                                 stats,
                             )?)
                         };
-                        if scan.next_into(
-                            txn,
-                            &source.table,
-                            access,
-                            mask,
-                            scan_budget,
-                            stats,
-                            &mut self.scratch,
-                        )? {
+                        if scan.next_into(&ctx, scan_budget, stats, &mut self.scratch)? {
                             self.row.append(&mut self.scratch);
                             matched = true;
                         } else {
@@ -1118,18 +1099,15 @@ impl Eq for RankedRow<'_> {}
 
 /// Retain the best OFFSET + LIMIT rows. Even discarded rows must evaluate all
 /// expressions, so projection and sort errors remain observable.
-#[allow(clippy::too_many_arguments)]
 fn top_n(
-    select: &Select,
-    access: &[Access],
-    source_masks: &[ColumnMask],
-    hash_joins: &[Option<HashJoinSpec>],
-    txn: &TxnView,
-    params: Params<'_>,
+    query: QueryInput<'_>,
+    stats: &mut StatementStats,
     keep: usize,
     offset: usize,
-    stats: &mut StatementStats,
 ) -> Result<Vec<Vec<Value>>> {
+    let select = query.select;
+    let txn = query.txn;
+    let params = query.params;
     let mut heap: BinaryHeap<RankedRow<'_>> = BinaryHeap::new();
     let mut input = InputRows::default();
     let mut retained = 0usize;
@@ -1150,12 +1128,7 @@ fn top_n(
             "sort and projection scratch must be released before the next input pull"
         );
         let Some((values, hash_bytes)) = input.next_with_hash_bytes(
-            select,
-            access,
-            source_masks,
-            hash_joins,
-            txn,
-            params,
+            query,
             stats,
             None,
             retained.saturating_add(heap.capacity().saturating_mul(slot)),
@@ -1358,18 +1331,15 @@ impl Group {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn materialize(
-    select: &Select,
-    access: &[Access],
-    source_masks: &[ColumnMask],
-    hash_joins: &[Option<HashJoinSpec>],
-    txn: &TxnView,
-    params: Params<'_>,
+    query: QueryInput<'_>,
+    stats: &mut StatementStats,
     flags: (bool, bool),
     limits: (usize, Option<usize>),
-    stats: &mut StatementStats,
 ) -> Result<Vec<Vec<Value>>> {
+    let select = query.select;
+    let txn = query.txn;
+    let params = query.params;
     let (sort, stream_aggregate) = flags;
     let (offset, limit) = limits;
     if limit == Some(0) {
@@ -1386,17 +1356,7 @@ pub(super) fn materialize(
         && let Some(keep) = limit.and_then(|n| n.checked_add(offset))
         && keep <= cap / size_of::<RankedRow>()
     {
-        return top_n(
-            select,
-            access,
-            source_masks,
-            hash_joins,
-            txn,
-            params,
-            keep,
-            offset,
-            stats,
-        );
+        return top_n(query, stats, keep, offset);
     }
     if grouped && select.group.is_empty() {
         // Ungrouped aggregate (e.g. SELECT COUNT(*), SUM(x)): always produces one
@@ -1404,17 +1364,7 @@ pub(super) fn materialize(
         let mut group = Group::new(select);
         let mut group_live = group_cost(&[], &group)?;
         budget(group_live, cap)?;
-        while let Some(row) = input.next(
-            select,
-            access,
-            source_masks,
-            hash_joins,
-            txn,
-            params,
-            stats,
-            None,
-            group_live,
-        )? {
+        while let Some(row) = input.next(query, stats, None, group_live)? {
             group.add(select, row, params)?;
             group_live = group_cost(&[], &group)?;
             budget(
@@ -1471,17 +1421,7 @@ pub(super) fn materialize(
                 (Some(key), Some(group)) => group_cost(key, group)?,
                 _ => 0,
             };
-            let Some(row) = input.next(
-                select,
-                access,
-                source_masks,
-                hash_joins,
-                txn,
-                params,
-                stats,
-                None,
-                used.saturating_add(current_live),
-            )?
+            let Some(row) = input.next(query, stats, None, used.saturating_add(current_live))?
             else {
                 break;
             };
@@ -1549,17 +1489,7 @@ pub(super) fn materialize(
                 key_buf.is_empty(),
                 "temporary group key must be released before the next input pull"
             );
-            let Some((row, hash_bytes)) = input.next_with_hash_bytes(
-                select,
-                access,
-                source_masks,
-                hash_joins,
-                txn,
-                params,
-                stats,
-                None,
-                used,
-            )?
+            let Some((row, hash_bytes)) = input.next_with_hash_bytes(query, stats, None, used)?
             else {
                 break;
             };
@@ -1634,17 +1564,7 @@ pub(super) fn materialize(
             rows.push(row);
         }
     } else {
-        while let Some(row) = input.next(
-            select,
-            access,
-            source_masks,
-            hash_joins,
-            txn,
-            params,
-            stats,
-            None,
-            used,
-        )? {
+        while let Some(row) = input.next(query, stats, None, used)? {
             // The decoded input row stays live while the projection and sort
             // keys are built beside earlier buffered output and join state.
             let row_bytes = row_size(row)?;
@@ -1689,17 +1609,17 @@ fn group_cost(key: &[Value], group: &Group) -> Result<usize> {
 }
 
 /// Materialize a short, fixed-width result in a single reusable flat buffer.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn short_range(
-    select: &Select,
-    access: &Access,
-    mask: &ColumnMask,
-    txn: &TxnView,
-    params: Params<'_>,
+    query: QueryInput<'_>,
+    stats: &mut StatementStats,
     mut offset: usize,
     limit: Option<usize>,
-    stats: &mut StatementStats,
 ) -> Result<Option<Vec<Value>>> {
+    let select = query.select;
+    let txn = query.txn;
+    let params = query.params;
+    let ctx = query.source(0);
+    let access = ctx.access;
     let Some(limit) = limit else {
         return Ok(None);
     };
@@ -1759,11 +1679,8 @@ pub(super) fn short_range(
     // whether a candidate contributes to LIMIT. The reserved output slots stay
     // live for the whole scan, so every candidate is charged beside them.
     super::scan::visit_range(
-        txn,
+        &ctx,
         select,
-        access,
-        mask,
-        params,
         stats,
         physical_limit,
         qualifying_limit,

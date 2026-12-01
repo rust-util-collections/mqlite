@@ -154,12 +154,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let start = Instant::now();
             let mut rows = c.query(&stmt, args)?;
             for values in expected {
-                let row = rows.next()?.expect("missing result");
+                let row = rows.next_row()?.expect("missing result");
                 for (column, value) in values.iter().enumerate() {
                     assert_eq!(row.get(column), Some(ValueRef::from(value)));
                 }
             }
-            assert!(rows.next()?.is_none());
+            assert!(rows.next_row()?.is_none());
             let stats = rows.stats();
             rows.close()?;
             let elapsed = start.elapsed().as_nanos();

@@ -9,7 +9,7 @@ fn collect_rows(
 ) -> Result<Vec<Vec<Value>>> {
     let mut rows = conn.query(sql, params)?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
+    while let Some(row) = rows.next_row()? {
         out.push(row.to_owned().values().to_vec());
     }
     Ok(out)
@@ -314,7 +314,7 @@ trait CollectRowsExt {
 impl CollectRowsExt for mqlite::Rows<'_> {
     fn collect_vec(mut self) -> Result<Vec<Vec<Value>>> {
         let mut out = Vec::new();
-        while let Some(row) = self.next()? {
+        while let Some(row) = self.next_row()? {
             out.push(row.to_owned().values().to_vec());
         }
         Ok(out)
@@ -720,7 +720,7 @@ fn variable_width_index_fetch_preserves_order_and_zero_overfetch_under_limit() -
 
     // A cursor over variable-width rows reads its first payload on demand.
     let mut cursor = conn.query("SELECT id, payload FROM t WHERE k >= 1 ORDER BY k ASC", &[])?;
-    let first = cursor.next()?.unwrap().to_owned().values().to_vec();
+    let first = cursor.next_row()?.unwrap().to_owned().values().to_vec();
     assert_eq!(cursor.stats().row_gets, 1);
     assert_eq!(
         first,
@@ -729,7 +729,7 @@ fn variable_width_index_fetch_preserves_order_and_zero_overfetch_under_limit() -
     writer.execute("UPDATE t SET payload = 'mutated' WHERE id = 150", &[])?;
     let mut seen_150 = None;
     let mut count = 1usize;
-    while let Some(row) = cursor.next()? {
+    while let Some(row) = cursor.next_row()? {
         count += 1;
         if row.get(0) == Some(ValueRef::Integer(150)) {
             seen_150 = Some(row.to_owned().values().to_vec());
@@ -758,10 +758,10 @@ fn fixed_width_index_fetch_batches_bounded_rows_in_index_order() -> Result<()> {
         &[],
     )?;
     let mut rows = conn.query("SELECT n FROM t WHERE k > 0 ORDER BY k", &[])?;
-    assert_eq!(rows.next()?.unwrap().get(0), Some(ValueRef::BigInt(40)));
+    assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::BigInt(40)));
     assert_eq!(rows.stats().row_gets, 4);
     let mut rest = Vec::new();
-    while let Some(row) = rows.next()? {
+    while let Some(row) = rows.next_row()? {
         rest.push(row.to_owned().values()[0].clone());
     }
     assert_eq!(rest, [30, 10, 20, 50].map(Value::BigInt));
@@ -857,10 +857,13 @@ fn review_regressions_error_observability_offset_batches_and_budgets() -> Result
             &[],
         )?;
         assert_eq!(
-            cursor.next()?.unwrap().to_owned().values(),
+            cursor.next_row()?.unwrap().to_owned().values(),
             &[Value::Integer(1), Value::Text("p".into())]
         );
-        assert_eq!(cursor.next().unwrap_err().kind(), ErrorKind::DivisionByZero);
+        assert_eq!(
+            cursor.next_row().unwrap_err().kind(),
+            ErrorKind::DivisionByZero
+        );
     }
 
     // MQ-0004: StreamAggregate LIMIT 1 must deliver group 1 without evaluating
@@ -1221,15 +1224,15 @@ fn codex_review_regressions_hold() -> mqlite::Result<()> {
     })?;
     {
         let mut asc = nbc.query("SELECT id FROM nb WHERE k > 15 ORDER BY k ASC", &[])?;
-        assert_eq!(asc.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
-        assert!(asc.next()?.is_none());
+        assert_eq!(asc.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(asc.next_row()?.is_none());
         assert_eq!(asc.stats().index_visits, 1);
     }
     {
         let mut desc = nbc.query("SELECT id FROM nb WHERE k >= 10 ORDER BY k DESC", &[])?;
-        assert_eq!(desc.next()?.unwrap().get(0), Some(ValueRef::Integer(2)));
-        assert_eq!(desc.next()?.unwrap().get(0), Some(ValueRef::Integer(1)));
-        assert!(desc.next()?.is_none());
+        assert_eq!(desc.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert_eq!(desc.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(desc.next_row()?.is_none());
         assert_eq!(desc.stats().index_visits, 2);
     }
     drop(nbc);

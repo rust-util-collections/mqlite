@@ -181,7 +181,7 @@ fn failed_multirow_autocommit_and_returning_are_atomic() -> mqlite::Result<()> {
     );
     let mut result = c.query("INSERT INTO t VALUES(1, 5) RETURNING id, n", &[])?;
     assert_eq!(
-        result.next()?.unwrap().to_owned().values(),
+        result.next_row()?.unwrap().to_owned().values(),
         &[Value::Integer(1), Value::Integer(5)]
     );
     let mut reader = db.connect()?;
@@ -453,13 +453,13 @@ fn snapshot_leases_respect_acknowledged_commits_and_cursor_lifetimes() -> mqlite
     );
     let mut cursor = reader.query(&stmt, &[])?;
     assert_eq!(db.stats().active_readers, 1);
-    assert!(cursor.next()?.is_some());
-    assert!(cursor.next()?.is_none());
+    assert!(cursor.next_row()?.is_some());
+    assert!(cursor.next_row()?.is_none());
     assert_eq!(db.stats().active_readers, 0);
     cursor.close()?;
     let mut cursor = reader.query("SELECT id FROM t", &[])?;
     assert_eq!(db.stats().active_readers, 1);
-    assert!(cursor.next()?.is_some());
+    assert!(cursor.next_row()?.is_some());
     drop(cursor);
     assert_eq!(db.stats().active_readers, 0);
     Ok(())

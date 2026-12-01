@@ -14,7 +14,7 @@ Every statement binds against the transaction that will execute it. The physical
 
 - A prepared statement retains its connection identity and parsed SQL.
 - It caches up to four physical plans keyed by parameter types (including `NULL` specializations) and the cacheable catalog generation, while snapshots also cache decoded `Arc<Table>` descriptors across non-DDL commits.
-- One-shot SQL statements keep their parsed AST and physical plan on the stack unless promoted to a streaming cursor.
+- A one-shot SQL statement boxes its parsed AST and allocates its physical plan once as a shared plan, so a streaming cursor takes it over without a second allocation. A prepared statement executes its cached plan by shared reference and clones the `Arc` only when a streaming cursor must keep it alive.
 - If there is no matching entry, bind and plan against the current transaction.
 - Instantiate bounds from the actual values on every execution, including cache hits.
 - A private DDL change or rollback must never expose a stale binding.

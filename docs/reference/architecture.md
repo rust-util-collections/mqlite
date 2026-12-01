@@ -23,7 +23,7 @@ flowchart TD
     C -->|transaction| T["Transaction · borrows connection"]
     C -->|query| R["Rows · borrows its executor"]
     T -->|query| R
-    R -->|next| V["RowRef · borrows current row"]
+    R -->|next_row| V["RowRef · borrows current row"]
     V -->|to_owned| O["OwnedRow · can outlive cursor"]
 ```
 
@@ -44,4 +44,4 @@ A prepared statement belongs to its connection. It can also execute through a tr
 | `SELECT` in an explicit transaction | A borrow of the existing transaction, including a writer's private changes | Closing the cursor allows the next statement. The transaction keeps its view until it ends. |
 | DML with `RETURNING` | Owned rows buffered within the statement budget | Explicit transactions deliver after the statement succeeds. Autocommit releases the writer after a successful commit and before the caller iterates. |
 
-`Rows::next` lends a row for the current step. An application that needs the values across steps can copy selected values or call `to_owned()`. The compiler enforces the borrow when a caller advances the cursor, modifies its transaction or consumes the transaction to commit. [Compiling and compile-fail examples](../../tests/borrow_contracts.md)
+`Rows::next_row` lends a row for the current step. An application that needs the values across steps can copy selected values or call `to_owned()`. The compiler enforces the borrow when a caller advances the cursor, modifies its transaction or consumes the transaction to commit. [Compiling and compile-fail examples](../../tests/borrow_contracts.md)

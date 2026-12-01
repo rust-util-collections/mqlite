@@ -3,7 +3,7 @@ use mqlite::{Connection, Database, ErrorKind, Params, Result, Value, ValueRef};
 fn rows(conn: &mut Connection, sql: &str, params: Params<'_>) -> Result<Vec<Vec<Value>>> {
     let mut cursor = conn.query(sql, params)?;
     let mut result = Vec::new();
-    while let Some(row) = cursor.next()? {
+    while let Some(row) = cursor.next_row()? {
         result.push(row.values().map(Value::from).collect());
     }
     Ok(result)

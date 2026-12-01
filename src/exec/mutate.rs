@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::ops::Bound;
 
-use super::scan::{SourceScan, get_row_bounded, index_key, index_prefix, row_key};
+use super::scan::{SourceContext, SourceScan, get_row_bounded, index_key, index_prefix, row_key};
 use super::{StatementStats, budget, row_size};
 use crate::catalog::{self, Index, Table};
 use crate::expr::Expr;
@@ -377,20 +377,29 @@ fn conflict_row(
     Ok(Some((owner, old)))
 }
 
+/// The existing and proposed row values for one upsert conflict target.
+struct ConflictRow {
+    owner: KeyBytes,
+    old: Vec<Value>,
+    candidate: Vec<Value>,
+}
+
 // The binder places the old row before the proposed row in a single scope.
 // Evaluate all assignments before storing any replacement in the old row.
-#[allow(clippy::too_many_arguments)]
 fn update_conflict_row(
     txn: &mut TxnView,
     table: &Table,
     update: &crate::plan::ConflictUpdate,
-    owner: KeyBytes,
-    mut old: Vec<Value>,
-    mut candidate: Vec<Value>,
+    conflict: ConflictRow,
     params: Params<'_>,
     result: &mut Mutation,
     limit: usize,
 ) -> Result<(Vec<Value>, KeyBytes)> {
+    let ConflictRow {
+        owner,
+        mut old,
+        mut candidate,
+    } = conflict;
     if update.copy_payload {
         let mut changed = false;
         for (column, _) in &update.assignments {
@@ -518,9 +527,11 @@ fn insert_rows(
                 txn,
                 table,
                 update,
-                owner,
-                old,
-                row,
+                ConflictRow {
+                    owner,
+                    old,
+                    candidate: row,
+                },
                 params,
                 result,
                 limit.saturating_sub(result.returned_bytes),
@@ -917,15 +928,17 @@ fn modify_rows(
     }
     let mut scan = SourceScan::new(txn, table, access, &[], params, &mut result.stats)?;
     let limit = txn.statement_limit();
-    let mut targets = Vec::new();
-    let mut bytes = 0usize;
-    while let Some(row) = scan.next(
+    let mask = ColumnMask::all();
+    let ctx = SourceContext {
         txn,
         table,
         access,
-        limit.saturating_sub(bytes),
-        &mut result.stats,
-    )? {
+        mask: &mask,
+        params,
+    };
+    let mut targets = Vec::new();
+    let mut bytes = 0usize;
+    while let Some(row) = scan.next(&ctx, limit.saturating_sub(bytes), &mut result.stats)? {
         let row_charge = row_allocation(&row, row.capacity())?;
         budget(bytes.saturating_add(row_charge), limit)?;
         if let Some(predicate) = &statement.predicate

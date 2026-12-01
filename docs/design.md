@@ -36,7 +36,7 @@ SQL text can be parsed before admission. Binding and every data-dependent operat
 | `table_names` | List the SQL table names visible to this connection or transaction, in UTF-8 byte order. |
 | `query_optional` | Run a read-only query. Zero rows yield `None`, one row yields `Some(OwnedRow)` even for a NULL column, and a second row raises a cardinality error. |
 | `transaction` / `with_transaction` | A guard borrows its connection until commit, rollback or drop. The closure runs once after admission. Returning an application error aborts its writes. |
-| `Rows::next` | Borrow a row until the cursor advances. Use `to_owned()` to retain it. Exhausting, closing or dropping an autocommit read cursor releases its snapshot. An explicit transaction keeps its snapshot. |
+| `Rows::next_row` | Borrow a row until the cursor advances. Use `to_owned()` to retain it. Exhausting, closing or dropping an autocommit read cursor releases its snapshot. An explicit transaction keeps its snapshot. |
 | `Database::close` | Close the shared handle after all connections and active work drain. A live connection causes `InUse`. |
 
 - A write in a read-only transaction returns `25006`.

@@ -248,7 +248,7 @@ fn concurrent_sql_histories_have_a_legal_committed_serialization() -> Result<()>
         );
         let mut actual = [None; KEYS];
         let mut rows = setup.query("SELECT id,n FROM state ORDER BY id", &[])?;
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next_row()? {
             let (Some(ValueRef::Integer(key)), Some(ValueRef::Integer(value))) =
                 (row.get(0), row.get(1))
             else {
