@@ -27,11 +27,9 @@ Use the rows touched by the selected change. Unit tests sit alongside their modu
 - Keep an actionable or blocked defect under **Open**.
 - Move a confirmed, consciously accepted limitation to **Won't Fix** with the decision and reason.
 - Remove a resolved entry with its verified fix and preserve the ID in its commit message. Remove a disproven entry with its refutation in the report.
-- An empty review has no registry edit.
 
 Registry handling follows these rules:
 
-- A review leaves its registry edits unstaged.
+- A standalone review reports findings and suggested dispositions in its response.
 - Preserve registry hunks owned by other work. When those edits cannot be separated, report the finding and the proposed entry instead of changing the file.
-- A read-only review returns findings and does not edit the registry.
 - A commit that fixes or accepts an entry includes that entry's disposition.

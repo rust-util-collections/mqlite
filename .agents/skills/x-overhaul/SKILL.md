@@ -1,16 +1,96 @@
 ---
 name: x-overhaul
-description: Reconcile mqlite documentation, audit scoped code, commit verified repairs and complete any eligible local patch release.
+description: Run the documentation-reconcile, review, fix, and commit pipeline over one scope under a single ledger. Use only when the user explicitly invokes $x-overhaul; empty scope selects the latest commit and all selects the whole repository.
 ---
 
-# Review and repair mqlite
+# Scoped overhaul
 
-Use `$x-overhaul [scope]`. The default is the latest commit. Use `all` for the entire tracked repository.
+Resolve all paths from the Git top level; Markdown links are relative to this
+file. Read the invocation arguments from the user prompt.
 
-1. Run [`$x-tidy-docs`](../x-tidy-docs/SKILL.md) first. Before its first edit, capture the [starting revision, selected snapshot and existing changes](../../../docs/ai/workflows.md#establish-the-scope) and record the current package version. Pass that selection to the skill. For `all`, include all repository and skill documentation. For narrower scopes, check the selected changes, the contracts they affect and their references. Keep the original selection fixed for the remaining steps, even if documentation repairs advance HEAD.
-2. Map the selection to the [subsystem contracts](../../../docs/ai/review.md#subsystem-map) and intersecting [Open findings](../../../docs/audit.md). Trace normal entry points, failure paths, concurrent visibility and persisted compatibility.
-3. Verify each defect through a targeted test or source trace and repair causes that still exist. Commit validated documentation and code repairs in coherent units with their regressions and [audit dispositions](../../../docs/ai/review.md#audit-dispositions). For `staged` or `worktree`, also validate and commit the intended original units. For `all`, preserve unrelated dirty changes.
-4. Review the combined diff from the starting revision and run the [final checks](../../../docs/ai/workflows.md#choose-checks-by-change). Leave blocked defects Open with their blockers and continue independent repairs.
-5. Apply the [patch version and tag rules](../../../docs/ai/workflows.md#patch-version-and-tag) once after the last repair. An `all` review can finish a pending patch release even when it finds no new defects.
+One invocation: reconcile documentation → review the scope → fix confirmed
+defects → validate → atomic local commits → the repository's owed version step.
+This file is the complete protocol. Do not launch nested standalone
+`$x-review`, `$x-fix`, or `$x-commit` runs; their rules are inlined here under
+one baseline and one ledger.
 
-Report starting and final revisions, documentation and code coverage, local commits, checks, unresolved findings and decisions needing the maintainer. Give the new version and verified tag target, or explain why the release was unnecessary or blocked.
+Local commits only. Creating a branch, pushing, opening a PR, publishing,
+deploying, amending, or rewriting history requires the user's explicit request.
+
+Registry path: `docs/audit.md` unless the project instructions name another.
+When the repository defines no registry, keep findings in the report and do
+not create one; registry-based steps below then apply to the report only.
+
+## Input
+
+At most one scope token, using the same table as `$x-review` (`N`, `<rev>`,
+`<a>..<b>`, `staged`, `worktree`, `all`). Empty → the latest commit; only
+`all` selects the whole repository. Reject multiple scopes, unknown
+options, and unresolvable revisions; never guess.
+
+`staged` and `worktree` select changes the user intends this invocation to
+commit: freeze their paths and hunks before edits, and keep unstaged work
+baseline for `staged`. For a diff scope, fix only still-present defects rooted
+in that diff; callers and tests are evidence, not license for unrelated work.
+
+## Phase 0 — Preflight and ledger
+
+Record `git status --short --branch`, branch, starting `HEAD`, and the staged,
+unstaged, and untracked baseline. Freeze the scope, the owned paths, and the
+in-scope `Open` entries. Start one ledger covering scope, units, findings,
+validation, versions, and tags; keep it outside the worktree when the run may
+outlast one context window. Stop on an in-progress merge, rebase, or
+cherry-pick, or on a detached `HEAD` the user did not choose.
+
+## Phase 1 — Reconcile documentation
+
+Apply `$x-tidy-docs` rules to the frozen scope first: for `all`, every tracked
+guide, example, and skill metadata; for a diff, the documentation the diff
+affects. Queue repairs in the ledger — they are fixed in Phase 3.
+
+## Phase 2 — Review
+
+Map in-scope files to subsystems, contracts, callers, and tests. For `all`,
+keep a tracked-file coverage ledger with explicit gaps. Read full
+implementations; refute each candidate against guards, caller obligations, and
+existing tests; merge same-root findings; assess severity and compatibility.
+Reconcile in the ledger, not on disk: queue still-present in-scope `Open`
+entries, mark entries disproven or already fixed as pruned with evidence, and
+never clear the registry to empty the list.
+
+## Phase 3 — Fix and commit
+
+Work the queue sequentially on one tree; only investigation and validation may
+run in parallel. Order: (A) owned `staged`/`worktree` units, (B) confirmed
+findings and in-scope `Open` entries CRITICAL → LOW, (C) registry-only
+dispositions.
+
+Validate each unit according to what changed. For a behavior fix, reproduce
+the defect, repair its cause and run the focused regression. Include its tests,
+documentation and any matching registry disposition with the fix. For a
+documentation or registry-only unit, verify its claims, links, metadata or
+disposition against the source. For an already-correct selected unit, run
+the applicable checks. Check error
+chains, cleanup, concurrency and global state, feature gates, and public or
+persisted compatibility. Never commit a known-defective unit; a break the user
+has not accepted leaves the unit uncommitted and `Open`. A blocked item never
+stops independent items; sibling callers of a fixed operation are swept in the
+same root-cause unit.
+
+## Phase 4 — Final gate and release
+
+Re-review `starting_HEAD..HEAD` for cross-commit interactions and missed
+callers. Run the repository's formatting, lint, build, and test gates once on
+the stable code state; `all` runs the full gate even when no fix was needed.
+Reuse checks that already passed on identical state. Then complete the owed
+version step exactly as the repository's policy requires — once, and only when
+the gate passed and no in-scope `Open` entry or coverage gap remains. Never
+make an empty commit. If blocked, keep the validated commits and report the
+owed version step for the next run.
+
+## Report
+
+Scope and starting `HEAD`, coverage and gaps, commit hashes and subjects in
+order, findings fixed / pruned / won't fix / still open with blockers, decisions
+needed, validation run and isolation, compatibility impact, version outcome,
+and the baseline left untouched.

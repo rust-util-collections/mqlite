@@ -1,13 +1,61 @@
 ---
 name: x-commit
-description: Review and validate intended mqlite working-tree changes and create atomic local commits, preserving unrelated index and working-tree edits.
+description: Validate intended worktree changes and create atomic local commits. Use only when the user explicitly invokes $x-commit.
 ---
 
-# Commit intended mqlite changes
+# Commit intended changes
 
-Use `$x-commit [pathspec ...]`. With no paths, select the changes intended by the current task. Treat paths as Git arguments following `--`. A clean or unmatched selection needs no commit.
+Resolve all paths from the Git top level; Markdown links are relative to this
+file. Read the invocation arguments from the user prompt.
 
-1. Capture the [baseline](../../../docs/ai/workflows.md#establish-the-scope), including intended untracked files. Inspect the selected hunks, callers and relevant [subsystem contracts](../../../docs/ai/review.md#subsystem-map).
-2. Group independently testable changes. Review each for regressions and include any directly necessary repair. Leave defective units pending and record confirmed outstanding defects under the [audit dispositions](../../../docs/ai/review.md#audit-dispositions).
-3. Follow the [index isolation procedure](../../../docs/ai/workflows.md#preserve-the-selected-changes) for mixed or partially staged changes. Validate the exact candidate with the [change-specific checks](../../../docs/ai/workflows.md#choose-checks-by-change).
-4. Commit each verified unit locally using the [project identity](../../../AGENTS.md#repository-conventions). Report hash, subject, checks and remaining index or worktree changes.
+Validate and commit the selected changes locally. Follow the repository's
+release policy for any required version update or local tag.
+
+Registry path: `docs/audit.md` unless the project instructions name another.
+
+## Input
+
+Optional Git pathspecs from the user prompt. Given pathspecs → only matching
+changes are candidates and everything else is baseline. Empty → all intended
+changes. Reject option-like input and unknown flags; place pathspecs after `--`
+when running Git commands. An unmatched pathspec selects nothing. A summary
+supplied in ordinary prompt text describes the intended commit. Keep explicit
+path restrictions even when the user also supplies a summary.
+
+## Preflight
+
+Run `git status --short --branch` and record the staged, unstaged, and
+untracked baseline plus the starting `HEAD` and the current version. Identify
+owned paths and hunks; preserve staged boundaries and unrelated work. If
+nothing is intended and no version step is owed, report that and stop.
+
+## Protocol
+
+1. **Freeze units.** Split the intended diff into coherent units by root cause
+   or behavior, each with its tests and documentation. Freeze each unit's
+   paths and hunks before editing.
+2. **Review each unit.** Read full implementations, callers, and the owning
+   contracts. Check invariants, boundary and failure paths, concurrency and
+   global state, feature isolation, and public or persisted compatibility.
+   Refute candidates against the evidence before acting; merge same-root
+   findings.
+3. **Defer repairs.** Report confirmed defects with their locations
+   and leave the affected unit for repair. Where a registry exists, record an
+   actionable finding according to its rules. Continue with independent units.
+4. **Validate.** Run the repository's formatting, lint, build, and test
+   gates for the affected surface. Validate in a disposable worktree when
+   other dirty baseline could affect the result. Format only owned files.
+5. **Commit.** Stage exact paths or hunks, inspect `git diff --cached`
+   (including `--check`), and commit with the repository's configured identity
+   and message style. One root cause per commit. Preserve unrelated staged hunks:
+   use an isolated index or worktree if other changes are already staged.
+   When overlap cannot be separated safely, leave it untouched, report it, and
+   continue with independent units.
+6. **Finalize.** Review the aggregate diff once, then complete the owed version
+   or release step under the repository's policy. Reuse unchanged-state
+   results; a composing `$x-overhaul` owns finalization for its invocation.
+
+## Report
+
+Scope, units held for repair, validation run, compatibility impact, commit hashes and
+subjects, version outcome, and the baseline left untouched.

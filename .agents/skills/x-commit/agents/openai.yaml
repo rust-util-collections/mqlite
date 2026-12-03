@@ -1,4 +1,6 @@
 interface:
   display_name: "mqlite Commit"
-  short_description: "Review and commit intended mqlite changes in local units"
-  default_prompt: "Use $x-commit to validate and commit the intended changes locally."
+  short_description: "Review intended worktree changes and create atomic local commits"
+  default_prompt: "Use $x-commit to review intended worktree changes and create atomic local commits in this repository."
+policy:
+  allow_implicit_invocation: false

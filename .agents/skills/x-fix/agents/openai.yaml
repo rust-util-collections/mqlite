@@ -1,4 +1,6 @@
 interface:
   display_name: "mqlite Fix"
-  short_description: "Repair confirmed findings from the mqlite audit registry"
-  default_prompt: "Use $x-fix to verify open findings and commit the repairs locally."
+  short_description: "Repair selected findings in validated local commits"
+  default_prompt: "Use $x-fix to repair selected findings in validated local commits in this repository."
+policy:
+  allow_implicit_invocation: false
