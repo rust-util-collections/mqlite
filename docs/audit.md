@@ -1,7 +1,20 @@
-# mqlite audit findings
+# Audit Findings
 
-This registry tracks confirmed defects and accepted limitations. The [review guide](ai/review.md#audit-dispositions) defines the evidence, severity and lifecycle for each finding.
+> Maintained by `$x-review`, `$x-fix`, `$x-commit` and `$x-overhaul`.
+> Entry format and severities: [review guide](ai/review.md#audit-dispositions).
 
 ## Open
 
+*None.*
+
+---
+
 ## Won't Fix
+
+*None.*
+
+---
+
+## Rejected
+
+*None.*
