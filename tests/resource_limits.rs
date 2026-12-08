@@ -2425,3 +2425,46 @@ fn single_point_charges_evaluated_sort_values_against_statement_limit() -> Resul
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn single_point_distinct_projection_charges_both_live_slot_arrays() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t(c0 INTEGER PRIMARY KEY, c1 INTEGER, c2 INTEGER, c3 INTEGER, c4 INTEGER, c5 INTEGER, c6 INTEGER, c7 INTEGER)",
+            &[],
+        )?;
+        c.execute("INSERT INTO t VALUES (1, 2, 3, 4, 5, 6, 7, 8)", &[])?;
+        drop(c);
+        db.close()?;
+    }
+
+    let sql = "SELECT * FROM t WHERE c0 = 1 AND c1 = 2";
+    // Eight Value slots occupy 256 bytes; both the decoded row and the
+    // distinct-column projection own slot arrays simultaneously (512 bytes).
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 384;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    expect_resource_limit(&mut c, sql, "two live 8-slot arrays exceed 384 bytes")?;
+    let err = c.query_optional(sql, &[]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(err.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 512;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let row = c.query_optional(sql, &[])?.unwrap();
+    assert_eq!(row.get(0), Some(ValueRef::Integer(1)));
+    assert_eq!(row.get(7), Some(ValueRef::Integer(8)));
+    drop(c);
+    db.close()?;
+    Ok(())
+}

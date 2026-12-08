@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0167 — Moving point-projected columns leaves two live slot arrays charged as one
-
-- **Severity:** Medium
-- **Location:** `src/exec/query.rs:494–506`, distinct-column branch in `single_point`.
-- **Trigger:** With eight integer columns, a 384-byte cap and one matching row, run `SELECT * FROM t WHERE c0=1 AND c1=2`, where `c0` is the primary key.
-- **Violated contract:** Transferring a value's payload avoids a copy, but the decoded row and projection still own separate `Value` slots.
-- **Observed consequence:** The query succeeds while both eight-slot vectors are live; their combined slot storage on the tested build exceeds 384 bytes.
-- **Evidence:** Reproduced through `Connection::query`. Changing only the first projection to `c0+0` returned `ResourceLimit`. `mem::replace` leaves the original vector at full length, while the budget check counts only `output`.
-- **Suggested regression:** Exercise the distinct-column branch with a cap between the cost of one slot array and two; also test a cap that fits both.
-
 ### MQ-0168 — Duplicate explicit CHECK constraint names are silently accepted
 
 - **Severity:** Medium

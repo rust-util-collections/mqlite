@@ -503,21 +503,29 @@ pub(super) fn single_point(
         )?;
         return Ok(None);
     }
-    let mut output = Vec::with_capacity(select.projection.len());
     if select.projection.iter().enumerate().all(|(i, expr)| {
         matches!(expr.kind, crate::expr::ExprKind::Column(column)
             if !select.projection[..i].iter().any(|before| matches!(before.kind, crate::expr::ExprKind::Column(other) if other == column)))
     }) {
-        // A simple distinct-column projection can transfer the decoded fields.
+        // A simple distinct-column projection transfers payloads without
+        // cloning them, while both `Value` slot arrays remain live together.
+        let combined = select
+            .projection
+            .len()
+            .checked_mul(size_of::<Value>())
+            .and_then(|slots| row_bytes.checked_add(slots))
+            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+        budget(combined, txn.statement_limit())?;
+        let mut output = Vec::with_capacity(select.projection.len());
         for expr in &select.projection {
             let crate::expr::ExprKind::Column(column) = expr.kind else {
                 unreachable!()
             };
             output.push(std::mem::replace(&mut row[column], Value::Null));
         }
-        budget(row_size(&output)?, txn.statement_limit())?;
+        Ok(Some(output))
     } else {
-        let row_bytes = row_size(&row)?;
+        let mut output = Vec::with_capacity(select.projection.len());
         let mut output_bytes = 0usize;
         for expr in &select.projection {
             let value = expr.eval(&row, params, &[])?;
@@ -530,8 +538,8 @@ pub(super) fn single_point(
             )?;
             output.push(value);
         }
+        Ok(Some(output))
     }
-    Ok(Some(output))
 }
 
 /// Canonical join-key atom where `INTEGER` and `BIGINT` share one numeric
