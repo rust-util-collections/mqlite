@@ -78,7 +78,7 @@ Use `x IN (v1, v2, ...)` or `x NOT IN (v1, v2, ...)` in those same contexts:
 Casts follow these rules:
 
 - Write a cast as `CAST(expression AS type)` or `expression::type`. A typed string literal such as `INTEGER '42'` also converts the enclosed text. A cast of NULL yields NULL.
-- You can convert between integer widths if the value fits, and between `TEXT` and each of the other types.
+- You can convert between integer widths if the value fits, and between `TEXT` and each of the other types. Integer text casts accept optional `0x`, `0o` or `0b` prefixes and single `_` digit separators.
 - Boolean text accepts case-insensitive unambiguous prefixes of `true`, `false`, `yes`, `no`, `on`, `off`, as well as `1` and `0`.
 - A cast between `BOOLEAN` and `INTEGER` maps false to 0 and true to 1. Casting any nonzero `INTEGER` to `BOOLEAN` yields true.
 - For binary input use text beginning with `\x` followed by pairs of hex digits, or plain text without backslashes for its UTF-8 bytes. Converting `BYTEA` to `TEXT` produces lowercase hex with a `\x` prefix.

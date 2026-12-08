@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0171 — Text-to-integer casts reject PostgreSQL base prefixes and digit separators
-
-- **Severity:** Medium
-- **Location:** `src/expr.rs:564–573`, `cast`.
-- **Trigger:** Cast the text `'0x2a'` to `INTEGER` or `'1_000'` to `BIGINT`.
-- **Violated contract:** These are valid PostgreSQL inputs to the supported integer casts from `TEXT`; SQL numeric-literal syntax is not involved.
-- **Observed consequence:** Both casts return `InvalidTextRepresentation`.
-- **Evidence:** PostgreSQL 18.1 returned `42` and `1000`, respectively. mqlite delegates these conversions to Rust's decimal parser.
-- **Suggested regression:** Add differential cases for the quoted inputs, with malformed separators and out-of-range values as error controls.
-
 ### MQ-0172 — A vertical tab is not trimmed from integer or Boolean cast input
 
 - **Severity:** Medium

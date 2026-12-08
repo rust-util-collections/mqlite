@@ -556,6 +556,68 @@ fn concat(left: Value, right: Value) -> Result<Value> {
     }
 }
 
+enum IntCastError {
+    Invalid,
+    Overflow,
+}
+
+fn parse_pg_int(input: &str) -> std::result::Result<i64, IntCastError> {
+    let (negative, rest) = if let Some(rest) = input.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = input.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, input)
+    };
+    let (radix, digits, has_prefix) =
+        if let Some(digits) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16u32, digits, true)
+        } else if let Some(digits) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+            (8u32, digits, true)
+        } else if let Some(digits) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+            (2u32, digits, true)
+        } else {
+            (10u32, rest, false)
+        };
+    let mut has_digit = false;
+    let mut allow_underscore = has_prefix;
+    let mut prev_underscore = false;
+    for &b in digits.as_bytes() {
+        if b == b'_' {
+            if !allow_underscore || prev_underscore {
+                return Err(IntCastError::Invalid);
+            }
+            prev_underscore = true;
+        } else if (b as char).is_digit(radix) {
+            has_digit = true;
+            allow_underscore = true;
+            prev_underscore = false;
+        } else {
+            return Err(IntCastError::Invalid);
+        }
+    }
+    if !has_digit || prev_underscore {
+        return Err(IntCastError::Invalid);
+    }
+    let mut acc = 0i64;
+    for &b in digits.as_bytes() {
+        if b == b'_' {
+            continue;
+        }
+        let digit = i64::from((b as char).to_digit(radix).unwrap());
+        acc = acc
+            .checked_mul(i64::from(radix))
+            .ok_or(IntCastError::Overflow)?;
+        acc = if negative {
+            acc.checked_sub(digit)
+        } else {
+            acc.checked_add(digit)
+        }
+        .ok_or(IntCastError::Overflow)?;
+    }
+    Ok(acc)
+}
+
 fn cast(value: Value, ty: SqlType) -> Result<Value> {
     use Value::*;
     let invalid = || {
@@ -564,21 +626,22 @@ fn cast(value: Value, ty: SqlType) -> Result<Value> {
             format!("invalid cast to {ty:?}"),
         )
     };
-    let integer_error = |error: std::num::ParseIntError| match error.kind() {
-        std::num::IntErrorKind::PosOverflow | std::num::IntErrorKind::NegOverflow => overflow(),
-        _ => invalid(),
+    let integer_error = |error: IntCastError| match error {
+        IntCastError::Overflow => overflow(),
+        IntCastError::Invalid => invalid(),
     };
     match (value, ty) {
-        (Text(value), SqlType::Integer) => value
-            .trim_matches(|c: char| c.is_ascii_whitespace())
-            .parse::<i32>()
-            .map(Integer)
-            .map_err(integer_error),
-        (Text(value), SqlType::BigInt) => value
-            .trim_matches(|c: char| c.is_ascii_whitespace())
-            .parse::<i64>()
-            .map(BigInt)
-            .map_err(integer_error),
+        (Text(value), SqlType::Integer) => {
+            let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
+            parse_pg_int(trimmed)
+                .and_then(|v| i32::try_from(v).map_err(|_| IntCastError::Overflow))
+                .map(Integer)
+                .map_err(integer_error)
+        }
+        (Text(value), SqlType::BigInt) => {
+            let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
+            parse_pg_int(trimmed).map(BigInt).map_err(integer_error)
+        }
         (Text(value), SqlType::Boolean) => {
             let value = value
                 .trim_matches(|c: char| c.is_ascii_whitespace())

@@ -318,6 +318,7 @@ mod postgres18 {
             "SELECT 7 GROUP BY NULL::INTEGER",
             "SELECT 7 ORDER BY 'txt'::TEXT",
             r"SELECT E'\xC3\xA9', E'\uD83D\uDE00', e'\303\251'",
+            "SELECT '0x2a'::INTEGER, '-0x2a'::INTEGER, '+0o52'::INTEGER, '-0b101010'::INTEGER, '0x_2a'::INTEGER, '1_000'::BIGINT",
         ] {
             compare(&reference, &mut conn, sql, true)?;
         }
@@ -326,6 +327,10 @@ mod postgres18 {
             (r"SELECT E'\uD83D'", "42601"),
             (r"SELECT E'\uDE00'", "42601"),
             (r"SELECT E'\u12'", "22025"),
+            ("SELECT '_1000'::INTEGER", "22P02"),
+            ("SELECT '1__000'::BIGINT", "22P02"),
+            ("SELECT '1000_'::INTEGER", "22P02"),
+            ("SELECT '0x80000000'::INTEGER", "22003"),
         ] {
             assert_query_error(&reference, &mut conn, sql, state)?;
         }

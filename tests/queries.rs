@@ -1236,3 +1236,90 @@ fn postgres_escape_strings_decode_multibyte_utf8_and_surrogate_pairs() -> mqlite
     }
     Ok(())
 }
+
+#[test]
+fn integer_text_casts_accept_postgres_radix_prefixes_and_underscores() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("int_casts"), Default::default())?;
+    let mut c = db.connect()?;
+    for (sql, expected) in [
+        ("SELECT '0x2a'::INTEGER", ValueRef::Integer(42)),
+        ("SELECT '-0x2a'::INTEGER", ValueRef::Integer(-42)),
+        ("SELECT '+0o52'::INTEGER", ValueRef::Integer(42)),
+        ("SELECT '-0b101010'::INTEGER", ValueRef::Integer(-42)),
+        ("SELECT '0x_2a'::INTEGER", ValueRef::Integer(42)),
+        ("SELECT '-0x80000000'::INTEGER", ValueRef::Integer(i32::MIN)),
+        ("SELECT '1_000'::BIGINT", ValueRef::BigInt(1000)),
+        (
+            "SELECT '0xdead_beef'::BIGINT",
+            ValueRef::BigInt(0xdead_beef),
+        ),
+        (
+            "SELECT '-0x8000_0000_0000_0000'::BIGINT",
+            ValueRef::BigInt(i64::MIN),
+        ),
+    ] {
+        assert_eq!(
+            c.query_optional(sql, &[])?.unwrap().get(0),
+            Some(expected),
+            "{sql}"
+        );
+    }
+    for (sql, kind, state) in [
+        (
+            "SELECT '_1000'::INTEGER",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '1000_'::INTEGER",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '1__000'::BIGINT",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '0_x2a'::INTEGER",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '0x'::INTEGER",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '0x_'::INTEGER",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '0x__2a'::INTEGER",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '99999999999999999999999xyz'::INTEGER",
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "22P02",
+        ),
+        (
+            "SELECT '0x80000000'::INTEGER",
+            mqlite::ErrorKind::NumericOverflow,
+            "22003",
+        ),
+        (
+            "SELECT '0x8000_0000_0000_0000'::BIGINT",
+            mqlite::ErrorKind::NumericOverflow,
+            "22003",
+        ),
+    ] {
+        let err = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(err.kind(), kind, "{sql}");
+        assert_eq!(err.sqlstate(), Some(state), "{sql}");
+    }
+    Ok(())
+}
