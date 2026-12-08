@@ -812,7 +812,7 @@ fn group_expression(
     projection: &[Projection],
 ) -> Result<Expr> {
     let ast = unparenthesized(ast);
-    let expression = if let Some(position) = projection_position(ast) {
+    let expression = if let Some(position) = projection_position(ast, "GROUP BY")? {
         projected_position(projection, position, "GROUP BY")?
     } else if let ast::Expr::Identifier(identifier) = ast {
         match binder.bind(ast) {
@@ -863,28 +863,40 @@ fn unparenthesized(mut expr: &ast::Expr) -> &ast::Expr {
     expr
 }
 
-fn projection_position(ast: &ast::Expr) -> Option<i64> {
+fn projection_position(ast: &ast::Expr, clause: &str) -> Result<Option<i32>> {
+    let non_integer = || {
+        Error::new(
+            ErrorKind::Syntax,
+            format!("non-integer constant in {clause}"),
+        )
+    };
     match ast {
         ast::Expr::Value(value) => match &value.value {
-            ast::Value::Number(number, false) => number.parse().ok(),
-            _ => None,
+            ast::Value::Placeholder(_) => Ok(None),
+            ast::Value::Number(number, false) => {
+                number.parse::<i32>().map(Some).map_err(|_| non_integer())
+            }
+            _ => Err(non_integer()),
         },
         ast::Expr::UnaryOp {
             op: ast::UnaryOperator::Minus,
             expr,
-        } => {
-            if let ast::Expr::Value(value) = expr.as_ref()
-                && let ast::Value::Number(number, false) = &value.value
-            {
-                return format!("-{number}").parse().ok();
-            }
-            None
-        }
-        _ => None,
+        } => match expr.as_ref() {
+            ast::Expr::Value(value) => match &value.value {
+                ast::Value::Number(number, false) => number
+                    .parse::<i32>()
+                    .map(|n| Some(-n))
+                    .map_err(|_| non_integer()),
+                ast::Value::Number(_, true) => Err(non_integer()),
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        },
+        _ => Ok(None),
     }
 }
 
-fn projected_position(projection: &[Projection], position: i64, clause: &str) -> Result<Expr> {
+fn projected_position(projection: &[Projection], position: i32, clause: &str) -> Result<Expr> {
     usize::try_from(position)
         .ok()
         .and_then(|i| i.checked_sub(1))
@@ -917,7 +929,7 @@ fn order_expression(
             return Ok(found.expr.clone());
         }
     }
-    if let Some(position) = projection_position(ast) {
+    if let Some(position) = projection_position(ast, "ORDER BY")? {
         return projected_position(projection, position, "ORDER BY");
     }
     binder.bind(ast)

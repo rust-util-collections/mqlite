@@ -1127,3 +1127,68 @@ fn zero_column_select_preserves_row_count_and_cardinality_checks() -> mqlite::Re
     );
     Ok(())
 }
+
+#[test]
+fn bare_non_integer_constants_are_rejected_in_order_by_and_group_by() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("const_clauses"), Default::default())?;
+    let mut c = db.connect()?;
+    for sql in [
+        "SELECT 7 ORDER BY TRUE",
+        "SELECT 7 ORDER BY (FALSE)",
+        "SELECT 7 ORDER BY NULL",
+        "SELECT 7 ORDER BY 'txt'",
+        "SELECT 7 ORDER BY E'txt'",
+        "SELECT 7 ORDER BY $$txt$$",
+        "SELECT 7 ORDER BY 2147483648",
+        "SELECT 7 ORDER BY -2147483648",
+        "SELECT 7 GROUP BY TRUE",
+        "SELECT 7 GROUP BY (NULL)",
+        "SELECT 7 GROUP BY 'txt'",
+        "SELECT 7 GROUP BY E'txt'",
+        "SELECT 7 GROUP BY $$txt$$",
+        "SELECT 7 GROUP BY 2147483648",
+        "SELECT 7 GROUP BY -2147483648",
+    ] {
+        let err = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(err.kind(), mqlite::ErrorKind::Syntax, "{sql}");
+        assert_eq!(err.sqlstate(), Some("42601"), "{sql}");
+    }
+    for sql in [
+        "SELECT 7 ORDER BY 0",
+        "SELECT 7 ORDER BY -1",
+        "SELECT 7 ORDER BY -2147483647",
+        "SELECT 7 GROUP BY 0",
+        "SELECT 7 GROUP BY -1",
+    ] {
+        let err = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            mqlite::ErrorKind::InvalidColumnReference,
+            "{sql}"
+        );
+        assert_eq!(err.sqlstate(), Some("42P10"), "{sql}");
+    }
+    for sql in [
+        "SELECT 7 ORDER BY 1",
+        "SELECT 7 ORDER BY (1)",
+        "SELECT 7 GROUP BY 1",
+        "SELECT 7 ORDER BY TRUE::BOOLEAN",
+        "SELECT 7 GROUP BY NULL::INTEGER",
+        "SELECT 7 ORDER BY 'txt'::TEXT",
+        "SELECT 7 ORDER BY INTEGER '1'",
+    ] {
+        assert_eq!(
+            c.query_optional(sql, &[])?.unwrap().get(0),
+            Some(ValueRef::Integer(7)),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        c.query_optional("SELECT 7 ORDER BY $1", &[ValueRef::Boolean(true)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(7))
+    );
+    Ok(())
+}

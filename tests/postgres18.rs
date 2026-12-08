@@ -304,8 +304,21 @@ mod postgres18 {
             ("SELECT COUNT(*) FROM tasks GROUP BY 1", "42803"),
             ("SELECT 1 AS n ORDER BY -1", "42P10"),
             ("SELECT COUNT(*) FROM tasks GROUP BY -1", "42P10"),
+            ("SELECT 7 ORDER BY TRUE", "42601"),
+            ("SELECT 7 ORDER BY NULL", "42601"),
+            ("SELECT 7 ORDER BY 'txt'", "42601"),
+            ("SELECT 7 GROUP BY TRUE", "42601"),
+            ("SELECT 7 GROUP BY NULL", "42601"),
+            ("SELECT 7 GROUP BY 'txt'", "42601"),
         ] {
             assert_query_error(&reference, &mut conn, sql, state)?;
+        }
+        for sql in [
+            "SELECT 7 ORDER BY TRUE::BOOLEAN",
+            "SELECT 7 GROUP BY NULL::INTEGER",
+            "SELECT 7 ORDER BY 'txt'::TEXT",
+        ] {
+            compare(&reference, &mut conn, sql, true)?;
         }
         // A targeted conflict can skip a row that would also hit another
         // unique index. A conflict solely on a different index still fails.

@@ -76,7 +76,7 @@ Grouped queries retain the evaluated key and aggregate results. Expressions in t
 
 The [public EXPLAIN regression](../../tests/queries.rs) checks these descriptions and verifies that explaining an UPDATE does not mutate data.
 
-When an input column and a projection alias have the same name, GROUP BY resolves the input column first; ORDER BY resolves an unambiguous output name first. Positional references must address an actual output column, and aggregate expressions cannot be grouping keys. [SQL differential cases](../../tests/postgres18.rs)
+When an input column and a projection alias have the same name, GROUP BY resolves the input column first; ORDER BY resolves an unambiguous output name first. Positional references must address an actual output column, bare non-integer constants are rejected, and aggregate expressions cannot be grouping keys. [SQL differential cases](../../tests/postgres18.rs)
 
 ### Verify a LIMIT with four index entries
 

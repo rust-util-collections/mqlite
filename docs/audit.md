@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0169 — Bare non-integer constants are accepted as ORDER BY and GROUP BY items
-
-- **Severity:** Medium
-- **Location:** `src/plan/mod.rs:809–835,866–884,920–923`, `group_expression`, `projection_position` and `order_expression`.
-- **Trigger:** Run `SELECT 7 ORDER BY TRUE` or `SELECT 7 GROUP BY NULL`.
-- **Violated contract:** PostgreSQL distinguishes a bare constant in these positions from a typed expression. A bare non-integer constant is invalid.
-- **Observed consequence:** Both statements return `7`; a mistyped sort or grouping item is silently treated as constant.
-- **Evidence:** PostgreSQL 18.1 returned `42601` for both. `SELECT 7 ORDER BY TRUE::BOOLEAN` succeeded on both engines. The binder falls back to ordinary expression binding when `projection_position` does not recognize an integer.
-- **Suggested regression:** Compare bare Boolean, NULL and text constants in both clauses with PostgreSQL, alongside valid ordinal and explicit-cast controls.
-
 ### MQ-0170 — Valid multibyte PostgreSQL escape strings fail tokenization
 
 - **Severity:** Medium
