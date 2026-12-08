@@ -54,13 +54,19 @@ fn unsupported_postgres_modifiers_are_rejected_before_execution() -> mqlite::Res
         "CREATE TABLE bad_null (id INTEGER PRIMARY KEY, a INTEGER NULL NOT NULL)",
         "CREATE TABLE bad_uk_kw (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE KEY (a))",
         "CREATE TABLE bad_uk_idx (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE INDEX (a))",
+        "INSERT INTO t VALUES ROW(1, 1)",
     ] {
-        assert_eq!(
-            conn.execute(sql, &[]).unwrap_err().kind(),
-            mqlite::ErrorKind::Syntax,
-            "{sql}"
-        );
+        let err = conn.execute(sql, &[]).unwrap_err();
+        assert_eq!(err.kind(), mqlite::ErrorKind::Syntax, "{sql}");
+        assert_eq!(err.sqlstate(), Some("42601"), "{sql}");
     }
+    conn.execute("CREATE TABLE single (id INTEGER PRIMARY KEY)", &[])?;
+    let err = conn
+        .execute("INSERT INTO single VALUES ROW(11)", &[])
+        .unwrap_err();
+    assert_eq!(err.kind(), mqlite::ErrorKind::Syntax);
+    assert_eq!(err.sqlstate(), Some("42601"));
+    assert!(conn.query_optional("SELECT id FROM single", &[])?.is_none());
     assert_eq!(
         conn.query("SELECT missing.* FROM t", &[])
             .err()

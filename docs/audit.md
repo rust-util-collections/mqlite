@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0174 — INSERT accepts the unsupported `VALUES ROW(...)` form and writes the row
-
-- **Severity:** Medium
-- **Location:** `src/plan/mod.rs:1007–1014`, `bind_insert`.
-- **Trigger:** Execute `INSERT INTO t VALUES ROW(11)` on `t(id INT PRIMARY KEY)`.
-- **Violated contract:** The supported syntax is `VALUES (expression, ...)`; a foreign-dialect modifier must be rejected before mutation.
-- **Observed consequence:** mqlite reports one affected row and `SELECT * FROM t` returns `11`.
-- **Evidence:** PostgreSQL 18.1 returned `42601` and the table remained empty. `bind_insert` uses `values.rows` without checking the parser's `explicit_row` flag.
-- **Suggested regression:** Add this to the unsupported INSERT cases and assert that the table stays empty.
-
 ### MQ-0175 — A failed initramfs archive build can replace the last image and report success
 
 - **Severity:** Low

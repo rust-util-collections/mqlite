@@ -470,6 +470,12 @@ mod postgres18 {
             &mut conn,
             "CREATE TABLE unnamed_checks (id INTEGER PRIMARY KEY, CHECK(id > 0), CHECK(id < 10))",
         )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "INSERT INTO projects VALUES ROW(99, 'bad')",
+            "42601",
+        )?;
         Ok(())
     }
 

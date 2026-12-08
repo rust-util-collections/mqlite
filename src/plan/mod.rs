@@ -1019,6 +1019,12 @@ fn bind_insert(
     let ast::SetExpr::Values(values) = query.body.as_ref() else {
         return Err(Error::not_implemented("INSERT SELECT"));
     };
+    if values.explicit_row {
+        return Err(Error::new(
+            ErrorKind::Syntax,
+            "VALUES ROW syntax is not supported",
+        ));
+    }
     let mut rows = Vec::new();
     let empty = Scope::default();
     let mut binder = Binder::new(&empty, params);
