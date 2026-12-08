@@ -1,7 +1,10 @@
+import gzip
 import hashlib
 import io
 import json
+import os
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -423,3 +426,75 @@ class ArchiveAudit(unittest.TestCase):
             write_trial_archive(mismatched, rev_a, rev_b)
             with self.assertRaises(ValueError):
                 audit_trial_set.audit(mismatched)
+
+
+class InitrdBuild(unittest.TestCase):
+    def _prepare_fixture(self, workdir, cpio_script):
+        script = Path(__file__).resolve().parent / "build-initrd.sh"
+        shutil.copyfile(script, workdir / "build-initrd.sh")
+        (workdir / "kernel").write_bytes(b"kernel")
+        (workdir / "busybox").write_bytes(b"busybox")
+        (workdir / "init").write_bytes(b"#!/bin/sh\n")
+        (workdir / "probe").write_bytes(b"probe")
+        (workdir / "lib64").mkdir()
+        (workdir / "lib64/libc.so").write_bytes(b"libc")
+        (workdir / "guest.cpio.gz").write_bytes(gzip.compress(b"previous-archive"))
+        (workdir / "guest-assets.sha256").write_text("previous-hashes\n")
+
+        stub_bin = workdir / "bin"
+        stub_bin.mkdir()
+        cpio_path = stub_bin / "cpio"
+        cpio_path.write_text(cpio_script)
+        cpio_path.chmod(cpio_path.stat().st_mode | stat.S_IXUSR)
+
+        sha_path = stub_bin / "sha256sum"
+        sha_path.write_text(
+            "#!/bin/sh\n"
+            "for f in \"$@\"; do\n"
+            "  printf 'stubhash  %s\\n' \"$f\"\n"
+            "done\n"
+        )
+        sha_path.chmod(sha_path.stat().st_mode | stat.S_IXUSR)
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+        return env
+
+    def test_failed_cpio_preserves_previous_image_and_hashes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workdir = Path(temp)
+            env = self._prepare_fixture(workdir, "#!/bin/sh\nexit 1\n")
+            prev_image = (workdir / "guest.cpio.gz").read_bytes()
+            prev_hashes = (workdir / "guest-assets.sha256").read_text()
+
+            proc = subprocess.run(
+                ["sh", "build-initrd.sh"],
+                cwd=workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual((workdir / "guest.cpio.gz").read_bytes(), prev_image)
+            self.assertEqual((workdir / "guest-assets.sha256").read_text(), prev_hashes)
+            self.assertEqual(list(workdir.glob("*.tmp")), [])
+
+    def test_successful_cpio_replaces_image_and_hashes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workdir = Path(temp)
+            env = self._prepare_fixture(
+                workdir, "#!/bin/sh\nprintf 'fresh-cpio-archive'\n"
+            )
+            proc = subprocess.run(
+                ["sh", "build-initrd.sh"],
+                cwd=workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                gzip.decompress((workdir / "guest.cpio.gz").read_bytes()),
+                b"fresh-cpio-archive",
+            )
+            self.assertIn("guest.cpio.gz", (workdir / "guest-assets.sha256").read_text())
+            self.assertEqual(list(workdir.glob("*.tmp")), [])

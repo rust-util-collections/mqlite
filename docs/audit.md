@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0175 — A failed initramfs archive build can replace the last image and report success
-
-- **Severity:** Low
-- **Location:** `docs/research/m3-vm-recovery/build-initrd.sh:11–13`, archive generation and publication.
-- **Trigger:** `cpio` fails while `gzip` can still finish writing the compressed stream.
-- **Violated contract:** The recovery procedure needs a complete guest initramfs. A failed archive stage must not publish the output or its checksum as a successful build.
-- **Observed consequence:** The script replaces `guest.cpio.gz`, writes the asset hashes and exits zero even when no archive entries were emitted.
-- **Evidence:** Ran the script in a disposable fixture with a failing `cpio` and a previous image. It exited zero and the replacement decompressed to zero bytes. `sh` sees only `gzip`'s status for the pipeline.
-- **Suggested regression:** Fail the archive producer and check for a nonzero exit with the previous image and hashes intact.
-
 ### MQ-0176 — The standalone review guide omits the required registry edit
 
 - **Severity:** Low
