@@ -347,7 +347,7 @@ DROP TABLE [IF EXISTS] table_name [, table_name ...] [RESTRICT]
 
 - Dropping a table removes its rows and indexes.
 - A foreign key from a table outside the drop list prevents the drop. You can name a parent and its dependent tables together.
-- With `IF EXISTS`, missing names are skipped.
+- With `IF EXISTS`, absent names are skipped; naming an index still fails.
 
 ```sql
 DROP TABLE IF EXISTS task, project;

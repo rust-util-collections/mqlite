@@ -398,6 +398,31 @@ mod postgres18 {
             "22P02",
         )?;
         compare_targeted_upserts(&reference, &mut conn)?;
+        execute_both(
+            &reference,
+            &mut conn,
+            "CREATE TABLE drop_a (id INTEGER PRIMARY KEY)",
+        )?;
+        execute_both(
+            &reference,
+            &mut conn,
+            "CREATE TABLE drop_b (id INTEGER PRIMARY KEY)",
+        )?;
+        execute_both(&reference, &mut conn, "CREATE INDEX drop_ix ON drop_b (id)")?;
+        execute_both(&reference, &mut conn, "INSERT INTO drop_a VALUES (42)")?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "DROP TABLE IF EXISTS drop_a, drop_ix",
+            "42809",
+        )?;
+        assert_error(&reference, &mut conn, "DROP TABLE drop_ix", "42809")?;
+        compare(&reference, &mut conn, "SELECT id FROM drop_a", true)?;
+        execute_both(
+            &reference,
+            &mut conn,
+            "DROP TABLE IF EXISTS drop_a, absent_table",
+        )?;
         Ok(())
     }
 

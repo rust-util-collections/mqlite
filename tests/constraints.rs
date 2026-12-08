@@ -402,3 +402,38 @@ fn generated_constraint_and_index_names_disambiguate_in_shared_namespace() -> Re
     assert_eq!(db.check_integrity()?.tables, 6);
     Ok(())
 }
+
+#[test]
+fn drop_table_rejects_index_names_before_dropping_any_target() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE a (id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("CREATE TABLE b (id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("CREATE INDEX ix ON b (id)", &[])?;
+    c.execute("INSERT INTO a VALUES (42)", &[])?;
+
+    for sql in [
+        "DROP TABLE IF EXISTS a, ix",
+        "DROP TABLE ix",
+        "DROP TABLE IF EXISTS a, b_pkey",
+    ] {
+        let err = c.execute(sql, &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WrongObjectType, "{sql}");
+        assert_eq!(err.sqlstate(), Some("42809"), "{sql}");
+    }
+    assert_eq!(
+        c.query_optional("SELECT id FROM a", &[])?.unwrap().values(),
+        &[Value::Integer(42)]
+    );
+
+    // Control: genuinely absent names are still skipped with IF EXISTS.
+    c.execute("DROP TABLE IF EXISTS a, absent_table", &[])?;
+    assert_eq!(
+        c.query_optional("SELECT id FROM a", &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TableNotFound
+    );
+    Ok(())
+}

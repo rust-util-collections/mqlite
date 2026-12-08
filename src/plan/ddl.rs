@@ -531,6 +531,12 @@ pub(super) fn drop_tables(
         match catalog.table_optional(&name)? {
             Some(table) if !tables.iter().any(|t| t.id == table.id) => tables.push(table),
             Some(_) => {}
+            None if catalog.index_exists(&name)? => {
+                return Err(Error::new(
+                    ErrorKind::WrongObjectType,
+                    format!("{name:?} is not a table"),
+                ));
+            }
             None if if_exists => {}
             None => {
                 return Err(Error::new(

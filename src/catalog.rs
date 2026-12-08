@@ -545,11 +545,13 @@ impl<'txn> CatalogView<'txn> {
         Ok(tables)
     }
 
+    pub(crate) fn index_exists(&self, name: &str) -> Result<bool> {
+        self.txn
+            .exists(PhysicalTable::Catalog, &encode_name(INDEX_NAME, name))
+    }
+
     pub(crate) fn relation_exists(&self, name: &str) -> Result<bool> {
-        Ok(self.table_optional(name)?.is_some()
-            || self
-                .txn
-                .exists(PhysicalTable::Catalog, &encode_name(INDEX_NAME, name))?)
+        Ok(self.table_optional(name)?.is_some() || self.index_exists(name)?)
     }
 }
 

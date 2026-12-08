@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0164 — `DROP TABLE IF EXISTS` drops tables when another target is an index
-
-- **Severity:** High
-- **Location:** `src/plan/ddl.rs:529–541`, `drop_tables`.
-- **Trigger:** Create tables `a` and `b`, an index `ix` on `b`, and a row in `a`. Execute `DROP TABLE IF EXISTS a, ix`.
-- **Violated contract:** `IF EXISTS` skips absent names. An index exists in the shared relation namespace but is the wrong object type; the statement must fail before dropping any target.
-- **Observed consequence:** Autocommit reports success and removes `a` and its row.
-- **Evidence:** Reproduced through `Connection::execute`; the subsequent `SELECT * FROM a` failed with `TableNotFound`. PostgreSQL 18.1 returned `42809` and the same `SELECT` returned the original row. The binder checks only `table_optional` before skipping the name.
-- **Suggested regression:** Compare the mixed list on both engines, verify the row survives, and keep a control where the second name really is absent.
-
 ### MQ-0165 — Encoded lookup keys and range bounds bypass the statement limit
 
 - **Severity:** Medium
