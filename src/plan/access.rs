@@ -3,7 +3,9 @@
 use super::Order;
 use crate::catalog::{Index, Table};
 use crate::expr::{Binary, Expr, ExprKind, Is};
-use crate::storage::codec::{KeyBytes, prefix_successor, push_col_key_ref};
+use crate::storage::codec::{
+    KeyBytes, encoded_col_key_len, prefix_successor, prefix_successor_len, push_col_key_ref,
+};
 use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
 #[derive(Debug, Clone)]
@@ -47,6 +49,17 @@ pub(crate) enum KeyRange {
         lower: KeyBytes,
         upper: Option<KeyBytes>,
     },
+}
+
+fn key_budget(bytes: usize, limit: usize) -> Result<()> {
+    if bytes > limit {
+        Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "statement memory budget exceeded",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn key_source(expr: &Expr, offset: usize) -> bool {
@@ -387,6 +400,17 @@ impl Access {
         table: &Table,
         outer: &[Value],
         params: Params<'_>,
+        limit: usize,
+    ) -> Result<Option<KeyBytes>> {
+        self.point_key_with_budget(table, outer, params, |needed| key_budget(needed, limit))
+    }
+
+    pub(crate) fn point_key_with_budget(
+        &self,
+        table: &Table,
+        outer: &[Value],
+        params: Params<'_>,
+        mut reserve: impl FnMut(usize) -> Result<()>,
     ) -> Result<Option<KeyBytes>> {
         let (id, eq_len) = match &self.path {
             AccessPath::PrimaryPoint => (table.id, self.equality.len()),
@@ -398,26 +422,13 @@ impl Access {
                 ));
             }
         };
+        reserve(size_of::<u64>())?;
         let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
         for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
-            // The planner's key source is a literal, parameter or outer column.
-            // Keep the ordinary expression path as a safe fallback.
-            let temporary;
-            let value = match &eq.value.kind {
-                ExprKind::Literal(value) => ValueRef::from(value),
-                ExprKind::Parameter(index) => params.get(*index).copied().ok_or_else(|| {
-                    Error::new(ErrorKind::InvalidParameter, "parameter is missing")
-                })?,
-                ExprKind::Column(index) => {
-                    outer.get(*index).map(ValueRef::from).ok_or_else(|| {
-                        Error::new(ErrorKind::Corrupt, "column position is outside the row")
-                    })?
-                }
-                _ => {
-                    temporary = eq.value.eval(outer, params, &[])?;
-                    ValueRef::from(&temporary)
-                }
-            };
+            let borrowed = eq.value.eval_borrow(outer, params, &[])?;
+            let temp = borrowed.owned_size();
+            reserve(prefix.len().saturating_add(temp))?;
+            let value = borrowed.as_ref();
             let nullable = table.columns[*column].nullable;
             if value == ValueRef::Null && (!eq.allow_null || !nullable) {
                 return Ok(None);
@@ -427,6 +438,10 @@ impl Access {
                 Err(error) if error.kind() == ErrorKind::NumericOverflow => return Ok(None),
                 Err(error) => return Err(error),
             };
+            let next_len = prefix
+                .len()
+                .saturating_add(encoded_col_key_len(converted, nullable));
+            reserve(next_len.saturating_add(temp))?;
             push_col_key_ref(&mut prefix, converted, nullable);
         }
         Ok(Some(prefix))
@@ -437,13 +452,24 @@ impl Access {
         table: &Table,
         outer: &[Value],
         params: Params<'_>,
+        limit: usize,
+    ) -> Result<KeyRange> {
+        self.range_with_budget(table, outer, params, |needed| key_budget(needed, limit))
+    }
+
+    pub(crate) fn range_with_budget(
+        &self,
+        table: &Table,
+        outer: &[Value],
+        params: Params<'_>,
+        mut reserve: impl FnMut(usize) -> Result<()>,
     ) -> Result<KeyRange> {
         if matches!(
             self.path,
             AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
         ) {
             return Ok(self
-                .point_key(table, outer, params)?
+                .point_key_with_budget(table, outer, params, reserve)?
                 .map_or(KeyRange::Empty, KeyRange::Point));
         }
         let (id, eq_len) = match &self.path {
@@ -451,9 +477,12 @@ impl Access {
             AccessPath::IndexRange(index) => (index.id, self.equality.len()),
             _ => unreachable!("point access handled above"),
         };
+        reserve(size_of::<u64>())?;
         let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
         for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
             let borrowed = eq.value.eval_borrow(outer, params, &[])?;
+            let temp = borrowed.owned_size();
+            reserve(prefix.len().saturating_add(temp))?;
             let value = borrowed.as_ref();
             let nullable = table.columns[*column].nullable;
             if value == ValueRef::Null && (!eq.allow_null || !nullable) {
@@ -466,69 +495,121 @@ impl Access {
                 }
                 Err(error) => return Err(error),
             };
+            let next_len = prefix
+                .len()
+                .saturating_add(encoded_col_key_len(converted, nullable));
+            reserve(next_len.saturating_add(temp))?;
             push_col_key_ref(&mut prefix, converted, nullable);
         }
+        let Some(&next) = self
+            .columns
+            .get(eq_len)
+            .filter(|_| !self.intervals.is_empty())
+        else {
+            let upper_len = prefix_successor_len(&prefix);
+            reserve(prefix.len().saturating_add(upper_len))?;
+            let upper = prefix_successor(&prefix);
+            let lower = prefix;
+            return Ok(if upper.as_ref().is_some_and(|upper| lower >= *upper) {
+                KeyRange::Empty
+            } else {
+                KeyRange::Range { lower, upper }
+            });
+        };
+        let next_nullable = table.columns[next].nullable;
+        let init_upper_len = if next_nullable {
+            prefix.len().saturating_add(1)
+        } else {
+            prefix_successor_len(&prefix)
+        };
+        reserve(
+            prefix
+                .len()
+                .saturating_mul(2)
+                .saturating_add(init_upper_len),
+        )?;
         let mut lower = prefix.clone();
-        let mut upper = prefix_successor(&prefix);
-        if let Some(next) = self.columns.get(eq_len) {
-            let next_nullable = table.columns[*next].nullable;
-            if !self.intervals.is_empty() && next_nullable {
-                // Non-NULL nullable values begin with `0x00`, while `NULL` begins
-                // with `0x01`. Every comparison interval excludes `NULL`, so cap
-                // `upper` before the trailing `0x01` NULL run.
-                let mut null_fence = prefix.clone();
-                null_fence.push(1);
-                if upper.as_ref().is_none_or(|old| null_fence < *old) {
-                    upper = Some(null_fence);
-                }
+        let mut upper = if next_nullable {
+            // Non-NULL nullable values begin with `0x00`, while `NULL` begins
+            // with `0x01`. Every comparison interval excludes `NULL`, so cap
+            // `upper` before the trailing `0x01` NULL run.
+            let mut null_fence = KeyBytes::with_capacity(prefix.len() + 1);
+            null_fence.extend_from_slice(&prefix);
+            null_fence.push(1);
+            Some(null_fence)
+        } else {
+            prefix_successor(&prefix)
+        };
+        for interval in &self.intervals {
+            let live_base = prefix
+                .len()
+                .saturating_add(lower.len())
+                .saturating_add(upper.as_ref().map_or(0, |u| u.len()));
+            let borrowed = interval.value.eval_borrow(outer, params, &[])?;
+            let temp = borrowed.owned_size();
+            reserve(live_base.saturating_add(temp))?;
+            let value = borrowed.as_ref();
+            if value == ValueRef::Null {
+                return Ok(KeyRange::Empty);
             }
-            for interval in &self.intervals {
-                let borrowed = interval.value.eval_borrow(outer, params, &[])?;
-                let value = borrowed.as_ref();
-                if value == ValueRef::Null {
-                    return Ok(KeyRange::Empty);
+            let converted = match value.assign(table.types[next]) {
+                Ok(value) => value,
+                // A wider integer bound may lie outside this column's domain.
+                // Scan the equality prefix and allow the residual comparison to decide.
+                Err(error) if error.kind() == ErrorKind::NumericOverflow => continue,
+                Err(error) => return Err(error),
+            };
+            let bound_len = prefix
+                .len()
+                .saturating_add(encoded_col_key_len(converted, next_nullable));
+            reserve(live_base.saturating_add(temp).saturating_add(bound_len))?;
+            let mut bound = KeyBytes::with_capacity(bound_len);
+            bound.extend_from_slice(&prefix);
+            push_col_key_ref(&mut bound, converted, next_nullable);
+            drop(borrowed);
+            match interval.op {
+                Binary::Ge => {
+                    if bound > lower {
+                        lower = bound;
+                    }
                 }
-                let converted = match value.assign(table.types[*next]) {
-                    Ok(value) => value,
-                    // A wider integer bound may lie outside this column's domain.
-                    // Scan the equality prefix and allow the residual comparison to decide.
-                    Err(error) if error.kind() == ErrorKind::NumericOverflow => continue,
-                    Err(error) => return Err(error),
-                };
-                let mut bound = prefix.clone();
-                push_col_key_ref(&mut bound, converted, next_nullable);
-                match interval.op {
-                    Binary::Ge => {
-                        if bound > lower {
-                            lower = bound;
-                        }
+                Binary::Gt => {
+                    let succ_len = prefix_successor_len(&bound);
+                    reserve(
+                        live_base
+                            .saturating_add(bound.len())
+                            .saturating_add(succ_len),
+                    )?;
+                    let Some(successor) = prefix_successor(&bound) else {
+                        return Ok(KeyRange::Empty);
+                    };
+                    if successor > lower {
+                        lower = successor;
                     }
-                    Binary::Gt => {
-                        let Some(successor) = prefix_successor(&bound) else {
-                            return Ok(KeyRange::Empty);
-                        };
-                        if successor > lower {
-                            lower = successor;
-                        }
+                }
+                Binary::Lt => {
+                    if upper.as_ref().is_none_or(|old| bound < *old) {
+                        upper = Some(bound);
                     }
-                    Binary::Lt | Binary::Le => {
-                        let new = if interval.op == Binary::Lt {
-                            Some(bound)
-                        } else {
-                            prefix_successor(&bound)
-                        };
-                        if let Some(new) = new
-                            && upper.as_ref().is_none_or(|old| new < *old)
-                        {
-                            upper = Some(new);
-                        }
+                }
+                Binary::Le => {
+                    let succ_len = prefix_successor_len(&bound);
+                    reserve(
+                        live_base
+                            .saturating_add(bound.len())
+                            .saturating_add(succ_len),
+                    )?;
+                    if let Some(new) = prefix_successor(&bound)
+                        && upper.as_ref().is_none_or(|old| new < *old)
+                    {
+                        upper = Some(new);
                     }
-                    _ => {
-                        return Err(Error::new(
-                            ErrorKind::InvalidState,
-                            "invalid range operator",
-                        ));
-                    }
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidState,
+                        "invalid range operator",
+                    ));
                 }
             }
         }

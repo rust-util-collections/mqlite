@@ -467,7 +467,15 @@ pub(super) fn single_point(
     let ctx = query.source(0);
     let table = ctx.table;
     let access = ctx.access;
-    let mut scan = SourceScan::new(txn, table, access, &[], params, stats)?;
+    let mut scan = SourceScan::new(
+        txn,
+        table,
+        access,
+        &[],
+        params,
+        txn.statement_limit(),
+        stats,
+    )?;
     let mut row = Vec::new();
     if !scan.next_into(&ctx, txn.statement_limit(), stats, &mut row)? {
         return Ok(None);
@@ -698,6 +706,7 @@ impl InputRows {
                     access,
                     &[],
                     params,
+                    txn.statement_limit().saturating_sub(retained),
                     stats,
                 )?)
             };
@@ -770,29 +779,30 @@ impl InputRows {
             let mut matched = false;
             match &mut head[depth] {
                 JoinLevel::Scan(slot) => {
+                    let mut release_deeper = || {
+                        release_hash_tables(deeper);
+                        expanded_budget
+                    };
+                    let mut decode_budget = if deeper_hash > 0 {
+                        DecodeBudget::expandable(current_budget, &mut release_deeper)
+                    } else {
+                        DecodeBudget::fixed(current_budget)
+                    };
                     let scan = if let Some(scan) = slot {
                         scan
                     } else {
-                        slot.insert(SourceScan::new(
+                        slot.insert(SourceScan::new_with_budget(
                             txn,
                             &source.table,
                             access,
                             &self.row,
                             params,
+                            &mut decode_budget,
                             stats,
                         )?)
                     };
-                    let has_row = if deeper_hash > 0 {
-                        let mut release_deeper = || {
-                            release_hash_tables(deeper);
-                            expanded_budget
-                        };
-                        let mut decode_budget =
-                            DecodeBudget::expandable(current_budget, &mut release_deeper);
-                        scan.next_into_budget(&ctx, &mut decode_budget, stats, &mut self.scratch)?
-                    } else {
-                        scan.next_into(&ctx, current_budget, stats, &mut self.scratch)?
-                    };
+                    let has_row =
+                        scan.next_into_budget(&ctx, &mut decode_budget, stats, &mut self.scratch)?;
                     if has_row {
                         self.row.append(&mut self.scratch);
                         matched = true;
@@ -832,8 +842,15 @@ impl InputRows {
                         if level_cap == 0 {
                             *fallback = true;
                         } else {
-                            let mut build_scan =
-                                SourceScan::new(txn, &source.table, access, &[], params, stats)?;
+                            let mut build_scan = SourceScan::new(
+                                txn,
+                                &source.table,
+                                access,
+                                &[],
+                                params,
+                                scan_budget,
+                                stats,
+                            )?;
                             let mut map: HashMap<JoinKey, Vec<Vec<Value>>, FastBuildHasher> =
                                 HashMap::default();
                             let mut used = 0usize;
@@ -927,34 +944,34 @@ impl InputRows {
                         }
                     }
                     if *fallback {
+                        let mut release_deeper = || {
+                            release_hash_tables(deeper);
+                            expanded_budget
+                        };
+                        let mut decode_budget = if deeper_hash > 0 {
+                            DecodeBudget::expandable(current_budget, &mut release_deeper)
+                        } else {
+                            DecodeBudget::fixed(current_budget)
+                        };
                         let scan = if let Some(scan) = fallback_scan {
                             scan
                         } else {
-                            fallback_scan.insert(SourceScan::new(
+                            fallback_scan.insert(SourceScan::new_with_budget(
                                 txn,
                                 &source.table,
                                 access,
                                 &self.row,
                                 params,
+                                &mut decode_budget,
                                 stats,
                             )?)
                         };
-                        let has_row = if deeper_hash > 0 {
-                            let mut release_deeper = || {
-                                release_hash_tables(deeper);
-                                expanded_budget
-                            };
-                            let mut decode_budget =
-                                DecodeBudget::expandable(current_budget, &mut release_deeper);
-                            scan.next_into_budget(
-                                &ctx,
-                                &mut decode_budget,
-                                stats,
-                                &mut self.scratch,
-                            )?
-                        } else {
-                            scan.next_into(&ctx, current_budget, stats, &mut self.scratch)?
-                        };
+                        let has_row = scan.next_into_budget(
+                            &ctx,
+                            &mut decode_budget,
+                            stats,
+                            &mut self.scratch,
+                        )?;
                         if has_row {
                             self.row.append(&mut self.scratch);
                             matched = true;

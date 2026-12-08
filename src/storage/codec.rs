@@ -38,6 +38,13 @@ pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<KeyBytes> {
     Some(upper)
 }
 
+pub(crate) fn prefix_successor_len(prefix: &[u8]) -> usize {
+    prefix
+        .iter()
+        .rposition(|&byte| byte != 0xff)
+        .map_or(0, |last| last + 1)
+}
+
 #[cfg(test)]
 pub(crate) fn push_key(out: &mut impl KeySink, value: &Value) {
     push_key_ref(out, value.into());
@@ -77,6 +84,30 @@ pub(crate) fn push_col_key_ref(out: &mut impl KeySink, value: ValueRef<'_>, null
     } else {
         push_non_null_key_ref(out, value);
     }
+}
+
+pub(crate) fn encoded_col_key_len(value: ValueRef<'_>, nullable: bool) -> usize {
+    use ValueRef::*;
+    if value == Null {
+        debug_assert!(nullable);
+        return 1;
+    }
+    let body = match value {
+        Boolean(_) => 1,
+        Integer(_) => 4,
+        BigInt(_) => 8,
+        Text(value) => escaped_len(value.as_bytes()),
+        Bytea(value) => escaped_len(value),
+        Null => unreachable!("null handled above"),
+    };
+    usize::from(nullable).saturating_add(body)
+}
+
+fn escaped_len(bytes: &[u8]) -> usize {
+    bytes
+        .len()
+        .saturating_add(bytes.iter().filter(|&&b| b == 0).count())
+        .saturating_add(2)
 }
 
 fn escaped(out: &mut impl KeySink, bytes: &[u8]) {

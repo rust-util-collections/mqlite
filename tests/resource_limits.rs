@@ -2320,3 +2320,67 @@ fn hash_join_releases_skipped_null_key_candidate_before_next_pull() -> Result<()
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn encoded_lookup_keys_and_range_bounds_enforce_statement_memory_limit() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 1024;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(k TEXT PRIMARY KEY, u TEXT UNIQUE, g TEXT)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX idx_g ON t(g)", &[])?;
+
+    let big = "k".repeat(4096);
+    let fit = "k".repeat(200);
+
+    // Oversized equality and range literals must fail even on an empty table.
+    let eq_sql = format!("SELECT k FROM t WHERE k = '{big}'");
+    let uq_sql = format!("SELECT k FROM t WHERE u = '{big}'");
+    let gt_sql = format!("SELECT k FROM t WHERE k > '{big}'");
+    let le_sql = format!("SELECT k FROM t WHERE g <= '{big}'");
+    for (sql, context) in [
+        (eq_sql.as_str(), "primary point literal"),
+        (uq_sql.as_str(), "unique point literal"),
+        (gt_sql.as_str(), "primary range literal"),
+        (le_sql.as_str(), "secondary range literal"),
+    ] {
+        expect_resource_limit(&mut c, sql, context)?;
+    }
+    let err = c.query_optional(eq_sql.as_str(), &[]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(err.sqlstate(), Some("54000"));
+    let err = c
+        .query_optional("SELECT k FROM t WHERE k = $1", &[ValueRef::Text(&big)])
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(err.sqlstate(), Some("54000"));
+    for sql in [
+        format!("UPDATE t SET g = 'x' WHERE k = '{big}'"),
+        format!("DELETE FROM t WHERE k > '{big}'"),
+    ] {
+        let err = c.execute(sql.as_str(), &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResourceLimit, "{sql}");
+        assert_eq!(err.sqlstate(), Some("54000"), "{sql}");
+    }
+
+    // Fitting-key controls succeed on the empty table.
+    let fit_eq = format!("SELECT k FROM t WHERE k = '{fit}'");
+    let fit_gt = format!("SELECT k FROM t WHERE k > '{fit}'");
+    assert!(c.query_optional(fit_eq.as_str(), &[])?.is_none());
+    {
+        let mut rows = c.query(fit_gt.as_str(), &[])?;
+        assert!(rows.next_row()?.is_none());
+    }
+    assert_eq!(
+        c.execute(format!("DELETE FROM t WHERE k = '{fit}'").as_str(), &[])?,
+        0
+    );
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+    Ok(())
+}

@@ -889,7 +889,7 @@ fn modify_rows(
             .iter()
             .all(|pk_col| assignments.iter().all(|(col, _)| col != pk_col))
     {
-        let Some(key) = access.point_key(table, &[], params)? else {
+        let Some(key) = access.point_key(table, &[], params, txn.statement_limit())? else {
             return Ok(());
         };
         if can_raw_patch_point(table, statement, access, assignments) {
@@ -926,7 +926,15 @@ fn modify_rows(
         }
         return modify_primary_point(txn, statement, assignments, &key, row, params, result);
     }
-    let mut scan = SourceScan::new(txn, table, access, &[], params, &mut result.stats)?;
+    let mut scan = SourceScan::new(
+        txn,
+        table,
+        access,
+        &[],
+        params,
+        txn.statement_limit(),
+        &mut result.stats,
+    )?;
     let limit = txn.statement_limit();
     let mask = ColumnMask::all();
     let ctx = SourceContext {

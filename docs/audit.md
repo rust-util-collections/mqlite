@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0165 — Encoded lookup keys and range bounds bypass the statement limit
-
-- **Severity:** Medium
-- **Location:** `src/plan/access.rs:385–432,435–539`, `Access::point_key` and `Access::range`.
-- **Trigger:** With a 1,024-byte statement limit and an empty `t(k TEXT PRIMARY KEY)`, query `SELECT k FROM t WHERE k = …` or `WHERE k > …` using a 4,096-byte text literal.
-- **Violated contract:** An encoded search key is owned statement working data even when the lookup misses.
-- **Observed consequence:** Both queries return zero rows successfully despite constructing a key larger than the entire limit. Range construction also copies the key into bounds.
-- **Evidence:** Reproduced both predicates through `Connection::query`. Encoding appends to `KeyBytes` without a budget; checks on returned entries never run on a miss.
-- **Suggested regression:** Exercise oversized equality and range bounds on an empty table, including `query_optional` for the point lookup. Assert `ResourceLimit` and keep a fitting-key control.
-
 ### MQ-0166 — Single-point SELECT discards an owned sort value without charging it
 
 - **Severity:** Medium

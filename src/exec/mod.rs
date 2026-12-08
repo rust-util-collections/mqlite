@@ -251,7 +251,7 @@ pub(crate) fn try_query_optional(
             return Ok((None, StatementStats::default()));
         }
         let table = &statement.sources[0].table;
-        let Some(key) = access[0].point_key(table, &[], params)? else {
+        let Some(key) = access[0].point_key(table, &[], params, txn.statement_limit())? else {
             return Ok((None, StatementStats::default()));
         };
         let stats = StatementStats {
@@ -297,7 +297,7 @@ fn encoded_point(
     let (offset, limit) = limits;
     let mut stats = StatementStats::default();
     let bytes = if limit != Some(0)
-        && let Some(key) = access.point_key(table, &[], params)?
+        && let Some(key) = access.point_key(table, &[], params, txn.statement_limit())?
     {
         stats.row_gets = 1;
         txn.native()?

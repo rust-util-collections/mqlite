@@ -520,9 +520,32 @@ impl SourceScan {
         access: &Access,
         outer: &[Value],
         params: Params<'_>,
+        limit: usize,
         stats: &mut StatementStats,
     ) -> Result<Self> {
-        let state = match access.range(table, outer, params)? {
+        Self::new_with_budget(
+            txn,
+            table,
+            access,
+            outer,
+            params,
+            &mut DecodeBudget::fixed(limit),
+            stats,
+        )
+    }
+
+    pub(super) fn new_with_budget(
+        txn: &TxnView,
+        table: &Table,
+        access: &Access,
+        outer: &[Value],
+        params: Params<'_>,
+        budget: &mut DecodeBudget<'_>,
+        stats: &mut StatementStats,
+    ) -> Result<Self> {
+        let state = match access
+            .range_with_budget(table, outer, params, |needed| budget.reserve(needed))?
+        {
             KeyRange::Empty => State::Empty,
             KeyRange::Point(key) => State::Point(key),
             KeyRange::Range { lower, upper } => {
@@ -986,7 +1009,7 @@ pub(super) fn visit_range(
     let params = ctx.params;
     let limit = txn.statement_limit();
     let scan_budget = limit.saturating_sub(retained);
-    let range = access.range(table, &[], params)?;
+    let range = access.range(table, &[], params, scan_budget)?;
     let KeyRange::Range { lower, upper } = range else {
         if matches!(range, KeyRange::Empty) {
             return Ok(());

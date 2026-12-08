@@ -483,6 +483,14 @@ impl EvalBorrow<'_> {
             Self::Owned(v) => ValueRef::from(v),
         }
     }
+
+    #[inline]
+    pub(crate) fn owned_size(&self) -> usize {
+        match self {
+            Self::Ref(_) => 0,
+            Self::Owned(v) => v.owned_size(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
