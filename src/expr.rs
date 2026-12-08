@@ -618,6 +618,10 @@ fn parse_pg_int(input: &str) -> std::result::Result<i64, IntCastError> {
     Ok(acc)
 }
 
+fn is_pg_ascii_whitespace(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\x0b'
+}
+
 fn cast(value: Value, ty: SqlType) -> Result<Value> {
     use Value::*;
     let invalid = || {
@@ -632,19 +636,19 @@ fn cast(value: Value, ty: SqlType) -> Result<Value> {
     };
     match (value, ty) {
         (Text(value), SqlType::Integer) => {
-            let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
+            let trimmed = value.trim_matches(is_pg_ascii_whitespace);
             parse_pg_int(trimmed)
                 .and_then(|v| i32::try_from(v).map_err(|_| IntCastError::Overflow))
                 .map(Integer)
                 .map_err(integer_error)
         }
         (Text(value), SqlType::BigInt) => {
-            let trimmed = value.trim_matches(|c: char| c.is_ascii_whitespace());
+            let trimmed = value.trim_matches(is_pg_ascii_whitespace);
             parse_pg_int(trimmed).map(BigInt).map_err(integer_error)
         }
         (Text(value), SqlType::Boolean) => {
             let value = value
-                .trim_matches(|c: char| c.is_ascii_whitespace())
+                .trim_matches(is_pg_ascii_whitespace)
                 .to_ascii_lowercase();
             let affirmative = value == "1"
                 || (!value.is_empty()

@@ -1323,3 +1323,52 @@ fn integer_text_casts_accept_postgres_radix_prefixes_and_underscores() -> mqlite
     }
     Ok(())
 }
+
+#[test]
+fn integer_and_boolean_casts_trim_vertical_tabs_but_not_non_ascii_spaces() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("vtab_casts"), Default::default())?;
+    let mut c = db.connect()?;
+    for (sql, expected) in [
+        (r"SELECT E'12\x0b'::INTEGER", ValueRef::Integer(12)),
+        (r"SELECT E'\x0b12\x0b'::INTEGER", ValueRef::Integer(12)),
+        (r"SELECT E'\x0b1_000\x0b'::BIGINT", ValueRef::BigInt(1000)),
+        (r"SELECT E'TRUE\x0b'::BOOLEAN", ValueRef::Boolean(true)),
+        (
+            r"SELECT E'\x0bfalse\x0b'::BOOLEAN",
+            ValueRef::Boolean(false),
+        ),
+    ] {
+        assert_eq!(
+            c.query_optional(sql, &[])?.unwrap().get(0),
+            Some(expected),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        c.query_optional("SELECT $1::INTEGER", &[ValueRef::Text("\x0b42\x0b")])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(42))
+    );
+    assert_eq!(
+        c.query_optional("SELECT $1::BOOLEAN", &[ValueRef::Text("\x0bTRUE\x0b")])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Boolean(true))
+    );
+    for sql in [
+        "SELECT '\u{00a0}12'::INTEGER",
+        "SELECT '\u{2003}12'::BIGINT",
+        "SELECT '\u{00a0}TRUE'::BOOLEAN",
+    ] {
+        let err = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            mqlite::ErrorKind::InvalidTextRepresentation,
+            "{sql}"
+        );
+        assert_eq!(err.sqlstate(), Some("22P02"), "{sql}");
+    }
+    Ok(())
+}

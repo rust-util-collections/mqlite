@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0172 — A vertical tab is not trimmed from integer or Boolean cast input
-
-- **Severity:** Medium
-- **Location:** `src/expr.rs:564–577`, whitespace trimming in `cast`.
-- **Trigger:** Cast `12` followed by a literal vertical tab to `INTEGER`, or `TRUE` followed by the same character to `BOOLEAN`.
-- **Violated contract:** PostgreSQL accepts this ASCII whitespace around the input to these conversions.
-- **Observed consequence:** Both casts return `InvalidTextRepresentation`.
-- **Evidence:** Reproduced through the public API; PostgreSQL 18.1 returned `12` and `TRUE`. Rust's `char::is_ascii_whitespace` excludes vertical tab.
-- **Suggested regression:** Compare leading and trailing vertical tabs on both engines while retaining rejection of non-ASCII spacing characters.
-
 ### MQ-0173 — The recovery archive audit can verify receipts from a different revision
 
 - **Severity:** Medium
