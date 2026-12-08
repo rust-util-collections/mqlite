@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0166 — Single-point SELECT discards an owned sort value without charging it
-
-- **Severity:** Medium
-- **Location:** `src/exec/query.rs:475–482`, `single_point`.
-- **Trigger:** With one row and a 1,024-byte limit, select `id` by primary-key equality and order by a 4,096-byte text literal cast to `TEXT`.
-- **Violated contract:** An owned sort value must fit beside the decoded input while both are live.
-- **Observed consequence:** The point query returns the row even though the sort value alone exceeds the cap.
-- **Evidence:** Reproduced through `Connection::query`. Changing `id=1` to `id>0` returned `ResourceLimit`. The point path evaluates the expression and drops its result without checking its size.
-- **Suggested regression:** Exercise both plans in `tests/resource_limits.rs`; require the small cap to hold while preserving evaluation errors from the sort expression.
-
 ### MQ-0167 — Moving point-projected columns leaves two live slot arrays charged as one
 
 - **Severity:** Medium

@@ -486,7 +486,11 @@ pub(super) fn single_point(
         return Ok(None);
     }
     for term in &select.order {
-        let _ = term.expr.eval(&row, params, &[])?;
+        let value = term.expr.eval(&row, params, &[])?;
+        budget(
+            row_bytes.saturating_add(value.owned_size()),
+            txn.statement_limit(),
+        )?;
     }
     if offset != 0 {
         eval_discarded(

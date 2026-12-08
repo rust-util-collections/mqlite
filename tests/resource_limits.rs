@@ -2384,3 +2384,44 @@ fn encoded_lookup_keys_and_range_bounds_enforce_statement_memory_limit() -> Resu
     db.close()?;
     Ok(())
 }
+
+#[test]
+fn single_point_charges_evaluated_sort_values_against_statement_limit() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 1024;
+    let db = Database::create_new(&dir.path().join("db"), options)?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("INSERT INTO t VALUES (1)", &[])?;
+
+    let big = "s".repeat(4096);
+    let point_sql = format!("SELECT id FROM t WHERE id = 1 ORDER BY '{big}'::TEXT");
+    let range_sql = format!("SELECT id FROM t WHERE id > 0 ORDER BY '{big}'::TEXT");
+    expect_resource_limit(
+        &mut c,
+        point_sql.as_str(),
+        "single-point oversized sort key",
+    )?;
+    expect_resource_limit(&mut c, range_sql.as_str(), "range oversized sort key")?;
+    let err = c.query_optional(point_sql.as_str(), &[]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(err.sqlstate(), Some("54000"));
+
+    // Fitting sort expression succeeds and evaluation errors remain observable.
+    assert_eq!(
+        c.query_optional("SELECT id FROM t WHERE id = 1 ORDER BY 'ok'::TEXT", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    let err = c
+        .query_optional("SELECT id FROM t WHERE id = 1 ORDER BY 1 / (id - 1)", &[])
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::DivisionByZero);
+    assert_eq!(err.sqlstate(), Some("22012"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
