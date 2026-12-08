@@ -9,7 +9,7 @@ Invoke skills from the checkout. The user's request determines which edits, comm
 | Invocation | Result |
 |---|---|
 | [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) | Reconcile repository documentation and skill instructions with their sources. Optional paths narrow the pass. |
-| [`$x-review staged`](.agents/skills/x-review/SKILL.md) | Inspect the index snapshot and report confirmed findings in the response. |
+| [`$x-review staged`](.agents/skills/x-review/SKILL.md) | Inspect the index snapshot, update [`docs/audit.md`](docs/audit.md) without committing, and report confirmed findings in the response. |
 | [`$x-fix`](.agents/skills/x-fix/SKILL.md) | Verify open audit entries and commit repairs locally. An optional finding ID selects one entry. |
 | [`$x-commit src/session.rs tests/transactions.rs`](.agents/skills/x-commit/SKILL.md) | Validate and commit the intended changes under the selected paths. |
 | [`$x-overhaul all`](.agents/skills/x-overhaul/SKILL.md) | Reconcile documentation, review the repository, commit verified repairs and tag any patch release due locally. |
