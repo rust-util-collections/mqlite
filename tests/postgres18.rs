@@ -423,6 +423,23 @@ mod postgres18 {
             &mut conn,
             "DROP TABLE IF EXISTS drop_a, absent_table",
         )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "CREATE TABLE dup_check (id INTEGER PRIMARY KEY, CONSTRAINT ck CHECK(id > 0), CONSTRAINT ck CHECK(id < 2))",
+            "42710",
+        )?;
+        assert_error(
+            &reference,
+            &mut conn,
+            "CREATE TABLE dup_cross (id INTEGER CONSTRAINT ck PRIMARY KEY, CONSTRAINT ck CHECK(id > 0))",
+            "42710",
+        )?;
+        execute_both(
+            &reference,
+            &mut conn,
+            "CREATE TABLE unnamed_checks (id INTEGER PRIMARY KEY, CHECK(id > 0), CHECK(id < 10))",
+        )?;
         Ok(())
     }
 

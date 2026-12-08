@@ -110,7 +110,7 @@ column_definition = column_name type [column_option ...]
 | `NULL`, `NOT NULL` | Column options controlling whether a column accepts NULL. |
 | `DEFAULT expression` | An omitted insert column receives its default, or NULL if it has none. The expression can use literals, casts and arithmetic and must be assignable to the column. It is evaluated independently of other columns and parameters. Supplying NULL explicitly supplies that value. |
 | `PRIMARY KEY`, `UNIQUE` | Apply to a column, or use `PRIMARY KEY (a, b)` or `UNIQUE (a, b)` at table level. For ordinary unique keys, rows can repeat a key containing NULL. Use `CONSTRAINT name PRIMARY KEY ...` or `CONSTRAINT name UNIQUE ...` to name the key. |
-| `CHECK (predicate)` | A column or table constraint evaluated against the row. False rejects the row. True and unknown pass. |
+| `CHECK (predicate)` | A column or table constraint evaluated against the row. False rejects the row. True and unknown pass. Explicit `CONSTRAINT name` names on a table must be distinct. |
 | `REFERENCES parent [(columns)]` | Column-level foreign key. The table form is `FOREIGN KEY (columns) REFERENCES parent [(columns)]`. Create the parent first. Reference its entire primary key with matching column types. Omitting the parent column list selects its primary key in declared order. |
 
 - Foreign keys use `MATCH SIMPLE`. A NULL in any child-key column skips the parent lookup; otherwise a matching parent row must exist.

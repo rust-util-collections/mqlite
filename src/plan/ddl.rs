@@ -60,6 +60,18 @@ pub(super) fn create_table(
     let mut unique = Vec::new();
     let mut checks = Vec::new();
     let mut foreign = Vec::new();
+    let mut constraint_names = std::collections::HashSet::new();
+    let mut record_constraint = |explicit: Option<&String>| -> Result<()> {
+        if let Some(cname) = explicit
+            && !constraint_names.insert(cname.clone())
+        {
+            return Err(Error::new(
+                ErrorKind::DuplicateObject,
+                format!("constraint {cname:?} for table {name:?} already exists"),
+            ));
+        }
+        Ok(())
+    };
     let mut explicit_null = vec![false; columns.len()];
     let mut explicit_not_null = vec![false; columns.len()];
     for (i, definition) in create.columns.iter().enumerate() {
@@ -88,6 +100,7 @@ pub(super) fn create_table(
                             ),
                         ));
                     }
+                    record_constraint(constraint_name.as_ref())?;
                     explicit_not_null[i] = true;
                     columns[i].nullable = false;
                 }
@@ -104,23 +117,40 @@ pub(super) fn create_table(
                 }
                 ast::ColumnOption::PrimaryKey(pk) => {
                     check_primary(pk)?;
+                    let explicit =
+                        constraint_name.or_else(|| pk.name.as_ref().map(sql::identifier));
                     set_primary(
                         &mut primary,
                         KeySpec {
-                            name: constraint_name.or_else(|| pk.name.as_ref().map(sql::identifier)),
+                            name: explicit.clone(),
                             columns: vec![i],
                         },
                     )?;
+                    record_constraint(explicit.as_ref())?;
                 }
                 ast::ColumnOption::Unique(uk) => {
                     check_unique(uk)?;
+                    let explicit =
+                        constraint_name.or_else(|| uk.name.as_ref().map(sql::identifier));
+                    record_constraint(explicit.as_ref())?;
                     unique.push(KeySpec {
-                        name: constraint_name.or_else(|| uk.name.as_ref().map(sql::identifier)),
+                        name: explicit,
                         columns: vec![i],
                     });
                 }
-                ast::ColumnOption::Check(check) => checks.push(checked_expr(check)?),
-                ast::ColumnOption::ForeignKey(fk) => foreign.push((vec![i], fk)),
+                ast::ColumnOption::Check(check) => {
+                    let expr = checked_expr(check)?;
+                    let explicit =
+                        constraint_name.or_else(|| check.name.as_ref().map(sql::identifier));
+                    record_constraint(explicit.as_ref())?;
+                    checks.push(expr);
+                }
+                ast::ColumnOption::ForeignKey(fk) => {
+                    let explicit =
+                        constraint_name.or_else(|| fk.name.as_ref().map(sql::identifier));
+                    record_constraint(explicit.as_ref())?;
+                    foreign.push((vec![i], fk));
+                }
                 _ => return Err(Error::not_implemented("column constraint")),
             }
         }
@@ -129,22 +159,31 @@ pub(super) fn create_table(
         match constraint {
             ast::TableConstraint::PrimaryKey(pk) => {
                 check_primary(pk)?;
+                let explicit = pk.name.as_ref().map(sql::identifier);
                 set_primary(
                     &mut primary,
                     KeySpec {
-                        name: pk.name.as_ref().map(sql::identifier),
+                        name: explicit.clone(),
                         columns: index_columns(&pk.columns, &columns)?,
                     },
                 )?;
+                record_constraint(explicit.as_ref())?;
             }
             ast::TableConstraint::Unique(uk) => {
                 check_unique(uk)?;
+                let explicit = uk.name.as_ref().map(sql::identifier);
+                record_constraint(explicit.as_ref())?;
                 unique.push(KeySpec {
-                    name: uk.name.as_ref().map(sql::identifier),
+                    name: explicit,
                     columns: index_columns(&uk.columns, &columns)?,
                 });
             }
-            ast::TableConstraint::Check(check) => checks.push(checked_expr(check)?),
+            ast::TableConstraint::Check(check) => {
+                let expr = checked_expr(check)?;
+                let explicit = check.name.as_ref().map(sql::identifier);
+                record_constraint(explicit.as_ref())?;
+                checks.push(expr);
+            }
             ast::TableConstraint::ForeignKey(fk) => {
                 let list = fk
                     .columns
@@ -152,6 +191,8 @@ pub(super) fn create_table(
                     .map(|name| column(&columns, &sql::identifier(name)))
                     .collect::<Result<Vec<_>>>()?;
                 reject_duplicate_columns(&list)?;
+                let explicit = fk.name.as_ref().map(sql::identifier);
+                record_constraint(explicit.as_ref())?;
                 foreign.push((list, fk));
             }
             _ => return Err(Error::not_implemented("table constraint")),
@@ -175,7 +216,7 @@ pub(super) fn create_table(
         }
         columns[col].nullable = false;
     }
-    let mut reserved = std::collections::HashSet::new();
+    let mut reserved = constraint_names;
     reserved.insert(name.clone());
     if let Some(explicit) = &primary.name {
         reserved.insert(explicit.clone());

@@ -437,3 +437,32 @@ fn drop_table_rejects_index_names_before_dropping_any_target() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn duplicate_explicit_constraint_names_are_rejected() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("db"), Default::default())?;
+    let mut c = db.connect()?;
+    for sql in [
+        "CREATE TABLE bad1(id INTEGER PRIMARY KEY, CONSTRAINT ck CHECK(id > 0), CONSTRAINT ck CHECK(id < 2))",
+        "CREATE TABLE bad2(id INTEGER PRIMARY KEY CONSTRAINT ck CHECK(id > 0), CONSTRAINT ck CHECK(id < 2))",
+        "CREATE TABLE bad3(id INTEGER CONSTRAINT ck PRIMARY KEY, CONSTRAINT ck CHECK(id > 0))",
+    ] {
+        let err = c.execute(sql, &[]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DuplicateObject, "{sql}");
+        assert_eq!(err.sqlstate(), Some("42710"), "{sql}");
+    }
+    assert!(c.table_names()?.is_empty());
+
+    // Multiple unnamed CHECKs and same-named CHECKs on distinct tables remain allowed.
+    c.execute(
+        "CREATE TABLE ok1(id INTEGER PRIMARY KEY, CHECK(id > 0), CHECK(id < 10), CONSTRAINT ck CHECK(id <> 5))",
+        &[],
+    )?;
+    c.execute(
+        "CREATE TABLE ok2(id INTEGER PRIMARY KEY, CONSTRAINT ck CHECK(id > 0), CONSTRAINT ok2_pkey CHECK(id < 10))",
+        &[],
+    )?;
+    assert_eq!(db.check_integrity()?.tables, 2);
+    Ok(())
+}

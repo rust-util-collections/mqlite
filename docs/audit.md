@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0168 — Duplicate explicit CHECK constraint names are silently accepted
-
-- **Severity:** Medium
-- **Location:** `src/plan/ddl.rs:122,147,322–328`, `create_table` and `checked_expr`.
-- **Trigger:** Execute `CREATE TABLE t(id INT PRIMARY KEY, CONSTRAINT ck CHECK(id>0), CONSTRAINT ck CHECK(id<2))`.
-- **Violated contract:** Two distinct checks on one table cannot have the same explicit constraint name.
-- **Observed consequence:** The table is created. The binder retains the predicates but discards their names before it can detect the collision.
-- **Evidence:** The public API reported success; PostgreSQL 18.1 rejected the same DDL with `42710`.
-- **Suggested regression:** Verify that duplicate named checks fail without creating the table; retain coverage for multiple unnamed checks.
-
 ### MQ-0169 — Bare non-integer constants are accepted as ORDER BY and GROUP BY items
 
 - **Severity:** Medium
