@@ -65,3 +65,24 @@ fn rejects_unsupported_modes_and_multiple_statements() {
         assert_eq!(parse(sql).unwrap_err().kind(), ErrorKind::Syntax, "{sql}");
     }
 }
+
+#[test]
+fn decodes_multibyte_and_surrogate_escape_strings_and_rejects_malformed() {
+    assert!(parse(r"SELECT E'\xC3\xA9', E'\uD83D\uDE00', e'\303\251'").is_ok());
+    assert_eq!(
+        parse(r"SELECT E'\xFF'").unwrap_err().kind(),
+        ErrorKind::CharacterNotInRepertoire
+    );
+    assert_eq!(
+        parse(r"SELECT E'\x00'").unwrap_err().kind(),
+        ErrorKind::CharacterNotInRepertoire
+    );
+    assert_eq!(
+        parse(r"SELECT E'\uD83D'").unwrap_err().kind(),
+        ErrorKind::Syntax
+    );
+    assert_eq!(
+        parse(r"SELECT E'\u12'").unwrap_err().kind(),
+        ErrorKind::InvalidEscapeSequence
+    );
+}

@@ -1,10 +1,12 @@
 //! PostgreSQL-style parsing and statement classification.
 
+use std::collections::VecDeque;
+
 use sqlparser::{
     ast::{self, Statement},
     dialect::PostgreSqlDialect,
     parser::Parser,
-    tokenizer::{Token, Tokenizer},
+    tokenizer::{Token, TokenWithSpan, Tokenizer},
 };
 
 use crate::{Error, ErrorKind, Params, Result, txn::Mode};
@@ -101,9 +103,7 @@ pub(crate) fn parse(sql: &str) -> Result<ParsedStatement> {
         ));
     }
     let dialect = PostgreSqlDialect {};
-    let tokens = Tokenizer::new(&dialect, sql)
-        .tokenize_with_location()
-        .map_err(|err| Error::caused_by(ErrorKind::Syntax, err))?;
+    let tokens = tokenize(&dialect, sql)?;
     let mut parameter_count = 0;
     for item in &tokens {
         match &item.token {
@@ -217,6 +217,381 @@ fn classify(statement: &Statement) -> Result<StatementClass> {
         _ => return Err(Error::not_implemented("SQL statement")),
     };
     Ok(StatementClass::Control(control))
+}
+
+fn tokenize(dialect: &PostgreSqlDialect, sql: &str) -> Result<Vec<TokenWithSpan>> {
+    if !sql
+        .as_bytes()
+        .windows(2)
+        .any(|window| matches!(window, [b'e' | b'E', b'\'']))
+    {
+        return Tokenizer::new(dialect, sql)
+            .tokenize_with_location()
+            .map_err(|err| Error::caused_by(ErrorKind::Syntax, err));
+    }
+    let (sanitized, mut literals) = extract_escape_strings(sql)?;
+    let mut tokens = Tokenizer::new(dialect, &sanitized)
+        .tokenize_with_location()
+        .map_err(|err| Error::caused_by(ErrorKind::Syntax, err))?;
+    for item in &mut tokens {
+        if let Token::EscapedStringLiteral(slot) = &mut item.token {
+            *slot = literals.pop_front().ok_or_else(|| {
+                Error::new(ErrorKind::InvalidState, "unexpected escape string token")
+            })?;
+        }
+    }
+    if !literals.is_empty() {
+        return Err(Error::new(
+            ErrorKind::InvalidState,
+            "unconsumed escape string literal",
+        ));
+    }
+    Ok(tokens)
+}
+
+fn is_word_or_dollar(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
+    let bytes = sql.as_bytes();
+    let mut sanitized = String::with_capacity(sql.len());
+    let mut literals = VecDeque::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+                sanitized.push_str(&sql[start..i]);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                sanitized.push_str(&sql[start..i]);
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                sanitized.push_str(&sql[start..i]);
+            }
+            b'$' => {
+                let start = i;
+                let mut tag_end = i + 1;
+                for (rel, ch) in sql[i + 1..].char_indices() {
+                    if ch.is_alphanumeric() || ch == '_' {
+                        tag_end = i + 1 + rel + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if bytes.get(tag_end) == Some(&b'$') {
+                    let delim = &sql[start..=tag_end];
+                    let body_start = tag_end + 1;
+                    if let Some(rel) = sql[body_start..].find(delim) {
+                        i = body_start + rel + delim.len();
+                    } else {
+                        i = bytes.len();
+                    }
+                    sanitized.push_str(&sql[start..i]);
+                } else {
+                    sanitized.push('$');
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                sanitized.push_str(&sql[start..i]);
+            }
+            b'e' | b'E'
+                if bytes.get(i + 1) == Some(&b'\'')
+                    && sql[..i]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|ch| !is_word_or_dollar(ch)) =>
+            {
+                let (decoded, end) = decode_escape_string(sql, i)?;
+                sanitized.push_str("E''");
+                for &b in &bytes[i + 3..end] {
+                    sanitized.push(if b == b'\n' { '\n' } else { ' ' });
+                }
+                literals.push_back(decoded);
+                i = end;
+            }
+            _ => {
+                let ch = sql[i..].chars().next().unwrap();
+                sanitized.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Ok((sanitized, literals))
+}
+
+fn decode_escape_string(sql: &str, start: usize) -> Result<(String, usize)> {
+    let bytes = sql.as_bytes();
+    let mut i = start + 2;
+    let mut raw = Vec::new();
+    let end = loop {
+        let mut closed = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' => {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        raw.push(b'\'');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                }
+                b'\\' => {
+                    i += 1;
+                    if i >= bytes.len() {
+                        return Err(Error::new(
+                            ErrorKind::Syntax,
+                            "unterminated escape string literal",
+                        ));
+                    }
+                    match bytes[i] {
+                        b'b' => {
+                            raw.push(0x08);
+                            i += 1;
+                        }
+                        b'f' => {
+                            raw.push(0x0c);
+                            i += 1;
+                        }
+                        b'n' => {
+                            raw.push(b'\n');
+                            i += 1;
+                        }
+                        b'r' => {
+                            raw.push(b'\r');
+                            i += 1;
+                        }
+                        b't' => {
+                            raw.push(b'\t');
+                            i += 1;
+                        }
+                        b'x' => {
+                            i += 1;
+                            let mut val = 0u8;
+                            let mut digits = 0;
+                            while digits < 2 && i < bytes.len() {
+                                if let Some(d) = (bytes[i] as char).to_digit(16) {
+                                    val = (val << 4) | (d as u8);
+                                    digits += 1;
+                                    i += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if digits == 0 {
+                                raw.push(b'x');
+                            } else if val == 0 {
+                                return Err(Error::new(
+                                    ErrorKind::CharacterNotInRepertoire,
+                                    "invalid byte sequence for encoding \"UTF8\": 0x00",
+                                ));
+                            } else {
+                                raw.push(val);
+                            }
+                        }
+                        b'0'..=b'7' => {
+                            let mut val = 0u32;
+                            let mut digits = 0;
+                            while digits < 3 && i < bytes.len() && (b'0'..=b'7').contains(&bytes[i])
+                            {
+                                val = (val << 3) | u32::from(bytes[i] - b'0');
+                                digits += 1;
+                                i += 1;
+                            }
+                            let byte = (val & 0xff) as u8;
+                            if byte == 0 {
+                                return Err(Error::new(
+                                    ErrorKind::CharacterNotInRepertoire,
+                                    "invalid byte sequence for encoding \"UTF8\": 0x00",
+                                ));
+                            }
+                            raw.push(byte);
+                        }
+                        b'u' | b'U' => {
+                            let count = if bytes[i] == b'u' { 4 } else { 8 };
+                            i += 1;
+                            let cp = parse_unicode_hex(bytes, &mut i, count)?;
+                            let scalar = if cp == 0 || cp > 0x10_ffff {
+                                return Err(Error::new(
+                                    ErrorKind::Syntax,
+                                    "invalid Unicode escape value",
+                                ));
+                            } else if (0xdc00..=0xdfff).contains(&cp) {
+                                return Err(Error::new(
+                                    ErrorKind::Syntax,
+                                    "invalid Unicode surrogate pair",
+                                ));
+                            } else if (0xd800..=0xdbff).contains(&cp) {
+                                let low = parse_low_surrogate(bytes, &mut i)?;
+                                let combined = 0x1_0000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                                char::from_u32(combined).ok_or_else(|| {
+                                    Error::new(ErrorKind::Syntax, "invalid Unicode surrogate pair")
+                                })?
+                            } else {
+                                char::from_u32(cp).ok_or_else(|| {
+                                    Error::new(ErrorKind::Syntax, "invalid Unicode escape value")
+                                })?
+                            };
+                            let mut buf = [0u8; 4];
+                            raw.extend_from_slice(scalar.encode_utf8(&mut buf).as_bytes());
+                        }
+                        _ => {
+                            let ch = sql[i..].chars().next().unwrap();
+                            if ch == '\0' {
+                                return Err(Error::new(
+                                    ErrorKind::InvalidParameter,
+                                    "TEXT cannot contain a NUL byte",
+                                ));
+                            }
+                            raw.extend_from_slice(&bytes[i..i + ch.len_utf8()]);
+                            i += ch.len_utf8();
+                        }
+                    }
+                }
+                _ => {
+                    let ch = sql[i..].chars().next().unwrap();
+                    if ch == '\0' {
+                        return Err(Error::new(
+                            ErrorKind::InvalidParameter,
+                            "TEXT cannot contain a NUL byte",
+                        ));
+                    }
+                    raw.extend_from_slice(&bytes[i..i + ch.len_utf8()]);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        if !closed {
+            return Err(Error::new(
+                ErrorKind::Syntax,
+                "unterminated escape string literal",
+            ));
+        }
+        if let Some(next_start) = quote_continuation(bytes, i) {
+            i = next_start;
+        } else {
+            break i;
+        }
+    };
+    let text = String::from_utf8(raw).map_err(|_| {
+        Error::new(
+            ErrorKind::CharacterNotInRepertoire,
+            "invalid byte sequence for encoding \"UTF8\"",
+        )
+    })?;
+    Ok((text, end))
+}
+
+fn parse_unicode_hex(bytes: &[u8], i: &mut usize, count: usize) -> Result<u32> {
+    if bytes.len().saturating_sub(*i) < count {
+        return Err(Error::new(
+            ErrorKind::InvalidEscapeSequence,
+            "invalid Unicode escape",
+        ));
+    }
+    let mut cp = 0u32;
+    for &b in &bytes[*i..*i + count] {
+        let Some(d) = (b as char).to_digit(16) else {
+            return Err(Error::new(
+                ErrorKind::InvalidEscapeSequence,
+                "invalid Unicode escape",
+            ));
+        };
+        cp = (cp << 4) | d;
+    }
+    *i += count;
+    Ok(cp)
+}
+
+fn parse_low_surrogate(bytes: &[u8], i: &mut usize) -> Result<u32> {
+    let invalid = || Error::new(ErrorKind::Syntax, "invalid Unicode surrogate pair");
+    if bytes.get(*i) != Some(&b'\\') {
+        return Err(invalid());
+    }
+    let count = match bytes.get(*i + 1) {
+        Some(b'u') => 4,
+        Some(b'U') => 8,
+        _ => return Err(invalid()),
+    };
+    let mut cursor = *i + 2;
+    let low = parse_unicode_hex(bytes, &mut cursor, count).map_err(|_| invalid())?;
+    if !(0xdc00..=0xdfff).contains(&low) {
+        return Err(invalid());
+    }
+    *i = cursor;
+    Ok(low)
+}
+
+fn quote_continuation(bytes: &[u8], mut j: usize) -> Option<usize> {
+    let mut saw_newline = false;
+    while j < bytes.len() {
+        match bytes[j] {
+            b' ' | b'\t' | 0x0c | 0x0b => j += 1,
+            b'\n' | b'\r' => {
+                saw_newline = true;
+                j += 1;
+            }
+            b'-' if bytes.get(j + 1) == Some(&b'-') => {
+                j += 2;
+                while j < bytes.len() && !matches!(bytes[j], b'\n' | b'\r') {
+                    j += 1;
+                }
+            }
+            b'\'' if saw_newline => return Some(j + 1),
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -49,6 +49,8 @@ pub enum ErrorKind {
     /// An application-level rejection, not a database or SQL failure.
     Application,
     InvalidTextRepresentation,
+    CharacterNotInRepertoire,
+    InvalidEscapeSequence,
     Grouping,
     InvalidColumnReference,
 }
@@ -158,6 +160,8 @@ impl Error {
             ErrorKind::Syntax => "42601",
             ErrorKind::InvalidParameter => "22023",
             ErrorKind::InvalidTextRepresentation => "22P02",
+            ErrorKind::CharacterNotInRepertoire => "22021",
+            ErrorKind::InvalidEscapeSequence => "22025",
             ErrorKind::TypeMismatch => "42804",
             ErrorKind::Grouping => "42803",
             ErrorKind::TableNotFound => "42P01",

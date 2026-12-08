@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0170 — Valid multibyte PostgreSQL escape strings fail tokenization
-
-- **Severity:** Medium
-- **Location:** `src/sql/mod.rs:103–106`, `parse` (the `sqlparser` tokenizer); `docs/sql.md:47`.
-- **Trigger:** Run `SELECT E'\xC3\xA9'` or `SELECT E'\uD83D\uDE00'` in a UTF-8 database.
-- **Violated contract:** The manual supports PostgreSQL-style escape strings. The first literal encodes one UTF-8 character as two bytes; the second encodes one character as a surrogate pair.
-- **Observed consequence:** mqlite reports an unterminated string for both complete literals.
-- **Evidence:** Reproduced through the public API; PostgreSQL 18.1 returned `é` and `😀`, respectively. The tokenizer rejects the literals before the expression binder sees them.
-- **Suggested regression:** Compare both forms with PostgreSQL and retain negative cases for invalid UTF-8 and an unpaired surrogate.
-
 ### MQ-0171 — Text-to-integer casts reject PostgreSQL base prefixes and digit separators
 
 - **Severity:** Medium

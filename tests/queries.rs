@@ -1192,3 +1192,47 @@ fn bare_non_integer_constants_are_rejected_in_order_by_and_group_by() -> mqlite:
     );
     Ok(())
 }
+
+#[test]
+fn postgres_escape_strings_decode_multibyte_utf8_and_surrogate_pairs() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("escape_strings"), Default::default())?;
+    let mut c = db.connect()?;
+    for (sql, expected) in [
+        (r"SELECT E'\xC3\xA9'", "é"),
+        (r"SELECT e'\303\251'", "é"),
+        (r"SELECT E'\uD83D\uDE00'", "😀"),
+        (r"SELECT E'\U0001F600'", "😀"),
+        (r"SELECT E'\xz'", "xz"),
+        ("SELECT E'\\xC3'\n'\\xA9'", "é"),
+        ("SELECT E'a' -- comment\n'b'", "ab"),
+        (r"SELECT $$E'\xFF'$$", r"E'\xFF'"),
+        (r"SELECT /* E'\xFF' */ E'\xC3\xA9'", "é"),
+    ] {
+        assert_eq!(
+            c.query_optional(sql, &[])?.unwrap().get(0),
+            Some(ValueRef::Text(expected)),
+            "{sql}"
+        );
+    }
+    for (sql, state) in [
+        (r"SELECT E'\xFF'", "22021"),
+        (r"SELECT E'\701'", "22021"),
+        (r"SELECT E'\x00'", "22021"),
+        (r"SELECT E'\000'", "22021"),
+        (r"SELECT E'\uD83D'", "42601"),
+        (r"SELECT E'\uDE00'", "42601"),
+        (r"SELECT E'\uD83Dx'", "42601"),
+        (r"SELECT E'\uD83D\u0041'", "42601"),
+        ("SELECT E'\\uD83D'\n'\\uDE00'", "42601"),
+        (r"SELECT E'\u0000'", "42601"),
+        (r"SELECT E'\U00110000'", "42601"),
+        (r"SELECT E'\u12'", "22025"),
+        (r"SELECT E'\U1234'", "22025"),
+        (r"SELECT E'unterminated", "42601"),
+    ] {
+        let err = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(err.sqlstate(), Some(state), "{sql}: {err}");
+    }
+    Ok(())
+}

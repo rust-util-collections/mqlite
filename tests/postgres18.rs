@@ -317,8 +317,17 @@ mod postgres18 {
             "SELECT 7 ORDER BY TRUE::BOOLEAN",
             "SELECT 7 GROUP BY NULL::INTEGER",
             "SELECT 7 ORDER BY 'txt'::TEXT",
+            r"SELECT E'\xC3\xA9', E'\uD83D\uDE00', e'\303\251'",
         ] {
             compare(&reference, &mut conn, sql, true)?;
+        }
+        for (sql, state) in [
+            (r"SELECT E'\xFF'", "22021"),
+            (r"SELECT E'\uD83D'", "42601"),
+            (r"SELECT E'\uDE00'", "42601"),
+            (r"SELECT E'\u12'", "22025"),
+        ] {
+            assert_query_error(&reference, &mut conn, sql, state)?;
         }
         // A targeted conflict can skip a row that would also hit another
         // unique index. A conflict solely on a different index still fails.
