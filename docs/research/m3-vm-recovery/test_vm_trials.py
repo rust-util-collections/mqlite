@@ -1,12 +1,18 @@
+import hashlib
+import io
 import json
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest import mock
 
+import audit_trial_set
 from audit_trial_set import verify_recovery_input
+import m3_receipts
 import profile_reopens
 from vm_trials import copy_image, dump, fresh_recovery_image, sha
 
@@ -246,3 +252,174 @@ class ProfilingEntryPoint(unittest.TestCase):
             self.assertTrue(artifact.is_symlink())
             self.assertEqual(artifact.readlink(), Path("missing-profile.raw"))
             self.assertFalse((case / "profile").exists())
+
+
+def write_trial_archive(results, receipt_revision, metadata_revision):
+    archive_src = results / "_src"
+    archive_src.mkdir()
+    summary_cases = []
+    timing_records = []
+    totals = Counter()
+    run_index = 0
+    for phase in audit_trial_set.PHASES:
+        for number in (1, 2, 3):
+            run_index += 1
+            run = f"{run_index:032x}"
+            case = archive_src / f"{phase}-{number}"
+            case.mkdir()
+            n_confirmed = 8 + number
+            last = 10 + number
+            commands = []
+            for rid in range(1, n_confirmed + 1):
+                commands.append(f"attempt {run} {rid}")
+                commands.append(f"confirmed {run} {rid}")
+            commands.append(f"attempt {run} {n_confirmed + 1}")
+            commands.append(f"rejected {run} {n_confirmed + 1}")
+            commands.append(f"attempt {run} {last}")
+            if phase == "confirmed":
+                commands.append(f"confirmed {run} {last}")
+            else:
+                commands.append(f"unknown {run} {last}")
+            commands.append(f"seal {run}")
+            journal = case / "controller.jsonl"
+            m3_receipts.capture(journal, receipt_revision, commands, io.StringIO(), run=run)
+
+            present_ids = list(range(1, n_confirmed + 1))
+            if phase in ("withheld", "confirmed"):
+                present_ids.append(last)
+            count = len(present_ids)
+            header = {
+                "kind": "snapshot",
+                "version": 1,
+                "run": run,
+                "revision": receipt_revision,
+                "tables": 3,
+                "rows": 1 + count * 2,
+                "indexes": count * 2,
+                "unique": count,
+            }
+            export_lines = [header]
+            for rid in present_ids:
+                export_lines.append({"kind": "task", "key": rid * 2, "state": f"task-{run}-{rid}"})
+            for rid in present_ids:
+                export_lines.append({"kind": "claim", "key": rid * 2 + 1, "task": rid * 2})
+            export_lines.append({"kind": "end"})
+            export_bytes = b"".join(m3_receipts.encode(obj) for obj in export_lines)
+
+            cut_sha = f"{run_index:064x}"
+            nbd = {
+                "state": "disconnected",
+                "counters": {"fsyncs": 4, "invalid": 0, "rejected_full": 0},
+                "dropped_dirty_sectors": 2 if phase == "preflush" else 0,
+                "samples": (
+                    [{"volatile_sha256": "1" * 64, "backing_sha256": "2" * 64}]
+                    if phase == "preflush"
+                    else []
+                ),
+            }
+            dump(case / "nbd.json", nbd)
+            if phase == "preflush":
+                dump(case / "barrier.json", {"state": "barrier", "dirty_sectors": 2})
+            (case / "events.jsonl").write_text(
+                "\n".join(
+                    json.dumps(event)
+                    for event in (
+                        {"kind": "cut_begin", "run": run, "phase": phase},
+                        {"kind": "guest_stopped", "signal": 9},
+                        {"kind": "recovered", "reopen": 1},
+                        {"kind": "recovered", "reopen": 2},
+                    )
+                )
+                + "\n"
+            )
+            reports = []
+            for attempt in (1, 2):
+                opening = case / f"open{attempt}"
+                opening.mkdir()
+                export_path = opening / "export.jsonl"
+                export_path.write_bytes(export_bytes)
+                report = m3_receipts.verify(journal, export_path)
+                dump(opening / "verification.json", report)
+                reports.append(report)
+            dump(
+                case / "result.json",
+                {
+                    "run": run,
+                    "revision": metadata_revision,
+                    "phase": phase,
+                    "round": number,
+                    "host_power_removed": False,
+                    "cut_image_sha256": cut_sha,
+                    "verification": reports[0],
+                    "nbd": nbd,
+                },
+            )
+            summary_cases.append(
+                {
+                    "run": run,
+                    "phase": phase,
+                    "round": number,
+                    "cut_image_sha256": cut_sha,
+                    "journal_sha256": reports[0]["journal_sha256"],
+                    "export_sha256": reports[0]["snapshot_sha256"],
+                }
+            )
+            timing_records.append(
+                {
+                    "run": run,
+                    "revision": metadata_revision,
+                    "cut_image_sha256": cut_sha,
+                    "open_ns": 1000,
+                    "integrity_ns": 2000,
+                    "tables": header["tables"],
+                    "rows": header["rows"],
+                    "indexes": header["indexes"],
+                    "unique": header["unique"],
+                }
+            )
+            totals.update(
+                {
+                    k: reports[0][k]
+                    for k in ("attempts", "confirmed", "rejected", "unknown_present", "unknown_absent")
+                }
+            )
+            totals.update(
+                guest_cuts=1, reopens=2, discarded_sectors=nbd["dropped_dirty_sectors"]
+            )
+    archive = results / "records.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for path in sorted(archive_src.rglob("*")):
+            if path.is_file():
+                tar.add(path, arcname=path.relative_to(archive_src))
+    dump(results / "reopen-timing.json", {"records": timing_records})
+    dump(
+        results / "summary.json",
+        {
+            "source_revision": metadata_revision,
+            "archive_sha256": audit_trial_set.digest(archive),
+            "physical_power_cut": False,
+            "cases": summary_cases,
+            "totals": dict(totals),
+        },
+    )
+
+
+class ArchiveAudit(unittest.TestCase):
+    @unittest.skipUnless(
+        hasattr(hashlib, "file_digest"), "audit_trial_set requires Python 3.11+"
+    )
+    def test_audit_rejects_receipts_from_a_different_revision(self):
+        rev_a = "a" * 40
+        rev_b = "b" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            matching = Path(temp) / "matching"
+            matching.mkdir()
+            write_trial_archive(matching, rev_a, rev_a)
+            report = audit_trial_set.audit(matching)
+            self.assertTrue(report["verified"])
+
+            mismatched = Path(temp) / "mismatched"
+            mismatched.mkdir()
+            write_trial_archive(mismatched, rev_a, rev_b)
+            with self.assertRaises(ValueError):
+                audit_trial_set.audit(mismatched)

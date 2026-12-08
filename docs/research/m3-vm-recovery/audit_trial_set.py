@@ -89,7 +89,9 @@ def audit(results):
                     if present or absent:
                         verify(case / "controller.jsonl", opening / "export.jsonl", present, absent)
                     require(report == read(opening / "verification.json") == result["verification"]
-                            and report["run"] == run, "reopen receipt mismatch")
+                            and report["run"] == run
+                            and report["revision"] == published["source_revision"],
+                            "reopen receipt mismatch")
                     reports.append(report)
                 require(reports[0] == reports[1], "verification changed on second reopen")
                 header = json.loads((case / "open1/export.jsonl").read_text().splitlines()[0])

@@ -5,16 +5,6 @@
 
 ## Open
 
-### MQ-0173 — The recovery archive audit can verify receipts from a different revision
-
-- **Severity:** Medium
-- **Location:** `docs/research/m3-vm-recovery/audit_trial_set.py:64–92`, `audit`.
-- **Trigger:** Supply internally consistent journals and exports for revision A with matching run IDs, but case metadata, summary and timing records identifying revision B.
-- **Violated contract:** The application receipts must identify the same revision as the trial being verified.
-- **Observed consequence:** The auditor returns `verified: true` for B using only application receipts for A.
-- **Evidence:** Reproduced on a generated 12-case fixture using the real journal capture, receipt verifier and archive auditor. `audit` compares the case and timing revisions with the summary, but compares only the receipt's run ID with the case. This finding concerns the verifier; it does not establish a mismatch in the historical capture.
-- **Suggested regression:** Audit a matching fixture, then change the claimed revision across the case, summary and timing metadata while leaving the journals and exports intact. Require rejection.
-
 ### MQ-0174 — INSERT accepts the unsupported `VALUES ROW(...)` form and writes the row
 
 - **Severity:** Medium
