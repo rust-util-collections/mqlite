@@ -164,7 +164,7 @@ fn upsert_cardinality_follows_the_resulting_primary_key() -> Result<()> {
 fn later_upsert_exhausts_live_memory_and_savepoint_restores_earlier_edits() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let mut options = DatabaseOptions::default();
-    options.statement_memory_limit = 4096;
+    options.statement_memory_limit = 4_200;
     let db = Database::create_new(&dir.path().join("db"), options)?;
     let mut c = db.connect()?;
     c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)", &[])?;

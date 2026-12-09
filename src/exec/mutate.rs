@@ -164,13 +164,38 @@ fn create_index(
     let limit = txn.statement_limit();
     while let Some((row, primary)) = scan.next(txn.native()?, limit, |key, value| {
         stats.row_visits += 1;
-        budget(key.len().saturating_add(value.len()), limit)?;
+        // The committed iterator retains its native key (tag byte plus the
+        // logical key suffix) while the cursor also owns a separate copy of the
+        // logical key handed to this callback, beside the encoded entry. Bound
+        // all three before decoding.
+        let entry_live = key
+            .len()
+            .saturating_add(key.len())
+            .saturating_add(1)
+            .saturating_add(value.len());
+        budget(entry_live, limit)?;
         let decoded = decode_row_with_layout(value, &table.layout)?;
-        budget(row_size(&decoded)?.saturating_add(key.len()), limit)?;
+        // The borrowed entry, its decoded row and the copy of the source key
+        // returned to the caller are all live at the same time.
+        budget(
+            entry_live
+                .saturating_add(row_size(&decoded)?)
+                .saturating_add(key.len()),
+            limit,
+        )?;
         Ok((decoded, KeyBytes::from_slice(key)))
     })? {
+        // The decoded source row and its retained primary key coexist with the
+        // cursor position and each generated secondary key in its logical and
+        // native forms.
+        let row_live = row_size(&row)?
+            .saturating_add(primary.len())
+            // The write cursor retains its native source key (tag byte plus the
+            // primary suffix) as the next range position.
+            .saturating_add(primary.len().saturating_add(1));
         if index.unique && !has_null(&row, &index.columns) {
             let entry = index_prefix(table, &index, &row);
+            budget(row_live.saturating_add(super::live_key_cost(&entry)), limit)?;
             stats.unique_gets += 1;
             if exists(txn, PhysicalTable::Indexes, &entry)? {
                 return Err(unique_error(&index));
@@ -179,11 +204,9 @@ fn create_index(
             stats.unique_writes += 1;
             stats.index_writes += 1;
         } else {
-            txn.put(
-                PhysicalTable::Indexes,
-                &index_key(table, &index, &row, &primary),
-                b"",
-            )?;
+            let entry = index_key(table, &index, &row, &primary);
+            budget(row_live.saturating_add(super::live_key_cost(&entry)), limit)?;
+            txn.put(PhysicalTable::Indexes, &entry, b"")?;
             stats.index_writes += 1;
         }
     }
@@ -239,7 +262,10 @@ pub(crate) fn import_row(
     encoded: &[u8],
 ) -> Result<()> {
     let row = decode_row_with_layout(encoded, &table.layout)?;
-    budget(row_size(&row)?, txn.statement_limit())?;
+    let retained = row_size(&row)?
+        .saturating_add(encoded.len())
+        .saturating_add(key.len());
+    budget(retained, txn.statement_limit())?;
     validate_row(table, &row)?;
     if row
         .iter()
@@ -269,6 +295,8 @@ pub(crate) fn import_row(
         None,
         Some((&row, key)),
         &mut StatementStats::default(),
+        retained,
+        txn.statement_limit(),
     )?;
     txn.put(PhysicalTable::Rows, key, encoded)
 }
@@ -311,45 +339,74 @@ impl AffectedKeys {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn unique_occupied(
     txn: &TxnView,
     table: &Table,
     index: &Index,
     row: &[Value],
     primary: &[u8],
+    extra_live: usize,
+    limit: usize,
     stats: &mut StatementStats,
 ) -> Result<bool> {
     if index.primary {
+        // `extra_live` already contains the borrowed primary key; add its native
+        // form only, so the same key buffer is not counted twice.
+        budget(
+            extra_live.saturating_add(primary.len()).saturating_add(1),
+            limit,
+        )?;
         stats.row_gets += 1;
         exists(txn, PhysicalTable::Rows, primary)
     } else {
+        let prefix = index_prefix(table, index, row);
+        budget(
+            extra_live.saturating_add(super::live_key_cost(&prefix)),
+            limit,
+        )?;
         stats.unique_gets += 1;
-        exists(
-            txn,
-            PhysicalTable::Indexes,
-            &index_prefix(table, index, row),
-        )
+        exists(txn, PhysicalTable::Indexes, &prefix)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn conflict_row(
     txn: &TxnView,
     table: &Table,
     index: &Index,
     proposed: &[Value],
     primary: &KeyBytes,
+    extra_live: usize,
     limit: usize,
     stats: &mut StatementStats,
 ) -> Result<Option<(KeyBytes, Vec<Value>)>> {
     let owner = if index.primary {
+        // The borrowed primary key is already part of `extra_live`; cloning it
+        // and its native lookup form are additional.
+        budget(
+            extra_live.saturating_add(super::live_key_cost(primary)),
+            limit,
+        )?;
         primary.clone()
     } else {
         stats.unique_gets += 1;
         let key = index_prefix(table, index, proposed);
+        let probe_live = super::live_key_cost(&key);
+        budget(extra_live.saturating_add(probe_live), limit)?;
         let found = txn.with_value(PhysicalTable::Indexes, &key, |value| {
             let Some(value) = value else { return Ok(None) };
             let pk = super::scan::validate_and_extract_pk(table, index, &key, value)?;
-            budget(key.len().saturating_add(8).saturating_add(pk.len()), limit)?;
+            let owner_live = 8usize.saturating_add(pk.len());
+            // The stored index value (the owner primary suffix) stays borrowed
+            // while the copied owner key is built from it.
+            budget(
+                extra_live
+                    .saturating_add(probe_live)
+                    .saturating_add(value.len())
+                    .saturating_add(owner_live),
+                limit,
+            )?;
             let mut owner = KeyBytes::from_slice(&table.id.to_be_bytes());
             owner.extend_from_slice(pk);
             Ok(Some(owner))
@@ -357,8 +414,18 @@ fn conflict_row(
         let Some(owner) = found else { return Ok(None) };
         owner
     };
-    let available = limit.saturating_sub(owner.len());
-    let Some(old) = get_row_bounded(txn, table, &owner, available, stats)? else {
+    // The conflict owner and its native lookup form are the only lookup keys
+    // live once the secondary probe key has been dropped; charge both through
+    // the base-row lookup so even a miss is bounded.
+    let Some(old) = get_row_bounded(
+        txn,
+        table,
+        &owner,
+        extra_live.saturating_add(super::live_key_cost(&owner)),
+        limit,
+        stats,
+    )?
+    else {
         if index.primary {
             return Ok(None);
         }
@@ -367,8 +434,18 @@ fn conflict_row(
             "conflicting index points to missing row",
         ));
     };
-    budget(row_allocation(&old, old.capacity())?, available)?;
-    if row_key(table, &old) != owner || index.columns.iter().any(|&col| old[col] != proposed[col]) {
+    // The decoded old row, the owner key and a reconstructed comparison key
+    // coexist while the conflict target is validated.
+    let old_allocation = row_allocation(&old, old.capacity())?;
+    let expected = row_key(table, &old);
+    budget(
+        extra_live
+            .saturating_add(owner.len())
+            .saturating_add(old_allocation)
+            .saturating_add(expected.len()),
+        limit,
+    )?;
+    if expected != owner || index.columns.iter().any(|&col| old[col] != proposed[col]) {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "conflicting row disagrees with its key",
@@ -483,23 +560,24 @@ fn insert_rows(
         budget(row_bytes.saturating_add(result.returned_bytes), limit)?;
         validate_row(table, &row)?;
         let primary = row_key(table, &row);
+        // The candidate row, retained output and primary key overlap every
+        // uniqueness probe until the conflict path consumes them.
+        let extra_live = row_bytes
+            .saturating_add(result.returned_bytes)
+            .saturating_add(primary.len());
         let mut conflict = None;
         if let Some(arbiter) = arbiter
             && !has_null(&row, &arbiter.index.columns)
         {
             if let Some(update) = &arbiter.update {
-                let available = limit.saturating_sub(
-                    row_bytes
-                        .saturating_add(primary.len())
-                        .saturating_add(result.returned_bytes),
-                );
                 if let Some((owner, old)) = conflict_row(
                     txn,
                     table,
                     &arbiter.index,
                     &row,
                     &primary,
-                    available,
+                    extra_live,
+                    limit,
                     &mut result.stats,
                 )? {
                     conflict = Some((update, owner, old));
@@ -510,6 +588,8 @@ fn insert_rows(
                 &arbiter.index,
                 &row,
                 &primary,
+                extra_live,
+                limit,
                 &mut result.stats,
             )? {
                 continue;
@@ -547,7 +627,16 @@ fn insert_rows(
                 {
                     continue;
                 }
-                if unique_occupied(txn, table, index, &row, &primary, &mut result.stats)? {
+                if unique_occupied(
+                    txn,
+                    table,
+                    index,
+                    &row,
+                    &primary,
+                    extra_live,
+                    limit,
+                    &mut result.stats,
+                )? {
                     return Err(unique_error(index));
                 }
             }
@@ -558,11 +647,11 @@ fn insert_rows(
                 None,
                 Some((&row, primary.as_slice())),
                 &mut result.stats,
+                extra_live,
+                limit,
             )?;
-            let live = row_bytes
-                .saturating_add(result.returned_bytes)
-                .saturating_add(primary.len());
-            let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
+            let encoded =
+                encode_row_with_layout(&row, &table.layout, limit.saturating_sub(extra_live))?;
             txn.put(PhysicalTable::Rows, &primary, &encoded)?;
             result.stats.row_writes += 1;
             primary
@@ -617,7 +706,13 @@ pub(super) fn foreign_checks(
     Ok(())
 }
 
-fn prevent_orphans(txn: &TxnView, incoming: &[Reference], old: &[Value]) -> Result<()> {
+fn prevent_orphans(
+    txn: &TxnView,
+    incoming: &[Reference],
+    old: &[Value],
+    retained: usize,
+    limit: usize,
+) -> Result<()> {
     for reference in incoming {
         let child = &reference.child;
         let fk = &reference.key;
@@ -638,6 +733,14 @@ fn prevent_orphans(txn: &TxnView, incoming: &[Reference], old: &[Value]) -> Resu
             push_col_key(&mut prefix, value, child.columns[child_col].nullable);
         }
         let upper = prefix_successor(&prefix);
+        // The range lookup retains both logical bounds and their native forms.
+        let upper_len = upper.as_ref().map_or(0, |key| key.len());
+        budget(
+            retained
+                .saturating_add(prefix.len().saturating_mul(2).saturating_add(1))
+                .saturating_add(upper_len.saturating_mul(2).saturating_add(1)),
+            limit,
+        )?;
         let mut referenced = false;
         txn.visit(
             physical,
@@ -716,9 +819,12 @@ fn modify_fixed_point_in_place(
         smallvec::SmallVec<[Value; 16]>,
         smallvec::SmallVec<[(usize, Value); 4]>,
         Option<RowBytes>,
-        usize,
     );
     result.stats.row_gets += 1;
+    // The caller key and the native lookup key stay live through the callback,
+    // so even a miss must fit the statement budget.
+    let key_cost = super::live_key_cost(key);
+    budget(key_cost, limit)?;
     let outcome: Option<PatchStep> = txn.with_value(PhysicalTable::Rows, key, |raw| {
         let Some(raw) = raw else {
             return Ok(None);
@@ -726,11 +832,19 @@ fn modify_fixed_point_in_place(
         validate_row_bytes(raw, &table.layout)?;
         let mut expected_key = KeyBytes::from_slice(&table.id.to_be_bytes());
         for &pk_col in &table.primary.columns {
-            push_col_key(
-                &mut expected_key,
-                &decode_col_trusted(raw, &table.layout, pk_col),
-                false,
-            );
+            // The decoded primary value is a temporary copy that coexists with
+            // the raw row, the caller key, the native key and the partially
+            // reconstructed comparison key. Charge the expanded comparison key
+            // while the decoded component is still live.
+            let value = decode_col_trusted(raw, &table.layout, pk_col);
+            push_col_key(&mut expected_key, &value, false);
+            budget(
+                key_cost
+                    .saturating_add(raw.len())
+                    .saturating_add(value.owned_size())
+                    .saturating_add(expected_key.len()),
+                limit,
+            )?;
         }
         if expected_key.as_slice() != key {
             return Err(Error::new(
@@ -738,7 +852,12 @@ fn modify_fixed_point_in_place(
                 "row key disagrees with primary key values",
             ));
         }
-        budget(raw.len(), limit)?;
+        // The caller key, native lookup key and reconstructed comparison key
+        // are live together with the raw row.
+        let row_base = key_cost
+            .saturating_add(expected_key.len())
+            .saturating_add(raw.len());
+        budget(row_base, limit)?;
         let mut row_vals = smallvec::SmallVec::<[Value; 16]>::with_capacity(table.columns.len());
         for col in 0..table.columns.len() {
             if needed.contains(col) {
@@ -748,7 +867,7 @@ fn modify_fixed_point_in_place(
             }
         }
         let mut replacements = smallvec::SmallVec::<[(usize, Value); 4]>::new();
-        let mut bytes = raw.len().saturating_add(super::row_size(&row_vals)?);
+        let mut bytes = row_base.saturating_add(super::row_size(&row_vals)?);
         budget(bytes, limit)?;
         for (col, expr) in assignments {
             let value = expr
@@ -776,7 +895,7 @@ fn modify_fixed_point_in_place(
             }
         }
         if old_changed.is_empty() {
-            return Ok(Some((row_vals, old_changed, None, bytes)));
+            return Ok(Some((row_vals, old_changed, None)));
         }
         let total_bytes = bytes.saturating_add(raw.len());
         budget(total_bytes, limit)?;
@@ -784,11 +903,23 @@ fn modify_fixed_point_in_place(
         for &(col, _) in &old_changed {
             patch_fixed_col(&mut patched, &table.layout, col, &row_vals[col]);
         }
-        Ok(Some((row_vals, old_changed, Some(patched), total_bytes)))
+        Ok(Some((row_vals, old_changed, Some(patched))))
     })?;
-    let Some((row_vals, old_changed, maybe_patched, bytes)) = outcome else {
+    let Some((row_vals, old_changed, maybe_patched)) = outcome else {
         return Ok(());
     };
+    // `with_value` released the raw row, the reconstructed key and the native
+    // lookup key when it returned. Only the caller key, the decoded values, the
+    // replaced values and the patched row stay live during index maintenance.
+    let live = key
+        .len()
+        .saturating_add(row_size(&row_vals)?)
+        .saturating_add(old_changed.iter().fold(0usize, |total, (_, value)| {
+            total
+                .saturating_add(size_of::<usize>())
+                .saturating_add(value.owned_size())
+        }))
+        .saturating_add(maybe_patched.as_ref().map_or(0, |patched| patched.len()));
     if let Some(patched) = maybe_patched {
         let column_changed = |col: usize| old_changed.iter().any(|(c, _)| *c == col);
         let old_value = |col: usize| -> &Value {
@@ -808,6 +939,7 @@ fn modify_fixed_point_in_place(
                 push_col_key(&mut parent, &row_vals[column], false);
             }
             result.stats.row_gets += 1;
+            budget(live.saturating_add(super::live_key_cost(&parent)), limit)?;
             if !exists(txn, PhysicalTable::Rows, &parent)? {
                 return Err(Error::new(
                     ErrorKind::ForeignKeyViolation,
@@ -821,12 +953,10 @@ fn modify_fixed_point_in_place(
             {
                 continue;
             }
+            let prefix = index_prefix(table, index, &row_vals);
+            budget(live.saturating_add(super::live_key_cost(&prefix)), limit)?;
             result.stats.unique_gets += 1;
-            if exists(
-                txn,
-                PhysicalTable::Indexes,
-                &index_prefix(table, index, &row_vals),
-            )? {
+            if exists(txn, PhysicalTable::Indexes, &prefix)? {
                 return Err(unique_error(index));
             }
         }
@@ -842,26 +972,40 @@ fn modify_fixed_point_in_place(
                 push_col_key(&mut old_prefix, value, table.columns[column].nullable);
             }
             if index.unique && !old_has_null {
-                budget(bytes.saturating_add(old_prefix.len()), limit)?;
+                budget(
+                    super::live_key_cost(&old_prefix).saturating_add(live),
+                    limit,
+                )?;
                 txn.delete(PhysicalTable::Indexes, &old_prefix)?;
                 result.stats.index_writes += 1;
                 result.stats.unique_writes += 1;
+                // Release the deleted prefix before budgeting the replacement.
+                drop(old_prefix);
             } else {
                 let mut old_idx_key = old_prefix;
                 old_idx_key.extend_from_slice(&key[8..]);
-                budget(bytes.saturating_add(old_idx_key.len()), limit)?;
+                budget(
+                    super::live_key_cost(&old_idx_key).saturating_add(live),
+                    limit,
+                )?;
                 txn.delete(PhysicalTable::Indexes, &old_idx_key)?;
                 result.stats.index_writes += 1;
             }
             if index.unique && !has_null(&row_vals, &index.columns) {
                 let new_prefix = index_prefix(table, index, &row_vals);
-                budget(bytes.saturating_add(new_prefix.len()), limit)?;
+                budget(
+                    super::live_key_cost(&new_prefix).saturating_add(live),
+                    limit,
+                )?;
                 txn.put(PhysicalTable::Indexes, &new_prefix, &key[8..])?;
                 result.stats.index_writes += 1;
                 result.stats.unique_writes += 1;
             } else {
                 let new_idx_key = index_key(table, index, &row_vals, key);
-                budget(bytes.saturating_add(new_idx_key.len()), limit)?;
+                budget(
+                    super::live_key_cost(&new_idx_key).saturating_add(live),
+                    limit,
+                )?;
                 txn.put(PhysicalTable::Indexes, &new_idx_key, b"")?;
                 result.stats.index_writes += 1;
             }
@@ -896,11 +1040,24 @@ fn modify_rows(
             return modify_fixed_point_in_place(txn, table, assignments, &key, params, result);
         }
         let limit = txn.statement_limit();
-        let Some(row) = get_row_bounded(txn, table, &key, limit, &mut result.stats)? else {
+        let out_of_line_key_cost = super::live_key_cost(&key);
+        let Some(row) = get_row_bounded(
+            txn,
+            table,
+            &key,
+            out_of_line_key_cost,
+            limit,
+            &mut result.stats,
+        )?
+        else {
             return Ok(());
         };
+        // The caller key remains live after `get_row_bounded` released the native
+        // lookup key, so include its logical form beside the decoded row.
         budget(
-            row_size(&row)?.saturating_add(size_of::<Vec<Value>>()),
+            row_size(&row)?
+                .saturating_add(size_of::<Vec<Value>>())
+                .saturating_add(key.len()),
             limit,
         )?;
         if !access.exact_predicate
@@ -989,15 +1146,20 @@ fn modify_rows(
             )?;
         } else {
             let old_key = row_key(table, &old);
-            prevent_orphans(txn, &statement.incoming, &old)?;
+            let retained = bytes
+                .saturating_add(result.returned_bytes)
+                .saturating_add(old_key.len());
+            prevent_orphans(txn, &statement.incoming, &old, retained, limit)?;
             apply_indexes(
                 txn,
                 table,
                 Some((&old, old_key.as_slice())),
                 None,
                 &mut result.stats,
+                retained,
+                limit,
             )?;
-            txn.delete(PhysicalTable::Rows, &old_key)?;
+            delete_primary(txn, &old_key, retained, limit)?;
             result.stats.row_writes += 1;
             drop(old_key);
             result.record(
@@ -1010,6 +1172,13 @@ fn modify_rows(
         bytes = surviving_bytes;
     }
     Ok(())
+}
+
+// The logical key is already included in retained. Storage creates a tagged
+// copy for the deletion while that key and the caller's rows are still live.
+fn delete_primary(txn: &mut TxnView, key: &[u8], retained: usize, limit: usize) -> Result<()> {
+    budget(retained.saturating_add(key.len()).saturating_add(1), limit)?;
+    txn.delete(PhysicalTable::Rows, key)
 }
 
 // Called with the memory available after retained targets and RETURNING rows.
@@ -1025,15 +1194,22 @@ fn store_updated_row(
     validate_row(table, new)?;
     let old_key = row_key(table, &old);
     let new_key = row_key(table, new);
-    budget(
-        row_allocation(&old, old.capacity())?
-            .saturating_add(row_size(new)?)
-            .saturating_add(old_key.len())
-            .saturating_add(new_key.len()),
-        limit,
-    )?;
-    if old_key != new_key {
-        prevent_orphans(txn, incoming, &old)?;
+    // Bytes retained across every rewrite below: both rows and both logical
+    // primary keys. The destination probe and the index rewrites add their
+    // native key forms beside this state.
+    let retained = row_allocation(&old, old.capacity())?
+        .saturating_add(row_size(new)?)
+        .saturating_add(old_key.len())
+        .saturating_add(new_key.len());
+    let destination_probe = old_key != new_key;
+    budget(retained, limit)?;
+    if destination_probe {
+        prevent_orphans(txn, incoming, &old, retained, limit)?;
+        // The native destination key is created only for the lookup.
+        budget(
+            retained.saturating_add(new_key.len().saturating_add(1)),
+            limit,
+        )?;
         stats.row_gets += 1;
         if exists(txn, PhysicalTable::Rows, &new_key)? {
             return Err(unique_error(&table.primary));
@@ -1046,11 +1222,18 @@ fn store_updated_row(
             continue;
         }
         stats.unique_gets += 1;
-        if exists(
-            txn,
-            PhysicalTable::Indexes,
-            &index_prefix(table, index, new),
-        )? {
+        // The rebuilt secondary prefix and its native lookup form stay live
+        // beside the old and new rows and their keys until the probe completes.
+        let prefix = index_prefix(table, index, new);
+        budget(
+            row_allocation(&old, old.capacity())?
+                .saturating_add(row_size(new)?)
+                .saturating_add(old_key.len())
+                .saturating_add(new_key.len())
+                .saturating_add(super::live_key_cost(&prefix)),
+            limit,
+        )?;
+        if exists(txn, PhysicalTable::Indexes, &prefix)? {
             return Err(unique_error(index));
         }
     }
@@ -1060,9 +1243,11 @@ fn store_updated_row(
         Some((&old, old_key.as_slice())),
         Some((new, new_key.as_slice())),
         stats,
+        retained,
+        limit,
     )?;
-    if old_key != new_key {
-        txn.delete(PhysicalTable::Rows, &old_key)?;
+    if destination_probe {
+        delete_primary(txn, &old_key, retained, limit)?;
         stats.row_writes += 1;
     }
     let changed = new != old.as_slice();
@@ -1072,7 +1257,7 @@ fn store_updated_row(
         let available = limit.saturating_sub(
             row_size(new)?
                 .saturating_add(size_of::<Vec<Value>>())
-                .saturating_add(new_key.len()),
+                .saturating_add(super::live_key_cost(&new_key)),
         );
         let encoded = encode_row_with_layout(new, &table.layout, available)?;
         txn.put(PhysicalTable::Rows, &new_key, &encoded)?;
@@ -1094,7 +1279,7 @@ fn store_payload(
     if changed {
         let live = row_size(row)?
             .saturating_add(size_of::<Vec<Value>>())
-            .saturating_add(key.len());
+            .saturating_add(super::live_key_cost(key));
         let encoded = encode_row_with_layout(row, &table.layout, limit.saturating_sub(live))?;
         txn.put(PhysicalTable::Rows, key, &encoded)?;
         stats.row_writes += 1;
@@ -1113,14 +1298,20 @@ fn modify_key_preserving_point(
 ) -> Result<()> {
     let table = &statement.target;
     let limit = txn.statement_limit();
-    if row_key(table, &row).as_slice() != key {
+    // The reconstructed comparison key, the caller key and the decoded row are
+    // live together during validation.
+    let expected = row_key(table, &row);
+    let mut bytes = row_size(&row)?
+        .saturating_add(size_of::<Vec<Value>>())
+        .saturating_add(key.len());
+    budget(bytes.saturating_add(expected.len()), limit)?;
+    if expected.as_slice() != key {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "row key disagrees with primary key values",
         ));
     }
-    let mut bytes = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
-    budget(bytes, limit)?;
+    drop(expected);
     let mut replacements = smallvec::SmallVec::<[(usize, Value); 4]>::new();
     for (column, expr) in assignments {
         let value = expr.eval(&row, params, &[])?.assign(table.types[*column])?;
@@ -1136,11 +1327,16 @@ fn modify_key_preserving_point(
         row[column] = value;
     }
     store_payload(txn, table, key, &row, changed, &mut result.stats, limit)?;
+    // The caller's point key stays live while RETURNING values are buffered.
     result.record(
         &statement.returning,
         &row,
         params,
-        limit.saturating_sub(row_size(&row)?.saturating_add(size_of::<Vec<Value>>())),
+        limit.saturating_sub(
+            row_size(&row)?
+                .saturating_add(size_of::<Vec<Value>>())
+                .saturating_add(key.len()),
+        ),
     )
 }
 
@@ -1155,14 +1351,20 @@ fn modify_primary_point(
 ) -> Result<()> {
     let table = &statement.target;
     let limit = txn.statement_limit();
-    if row_key(table, &row).as_slice() != key {
+    // The reconstructed comparison key, the caller key and the decoded row are
+    // live together during validation.
+    let expected = row_key(table, &row);
+    let mut bytes = row_size(&row)?
+        .saturating_add(size_of::<Vec<Value>>())
+        .saturating_add(key.len());
+    budget(bytes.saturating_add(expected.len()), limit)?;
+    if expected.as_slice() != key {
         return Err(Error::new(
             ErrorKind::Corrupt,
             "row key disagrees with primary key values",
         ));
     }
-    let mut bytes = row_size(&row)?.saturating_add(size_of::<Vec<Value>>());
-    budget(bytes, limit)?;
+    drop(expected);
     let mut replacements = smallvec::SmallVec::<[(usize, Value); 4]>::new();
     for (column, expr) in assignments {
         let value = expr.eval(&row, params, &[])?.assign(table.types[*column])?;
@@ -1199,6 +1401,7 @@ fn modify_primary_point(
                 push_col_key(&mut parent, &row[column], false);
             }
             result.stats.row_gets += 1;
+            budget(bytes.saturating_add(super::live_key_cost(&parent)), limit)?;
             if !exists(txn, PhysicalTable::Rows, &parent)? {
                 return Err(Error::new(
                     ErrorKind::ForeignKeyViolation,
@@ -1210,12 +1413,10 @@ fn modify_primary_point(
             if has_null(&row, &index.columns) || !index.columns.iter().any(|&c| column_changed(c)) {
                 continue;
             }
+            let prefix = index_prefix(table, index, &row);
+            budget(bytes.saturating_add(super::live_key_cost(&prefix)), limit)?;
             result.stats.unique_gets += 1;
-            if exists(
-                txn,
-                PhysicalTable::Indexes,
-                &index_prefix(table, index, &row),
-            )? {
+            if exists(txn, PhysicalTable::Indexes, &prefix)? {
                 return Err(unique_error(index));
             }
         }
@@ -1231,26 +1432,40 @@ fn modify_primary_point(
                 push_col_key(&mut old_prefix, value, table.columns[column].nullable);
             }
             if index.unique && !old_has_null {
-                budget(bytes.saturating_add(old_prefix.len()), limit)?;
+                budget(
+                    super::live_key_cost(&old_prefix).saturating_add(bytes),
+                    limit,
+                )?;
                 txn.delete(PhysicalTable::Indexes, &old_prefix)?;
                 result.stats.index_writes += 1;
                 result.stats.unique_writes += 1;
+                // Release the deleted prefix before budgeting the replacement.
+                drop(old_prefix);
             } else {
                 let mut old_idx_key = old_prefix;
                 old_idx_key.extend_from_slice(&key[8..]);
-                budget(bytes.saturating_add(old_idx_key.len()), limit)?;
+                budget(
+                    super::live_key_cost(&old_idx_key).saturating_add(bytes),
+                    limit,
+                )?;
                 txn.delete(PhysicalTable::Indexes, &old_idx_key)?;
                 result.stats.index_writes += 1;
             }
             if index.unique && !has_null(&row, &index.columns) {
                 let new_prefix = index_prefix(table, index, &row);
-                budget(bytes.saturating_add(new_prefix.len()), limit)?;
+                budget(
+                    super::live_key_cost(&new_prefix).saturating_add(bytes),
+                    limit,
+                )?;
                 txn.put(PhysicalTable::Indexes, &new_prefix, &key[8..])?;
                 result.stats.index_writes += 1;
                 result.stats.unique_writes += 1;
             } else {
                 let new_idx_key = index_key(table, index, &row, key);
-                budget(bytes.saturating_add(new_idx_key.len()), limit)?;
+                budget(
+                    super::live_key_cost(&new_idx_key).saturating_add(bytes),
+                    limit,
+                )?;
                 txn.put(PhysicalTable::Indexes, &new_idx_key, b"")?;
                 result.stats.index_writes += 1;
             }
@@ -1259,18 +1474,23 @@ fn modify_primary_point(
         drop(old_changed);
         let live = row_allocation(&row, row.capacity())?
             .saturating_add(size_of::<Vec<Value>>())
-            .saturating_add(key.len());
+            .saturating_add(super::live_key_cost(key));
         let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
         txn.put(PhysicalTable::Rows, key, &encoded)?;
         result.stats.row_writes += 1;
     } else {
         drop(old_changed);
     }
+    // The caller's point key stays live while RETURNING values are buffered.
     result.record(
         &statement.returning,
         &row,
         params,
-        limit.saturating_sub(row_size(&row)?.saturating_add(size_of::<Vec<Value>>())),
+        limit.saturating_sub(
+            row_size(&row)?
+                .saturating_add(size_of::<Vec<Value>>())
+                .saturating_add(key.len()),
+        ),
     )
 }
 
@@ -1280,6 +1500,8 @@ fn apply_indexes(
     old: Option<(&[Value], &[u8])>,
     new: Option<(&[Value], &[u8])>,
     stats: &mut StatementStats,
+    retained: usize,
+    limit: usize,
 ) -> Result<()> {
     for index in &table.indexes {
         let same_cols = old.zip(new).is_some_and(|((old_row, _), (new_row, _))| {
@@ -1294,30 +1516,30 @@ fn apply_indexes(
         if let Some((row, pk)) = old {
             if index.unique && !has_null(row, &index.columns) {
                 if !same_cols || new.is_none() {
-                    txn.delete(PhysicalTable::Indexes, &index_prefix(table, index, row))?;
+                    let entry = index_prefix(table, index, row);
+                    budget(retained.saturating_add(super::live_key_cost(&entry)), limit)?;
+                    txn.delete(PhysicalTable::Indexes, &entry)?;
                     stats.index_writes += 1;
                     stats.unique_writes += 1;
                 }
             } else {
-                txn.delete(PhysicalTable::Indexes, &index_key(table, index, row, pk))?;
+                let entry = index_key(table, index, row, pk);
+                budget(retained.saturating_add(super::live_key_cost(&entry)), limit)?;
+                txn.delete(PhysicalTable::Indexes, &entry)?;
                 stats.index_writes += 1;
             }
         }
         if let Some((row, pk)) = new {
             if index.unique && !has_null(row, &index.columns) {
-                txn.put(
-                    PhysicalTable::Indexes,
-                    &index_prefix(table, index, row),
-                    &pk[8..],
-                )?;
+                let entry = index_prefix(table, index, row);
+                budget(retained.saturating_add(super::live_key_cost(&entry)), limit)?;
+                txn.put(PhysicalTable::Indexes, &entry, &pk[8..])?;
                 stats.index_writes += 1;
                 stats.unique_writes += 1;
             } else {
-                txn.put(
-                    PhysicalTable::Indexes,
-                    &index_key(table, index, row, pk),
-                    b"",
-                )?;
+                let entry = index_key(table, index, row, pk);
+                budget(retained.saturating_add(super::live_key_cost(&entry)), limit)?;
+                txn.put(PhysicalTable::Indexes, &entry, b"")?;
                 stats.index_writes += 1;
             }
         }

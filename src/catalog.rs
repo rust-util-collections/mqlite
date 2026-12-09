@@ -132,6 +132,7 @@ fn validate_table(table: &Table) -> Result<()> {
     let count = table.columns.len();
     if table.id == 0
         || table.name.is_empty()
+        || table.name.contains('\0')
         || count == 0
         || count > 1024
         || table.types.len() != count
@@ -147,11 +148,9 @@ fn validate_table(table: &Table) -> Result<()> {
         return Err(corrupt("invalid table descriptor"));
     }
     let mut names = HashSet::new();
-    if !table
-        .columns
-        .iter()
-        .all(|column| !column.name.is_empty() && names.insert(&column.name))
-    {
+    if !table.columns.iter().all(|column| {
+        !column.name.is_empty() && !column.name.contains('\0') && names.insert(&column.name)
+    }) {
         return Err(corrupt("invalid or duplicate column in catalog"));
     }
     let mut ids = HashSet::new();
@@ -159,6 +158,7 @@ fn validate_table(table: &Table) -> Result<()> {
         let mut columns = HashSet::new();
         if index.id == 0
             || index.name.is_empty()
+            || index.name.contains('\0')
             || !ids.insert(index.id)
             || index.columns.is_empty()
             || !index

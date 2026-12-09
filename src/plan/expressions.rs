@@ -55,6 +55,7 @@ pub(super) struct Binder<'a> {
     params: Params<'a>,
     aggregate_slots: HashMap<Aggregate, usize>,
     allow_aggregate: bool,
+    grouping: bool,
     stored: bool,
 }
 
@@ -66,6 +67,7 @@ impl<'a> Binder<'a> {
             params,
             aggregate_slots: HashMap::new(),
             allow_aggregate: false,
+            grouping: false,
             stored: false,
         }
     }
@@ -131,6 +133,19 @@ impl<'a> Binder<'a> {
         self.allow_aggregate = allow;
     }
 
+    /// Bind a GROUP BY expression. Supported aggregates are recognized so they
+    /// receive a grouping error instead of the generic unsupported-function
+    /// classification, but no aggregate slot is registered for a grouping key.
+    pub(super) fn group_key(&mut self, expr: &ast::Expr) -> Result<Expr> {
+        let previous = self.allow_aggregate;
+        self.allow_aggregate = true;
+        self.grouping = true;
+        let result = self.bind(expr);
+        self.grouping = false;
+        self.allow_aggregate = previous;
+        result
+    }
+
     pub(super) fn predicate(&mut self, expr: &ast::Expr) -> Result<Expr> {
         let bound = self.bind(expr)?;
         require_boolean(bound.ty)?;
@@ -149,7 +164,7 @@ impl<'a> Binder<'a> {
                 }
                 ast::SelectItem::ExprWithAlias { expr, alias } => {
                     result.push(Projection {
-                        name: sql::identifier(alias),
+                        name: sql::identifier_checked(alias)?,
                         expr: self.bind(expr)?,
                     });
                 }
@@ -193,9 +208,11 @@ impl<'a> Binder<'a> {
     pub(super) fn bind(&mut self, expr: &ast::Expr) -> Result<Expr> {
         use ast::Expr as A;
         let (kind, ty) = match expr {
-            A::Identifier(ident) => return self.resolve(None, &sql::identifier(ident)),
+            A::Identifier(ident) => return self.resolve(None, &sql::identifier_checked(ident)?),
             A::CompoundIdentifier(ids) if ids.len() == 2 => {
-                return self.resolve(Some(&sql::identifier(&ids[0])), &sql::identifier(&ids[1]));
+                let qualifier = sql::identifier_checked(&ids[0])?;
+                let name = sql::identifier_checked(&ids[1])?;
+                return self.resolve(Some(&qualifier), &name);
             }
             A::Nested(child) => return self.bind(child),
             A::Value(value) => return self.literal(&value.value),
@@ -385,9 +402,15 @@ impl<'a> Binder<'a> {
         if name == "coalesce" {
             return self.coalesce(&args.args);
         }
-        if !self.allow_aggregate {
+        // Any supported aggregate in a GROUP BY key is a grouping error,
+        // including one nested inside another aggregate. Validate the call
+        // first so malformed forms keep their arity (`0A000`), missing-column
+        // (`42703`) and input-type (`0A000`) classifications; the grouping
+        // error then precedes aggregate-slot registration.
+        if !self.allow_aggregate && !self.grouping {
             return Err(Error::not_implemented("aggregate in this expression"));
         }
+        let allow = self.allow_aggregate;
         self.allow_aggregate = false;
         let aggregate = match (name.as_str(), args.args.as_slice()) {
             ("count", [ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Wildcard)]) => {
@@ -418,7 +441,13 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(Error::not_implemented("SQL function")),
         };
-        self.allow_aggregate = true;
+        self.allow_aggregate = allow;
+        if self.grouping {
+            return Err(Error::new(
+                ErrorKind::Grouping,
+                "aggregate cannot be a GROUP BY key",
+            ));
+        }
         let ty = match &aggregate {
             Aggregate::Min(expr) | Aggregate::Max(expr) => expr.ty,
             Aggregate::Count(_) | Aggregate::Sum(_) => Some(SqlType::BigInt),
@@ -509,9 +538,9 @@ fn output_name(mut expr: &ast::Expr) -> Result<String> {
     let mut cast_type = None;
     loop {
         match expr {
-            ast::Expr::Identifier(ident) => return Ok(sql::identifier(ident)),
+            ast::Expr::Identifier(ident) => return sql::identifier_checked(ident),
             ast::Expr::CompoundIdentifier(ids) if ids.len() == 2 => {
-                return Ok(sql::identifier(&ids[1]));
+                return sql::identifier_checked(&ids[1]);
             }
             ast::Expr::Function(function) => return sql::object_name(&function.name),
             ast::Expr::Nested(inner) => expr = inner,

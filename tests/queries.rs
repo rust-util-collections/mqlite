@@ -1236,6 +1236,11 @@ fn postgres_escape_strings_decode_multibyte_utf8_and_surrogate_pairs() -> mqlite
         (r"SELECT E'\u12'", "22025"),
         (r"SELECT E'\U1234'", "22025"),
         (r"SELECT E'unterminated", "42601"),
+        // A malformed exponent prefix must be reported as a syntax error before
+        // the escape decoding can surface a lower-precedence literal error.
+        (r"SELECT 1E'\x00'", "42601"),
+        (r"SELECT 1e'\x00'", "42601"),
+        (r"SELECT 1.0E'\uZZZZ'", "42601"),
     ] {
         let err = c.query_optional(sql, &[]).unwrap_err();
         assert_eq!(err.sqlstate(), Some(state), "{sql}: {err}");
@@ -1376,5 +1381,413 @@ fn integer_and_boolean_casts_trim_vertical_tabs_but_not_non_ascii_spaces() -> mq
         );
         assert_eq!(err.sqlstate(), Some("22P02"), "{sql}");
     }
+    Ok(())
+}
+
+#[test]
+fn escape_strings_respect_identifier_and_numeric_token_boundaries() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("escape_boundaries"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(a$b$c INTEGER PRIMARY KEY, s TEXT)", &[])?;
+    c.execute("INSERT INTO t VALUES (1, 'hi')", &[])?;
+
+    // MQ-0177: dollar signs inside unquoted identifiers are not dollar quotes.
+    assert_eq!(
+        c.query_optional("SELECT a$b$c, E'hi' FROM t", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(1), Value::Text("hi".to_owned())]
+    );
+    assert_eq!(
+        c.query_optional("SELECT E'hi', a$b$c FROM t", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text("hi".to_owned()), Value::Integer(1)]
+    );
+    assert_eq!(
+        c.query_optional("SELECT 1 AS a$$, E'REAL', '$$ E''x'", &[])?
+            .unwrap()
+            .values(),
+        &[
+            Value::Integer(1),
+            Value::Text("REAL".to_owned()),
+            Value::Text("$$ E'x".to_owned()),
+        ]
+    );
+    c.execute(
+        "CREATE TABLE predicate(a$$ INTEGER PRIMARY KEY, s TEXT)",
+        &[],
+    )?;
+    c.execute("INSERT INTO predicate VALUES (7, 'hi')", &[])?;
+    assert_eq!(
+        c.query_optional("SELECT a$$ FROM predicate WHERE s = E'hi'", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(7)]
+    );
+
+    // Controls: ordinary escape strings, digits, dollar quotes and parameters.
+    for (sql, expected) in [
+        ("SELECT E'hi'", "hi"),
+        ("SELECT E'hi' AS a1", "hi"),
+        ("SELECT $tag$E'x'$tag$", "E'x'"),
+        ("SELECT $$hi$$", "hi"),
+        ("SELECT 'a$b'", "a$b"),
+    ] {
+        assert_eq!(
+            c.query_optional(sql, &[])?.unwrap().get(0),
+            Some(ValueRef::Text(expected)),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        c.query_optional("SELECT E'hi', $1::TEXT", &[ValueRef::Text("x")])?
+            .unwrap()
+            .values(),
+        &[Value::Text("hi".to_owned()), Value::Text("x".to_owned())]
+    );
+
+    // MQ-0186: a numeric token immediately before E'... is a syntax error.
+    for sql in ["SELECT 1E'a'", "SELECT 1e'a'", "SELECT 1.0E'a'"] {
+        let error = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql}");
+        assert_eq!(error.sqlstate(), Some("42601"), "{sql}");
+    }
+
+    // An identifier ending in a digit absorbs the following `E`, which is
+    // therefore part of a typed-literal name, not an escape-string prefix.
+    for sql in [
+        "SELECT x1E'a'",
+        "SELECT a1E'a'",
+        "SELECT a1e'a'",
+        "SELECT _1E'x'",
+        "SELECT t.a1E'x'",
+    ] {
+        let error = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), mqlite::ErrorKind::NotImplemented, "{sql}");
+        assert_eq!(error.sqlstate(), Some("0A000"), "{sql}");
+    }
+    // Hex and `L`-suffixed numeric tokens also absorb a trailing `E`; the
+    // remainder is malformed SQL, not an internal state error.
+    for sql in [
+        "SELECT 0x1E'a'",
+        "SELECT 0x1e'x'",
+        "SELECT 1LE'a'",
+        "SELECT 1$$ E'x'$$",
+        "SELECT 1.0$$ E'x'$$",
+        "SELECT $$abc$$E'x'",
+    ] {
+        let error = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql}");
+        assert_eq!(error.sqlstate(), Some("42601"), "{sql}");
+    }
+
+    // Non-ASCII characters are identifier parts just like in the tokenizer.
+    c.execute(
+        "CREATE TABLE nonascii(\"\u{20ac}$b$c\" INTEGER PRIMARY KEY, s TEXT)",
+        &[],
+    )?;
+    c.execute("INSERT INTO nonascii VALUES (1, 'hi')", &[])?;
+    assert_eq!(
+        c.query_optional("SELECT \u{20ac}$b$c, E'hi' FROM nonascii", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Integer(1), Value::Text("hi".to_owned())]
+    );
+    assert_eq!(
+        c.query_optional("SELECT E'hi', \u{20ac}$b$c FROM nonascii", &[])?
+            .unwrap()
+            .values(),
+        &[Value::Text("hi".to_owned()), Value::Integer(1)]
+    );
+    assert_eq!(
+        c.query_optional("SELECT 1 AS a\u{1f4be}$$, E'REAL', '$$ E''x'", &[])?
+            .unwrap()
+            .values(),
+        &[
+            Value::Integer(1),
+            Value::Text("REAL".to_owned()),
+            Value::Text("$$ E'x".to_owned()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn supported_aggregates_in_group_by_are_grouping_errors() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("grouping_keys"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)", &[])?;
+    c.execute("INSERT INTO t VALUES (1, 10), (2, 10), (3, 20)", &[])?;
+
+    for sql in [
+        "SELECT id FROM t GROUP BY MAX(id)",
+        "SELECT id FROM t GROUP BY COUNT(*)",
+        "SELECT id FROM t GROUP BY MAX(id) + 1",
+        "SELECT MAX(id) FROM t GROUP BY 1",
+        "SELECT MAX(id) AS m FROM t GROUP BY m",
+        // A nested aggregate in the grouping key reaches the same grouping
+        // classification instead of an unsupported-aggregate error.
+        "SELECT id FROM t GROUP BY COUNT(MAX(id))",
+        "SELECT id FROM t GROUP BY SUM(MAX(id))",
+    ] {
+        let error = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), mqlite::ErrorKind::Grouping, "{sql}");
+        assert_eq!(error.sqlstate(), Some("42803"), "{sql}");
+    }
+    // An unsupported function keeps its own classification.
+    let error = c
+        .query_optional("SELECT id FROM t GROUP BY ABS(id)", &[])
+        .unwrap_err();
+    assert_eq!(error.kind(), mqlite::ErrorKind::NotImplemented);
+    assert_eq!(error.sqlstate(), Some("0A000"));
+
+    // The call is validated before the grouping classification, so malformed
+    // aggregates keep their arity, missing-column and input-type errors.
+    let error = c
+        .query_optional("SELECT id FROM t GROUP BY MAX(no_such_col)", &[])
+        .unwrap_err();
+    assert_eq!(error.kind(), mqlite::ErrorKind::ColumnNotFound);
+    assert_eq!(error.sqlstate(), Some("42703"));
+    for sql in [
+        "SELECT id FROM t GROUP BY MAX()",
+        "SELECT id FROM t GROUP BY MAX(1, 2)",
+        "SELECT id FROM t GROUP BY SUM('x')",
+    ] {
+        let error = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), mqlite::ErrorKind::NotImplemented, "{sql}");
+        assert_eq!(error.sqlstate(), Some("0A000"), "{sql}");
+    }
+
+    let mut rows = c.query(
+        "SELECT n, COUNT(*), MAX(id) FROM t GROUP BY n ORDER BY n",
+        &[],
+    )?;
+    let mut values = Vec::new();
+    while let Some(row) = rows.next_row()? {
+        values.push(row.to_owned().values().to_vec());
+    }
+    assert_eq!(
+        values,
+        vec![
+            vec![Value::Integer(10), Value::BigInt(2), Value::Integer(2)],
+            vec![Value::Integer(20), Value::BigInt(1), Value::Integer(3)],
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn nul_bytes_in_delimited_identifiers_are_syntax_errors() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("nul_identifiers"), Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE base(id INTEGER PRIMARY KEY, v INTEGER)", &[])?;
+
+    for sql in [
+        "CREATE TABLE \"a\0b\"(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE ok(\"x\0y\" INTEGER PRIMARY KEY)",
+        "CREATE INDEX \"i\0x\" ON base(v)",
+        // The parser also accepts a single-quoted token as an identifier.
+        "CREATE TABLE 'a\0b'(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE via_literal('x\0y' INTEGER PRIMARY KEY)",
+    ] {
+        let error = c.execute(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql:?}");
+        assert_eq!(error.sqlstate(), Some("42601"), "{sql:?}");
+    }
+    let error = c
+        .prepare("CREATE TABLE 'a\0b'(id INTEGER PRIMARY KEY)")
+        .err()
+        .unwrap();
+    assert_eq!(error.sqlstate(), Some("42601"));
+    let error = c.execute("CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CONSTRAINT 'a\0b' CHECK(id > 0))", &[]).unwrap_err();
+    assert_eq!(error.sqlstate(), Some("42601"));
+    for sql in [
+        "SELECT 1 AS 'a\0b'",
+        "SELECT base.'a\0b' FROM base",
+        "SELECT id FROM 'a\0b'",
+        "INSERT INTO 'a\0b' VALUES (1)",
+        "INSERT INTO base('a\0b') VALUES (1)",
+        "UPDATE 'a\0b' SET id = 1",
+        "UPDATE base SET 'a\0b' = 1",
+        "DELETE FROM 'a\0b'",
+        "CREATE INDEX ix ON base(base.'a\0b')",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(COALESCE(base.'a\0b', 1) > 0))",
+        "CREATE INDEX 'a\0b' ON base(v)",
+        "CREATE INDEX ix ON 'a\0b'(v)",
+        "DROP TABLE IF EXISTS 'a\0b'",
+        "EXPLAIN CREATE TABLE 'a\0b'(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' > 0))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, UNIQUE(id) INCLUDE ('a\0b'))",
+        "INSERT INTO base VALUES (1, 1) ON CONFLICT ON CONSTRAINT 'a\0b' DO NOTHING",
+    ] {
+        assert_eq!(
+            c.prepare(sql)
+                .err()
+                .unwrap_or_else(|| panic!("accepted {sql:?}"))
+                .sqlstate(),
+            Some("42601"),
+            "{sql:?}"
+        );
+    }
+    // Check key lists and expressions even when IF NOT EXISTS skips DDL.
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(CASE WHEN id > 0 THEN base.'a\0b' ELSE 1 END > 0))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' IS UNKNOWN))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' IS NOT UNKNOWN))",
+        "CREATE INDEX ix ON base('a\0b')",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER, PRIMARY KEY ('a\0b'))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER, UNIQUE ('a\0b'))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER, CHECK(CASE base.'a\0b' WHEN 1 THEN 2 ELSE 3 END > 0))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER, CHECK(CASE WHEN base.'a\0b' > 0 THEN 1 ELSE 2 END > 0))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER, CHECK(CASE WHEN id > 0 THEN 1 ELSE base.'a\0b' END > 0))",
+    ] {
+        assert_eq!(
+            c.prepare(sql)
+                .err()
+                .unwrap_or_else(|| panic!("accepted {sql:?}"))
+                .sqlstate(),
+            Some("42601"),
+            "{sql:?}"
+        );
+        assert_eq!(
+            c.execute(sql, &[])
+                .err()
+                .unwrap_or_else(|| panic!("accepted {sql:?}"))
+                .sqlstate(),
+            Some("42601"),
+            "{sql:?}"
+        );
+    }
+    for sql in [
+        "SELECT 'a\0b'.* FROM base",
+        "INSERT INTO base AS 'a\0b' VALUES (1, 1)",
+        "INSERT INTO base VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET 'a\0b' = 1",
+        "INSERT INTO base VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = base.'a\0b'",
+        "SELECT id FROM base UNION SELECT base.'a\0b' FROM base",
+        "SELECT id FROM base AS b JOIN base AS c ON b.id = c.'a\0b'",
+        "SELECT id FROM base AS b('a\0b')",
+        "SELECT id FROM base ORDER BY base.'a\0b'",
+    ] {
+        assert_eq!(
+            c.prepare(sql)
+                .err()
+                .unwrap_or_else(|| panic!("accepted {sql:?}"))
+                .sqlstate(),
+            Some("42601"),
+            "{sql:?}"
+        );
+    }
+    let derived_control = "SELECT id FROM (SELECT id FROM base) AS d('ab')";
+    c.prepare(derived_control)?;
+    let derived = "SELECT id FROM (SELECT id FROM base) AS d('a\0b')";
+    let error = c
+        .prepare(derived)
+        .err()
+        .unwrap_or_else(|| panic!("accepted {derived:?}"));
+    assert_eq!(error.sqlstate(), Some("42601"), "{derived:?}");
+    assert!(
+        error.to_string().contains("NUL byte in quoted identifier"),
+        "{derived:?}: {error}"
+    );
+    let sql = "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' > 0))";
+    assert_eq!(c.execute(sql, &[]).unwrap_err().sqlstate(), Some("42601"));
+    let nested = "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(COALESCE(base.'a\0b', 1) > 0))";
+    assert_eq!(
+        c.execute(nested, &[]).unwrap_err().sqlstate(),
+        Some("42601")
+    );
+    // Failed DDL leaves no catalog object behind.
+    assert_eq!(c.table_names()?, vec!["base".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn nul_bytes_in_text_literals_are_invalid_parameters() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(&dir.path().join("nul_literals"), Default::default())?;
+    let mut c = db.connect()?;
+    // Identifier positions stay `Syntax`, but an ordinary, escape-string or
+    // dollar-quoted TEXT literal reaches binder validation and reports the
+    // unsupported value instead.
+    for (sql, context) in [
+        ("SELECT 'a\u{0}b'", "ordinary literal"),
+        ("SELECT E'a\u{0}b'", "escape-string literal"),
+        ("SELECT $$a\u{0}b$$", "dollar-quoted literal"),
+    ] {
+        let error = c.query_optional(sql, &[]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            mqlite::ErrorKind::InvalidParameter,
+            "{context}"
+        );
+        assert_eq!(error.sqlstate(), Some("22023"), "{context}");
+    }
+    // A NUL in an identifier position is still a syntax error.
+    let sql = "CREATE TABLE \"a\u{0}b\"(id INTEGER PRIMARY KEY)";
+    let error = c.execute(sql, &[]).unwrap_err();
+    assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql:?}");
+    assert_eq!(error.sqlstate(), Some("42601"), "{sql:?}");
+    Ok(())
+}
+
+#[test]
+fn nul_bytes_in_non_name_identifier_positions_are_syntax_errors() -> mqlite::Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_new(
+        &dir.path().join("nul_identifier_positions"),
+        Default::default(),
+    )?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)", &[])?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER)", &[])?;
+
+    // Single-quoted tokens the parser accepts as identifiers in constraint,
+    // foreign-key and conflict-target positions must be rejected as syntax.
+    for sql in [
+        "CREATE TABLE c1(id INTEGER CONSTRAINT 'a\u{0}b' PRIMARY KEY)",
+        "CREATE TABLE c2(id INTEGER PRIMARY KEY, u INTEGER, CONSTRAINT 'a\u{0}b' UNIQUE(u))",
+        "CREATE TABLE c3(id INTEGER PRIMARY KEY, CONSTRAINT 'a\u{0}b' CHECK(id > 0))",
+        "CREATE TABLE c4(id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY ('a\u{0}b') REFERENCES p(id))",
+        "CREATE TABLE c5(id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY (x) REFERENCES p('a\u{0}b'))",
+        "CREATE TABLE c6(id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY (x) REFERENCES p(id), CONSTRAINT 'a\u{0}b' CHECK(id > 0))",
+    ] {
+        let prepared_error = c.prepare(sql).err().unwrap();
+        assert_eq!(prepared_error.sqlstate(), Some("42601"), "{sql:?}");
+        let error = c.execute(sql, &[]).unwrap_err();
+        assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql:?}");
+        assert_eq!(error.sqlstate(), Some("42601"), "{sql:?}");
+    }
+    assert_eq!(
+        c.prepare("INSERT INTO t VALUES (1, 1) ON CONFLICT ('a\u{0}b') DO NOTHING")
+            .err()
+            .unwrap()
+            .sqlstate(),
+        Some("42601")
+    );
+    let error = c
+        .execute(
+            "INSERT INTO t VALUES (1, 1) ON CONFLICT ('a\u{0}b') DO NOTHING",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), mqlite::ErrorKind::Syntax);
+    assert_eq!(error.sqlstate(), Some("42601"));
+    let sql = "SELECT t.'a\u{0}b' FROM t";
+    let error = c.query_optional(sql, &[]).unwrap_err();
+    assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql:?}");
+    assert_eq!(error.sqlstate(), Some("42601"), "{sql:?}");
+    c.execute("BEGIN", &[])?;
+    let error = c.execute("SAVEPOINT 'a\u{0}b'", &[]).unwrap_err();
+    assert_eq!(error.kind(), mqlite::ErrorKind::Syntax);
+    assert_eq!(error.sqlstate(), Some("42601"));
+    c.execute("ROLLBACK", &[])?;
+
+    let mut names = c.table_names()?;
+    names.sort();
+    assert_eq!(names, vec!["p".to_owned(), "t".to_owned()]);
     Ok(())
 }

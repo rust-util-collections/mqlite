@@ -247,3 +247,95 @@ fn export_is_a_committed_snapshot_even_while_writer_has_private_changes()
     );
     Ok(())
 }
+
+#[test]
+fn logical_roundtrip_preserves_quoted_identifiers() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source_path = dir.path().join("source");
+    let source = Database::create_new(&source_path, DatabaseOptions::default())?;
+    {
+        let mut c = source.connect()?;
+        c.execute(
+            "CREATE TABLE \"Quoted Name\"(\"Key Col\" INTEGER PRIMARY KEY, \"Value Col\" TEXT)",
+            &[],
+        )?;
+        c.execute("INSERT INTO \"Quoted Name\" VALUES (1, 'kept')", &[])?;
+    }
+    let export = dir.path().join("quoted.export");
+    source.export_logical(&export)?;
+    source.close()?;
+
+    let target = Database::import_logical(
+        &export,
+        &dir.path().join("target"),
+        DatabaseOptions::default(),
+    )?;
+    let mut c = target.connect()?;
+    assert_eq!(c.table_names()?, vec!["Quoted Name".to_owned()]);
+    assert_eq!(
+        c.query_optional(
+            "SELECT \"Value Col\" FROM \"Quoted Name\" WHERE \"Key Col\" = 1",
+            &[]
+        )?
+        .unwrap()
+        .get(0),
+        Some(ValueRef::Text("kept"))
+    );
+    // MQ-0184: the actual EXPLAIN TEXT result is valid to rebind as a parameter.
+    let explain = c
+        .query_optional("EXPLAIN SELECT \"Key Col\" FROM \"Quoted Name\"", &[])?
+        .unwrap();
+    let Some(ValueRef::Text(plan)) = explain.get(0) else {
+        panic!("EXPLAIN must return text");
+    };
+    assert!(!plan.contains('\0'));
+    let bound = c
+        .query_optional("SELECT $1::TEXT", &[ValueRef::Text(plan)])?
+        .unwrap();
+    assert_eq!(bound.get(0), Some(ValueRef::Text(plan)));
+    drop(c);
+    target.close()?;
+    Ok(())
+}
+
+#[test]
+fn logical_import_rejects_nul_descriptor_names_without_publishing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = Database::create_new(&dir.path().join("source"), DatabaseOptions::default())?;
+    {
+        let mut c = source.connect()?;
+        c.execute("CREATE TABLE nulprobe_target(id INTEGER PRIMARY KEY)", &[])?;
+    }
+    let export = dir.path().join("nul.export");
+    source.export_logical(&export)?;
+    source.close()?;
+
+    let mut bytes = std::fs::read(&export)?;
+    // One table descriptor follows the fixed header and its u32 length prefix.
+    let header =
+        b"mqlite-logical-v1".len() + size_of::<u32>() + size_of::<u64>() * 2 + size_of::<u64>();
+    let length = u32::from_be_bytes(bytes[header..header + 4].try_into()?) as usize;
+    let descriptor_start = header + 4;
+    let descriptor = &bytes[descriptor_start..descriptor_start + length];
+    let name = b"nulprobe_target";
+    let offset = descriptor
+        .windows(name.len())
+        .position(|window| window == name)
+        .expect("table name in descriptor");
+    bytes[descriptor_start + offset] = 0;
+
+    let body_end = bytes.len() - 32;
+    let checksum = Sha256::digest(&bytes[..body_end]);
+    bytes[body_end..].copy_from_slice(&checksum);
+    let broken = dir.path().join("broken.export");
+    std::fs::write(&broken, &bytes)?;
+
+    let destination = dir.path().join("rejected");
+    let error =
+        Database::import_logical(&broken, &destination, DatabaseOptions::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Corrupt);
+    assert_eq!(error.sqlstate(), Some("XX001"));
+    assert!(!destination.exists());
+    Ok(())
+}

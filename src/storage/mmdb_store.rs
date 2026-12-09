@@ -26,6 +26,19 @@ type Edits = BTreeMap<Key, Option<Vec<u8>>>;
 
 const FIRST_UNKNOWN_SPACE: u8 = PhysicalTable::Indexes as u8 + 1;
 
+/// Bound the encoded row together with the caller's logical key and the native
+/// key built for the pinned lookup while all three coexist.
+fn budget_pinned(key_live: usize, value_len: usize, limit: usize) -> Result<()> {
+    if key_live.saturating_add(value_len) > limit {
+        Err(Error::new(
+            ErrorKind::ResourceLimit,
+            "statement memory budget exceeded",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn storage_error(error: mmdb::Error) -> Error {
     let kind = match error.kind() {
         mmdb::ErrorKind::Corruption => ErrorKind::Corrupt,
@@ -123,9 +136,14 @@ impl Published {
         &self,
         table: PhysicalTable,
         suffix: &[u8],
+        limit: usize,
     ) -> Result<Option<PinnedBytes>> {
         let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
         native_key.extend_from_slice(suffix);
+        // The caller's logical key and this native key stay live beside the
+        // encoded row while the storage callback projects it, so bound all three
+        // here where the native key still exists.
+        let key_live = suffix.len().saturating_add(native_key.len());
         let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
         let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
         let (cached, admit) = if cacheable {
@@ -134,6 +152,7 @@ impl Published {
             (None, false)
         };
         if let Some(bytes) = cached {
+            budget_pinned(key_live, bytes.len(), limit)?;
             return Ok(Some(PinnedBytes::Cached(bytes)));
         }
         let options = self
@@ -144,26 +163,42 @@ impl Published {
         if cacheable {
             // Borrow cold SST blocks via MMDB's thread-local scratch buffer
             // instead of allocating a transient 8 KiB `Arc<Vec<u8>>` block.
-            return self
+            let mut needs_native_pin = false;
+            let copied = self
                 .db
-                .with_value(&options, &native_key, |value| {
-                    Ok(value.map(|bytes| {
-                        let cached = if admit {
-                            self.cache
-                                .insert_point(self.epoch, &native_key, bytes)
-                                .unwrap_or_else(|| CachedValue::new(bytes))
-                        } else {
-                            CachedValue::new(bytes)
-                        };
-                        PinnedBytes::Cached(cached)
-                    }))
+                .with_value(&options, &native_key, |value| -> Result<_> {
+                    let Some(bytes) = value else {
+                        return Ok(None);
+                    };
+                    budget_pinned(key_live, bytes.len(), limit)?;
+                    // If only one copy fits, release the borrowed slice and pin the
+                    // same row from this immutable snapshot below.
+                    if bytes.len() > limit.saturating_sub(key_live).saturating_sub(bytes.len()) {
+                        needs_native_pin = true;
+                        return Ok(None);
+                    }
+                    let cached = if admit {
+                        self.cache
+                            .insert_point(self.epoch, &native_key, bytes)
+                            .unwrap_or_else(|| CachedValue::new(bytes))
+                    } else {
+                        CachedValue::new(bytes)
+                    };
+                    Ok(Some(PinnedBytes::Cached(cached)))
                 })
-                .map_err(storage_error)?;
+                .map_err(storage_error)??;
+            if !needs_native_pin {
+                return Ok(copied);
+            }
         }
         let value = self
             .db
             .get_pinned_with_options(&options, &native_key)
             .map_err(storage_error)?;
+        if let Some(bytes) = &value {
+            let bytes: &[u8] = bytes.as_ref();
+            budget_pinned(key_live, bytes.len(), limit)?;
+        }
         Ok(value.map(PinnedBytes::Native))
     }
 
@@ -2189,9 +2224,10 @@ impl StorageTxn {
         &self,
         table: PhysicalTable,
         key: &[u8],
+        limit: usize,
     ) -> Result<Option<PinnedBytes>> {
         match self {
-            Self::Read(root) => root.get_pinned(table, key),
+            Self::Read(root) => root.get_pinned(table, key, limit),
             Self::Write(_) => Err(Error::new(
                 ErrorKind::InvalidState,
                 "borrowed row requires a read snapshot",
@@ -2835,6 +2871,29 @@ impl RangeCursor {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cold_point_read_pins_natively_when_only_one_row_copy_fits() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let options = DatabaseOptions::default();
+        let store = Store::create_new(&path, &options)?;
+        let write = store.begin_write()?;
+        let payload = [7; 96];
+        write.put(PhysicalTable::Rows, b"row", &payload)?;
+        write.commit()?;
+        store.close()?;
+
+        let store = Store::open(&path, &options)?;
+        let read = store.begin_read()?;
+        let cap = payload.len() + 3 + 4; // logical and tagged native keys
+        let pin = read.read_pinned(PhysicalTable::Rows, b"row", cap)?.unwrap();
+        assert!(matches!(pin, PinnedBytes::Native(_)));
+        assert_eq!(pin.as_slice(), &payload);
+        drop(pin);
+        drop(read);
+        store.close()
+    }
 
     #[test]
     fn native_edit_limits_include_the_table_prefix_and_allow_exact_fits() -> Result<()> {

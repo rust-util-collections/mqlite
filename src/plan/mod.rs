@@ -620,7 +620,7 @@ fn relation(factor: &ast::TableFactor, catalog: &CatalogView<'_>) -> Result<(Arc
         if !alias.columns.is_empty() || alias.at.is_some() {
             return Err(Error::not_implemented("column alias list"));
         }
-        sql::identifier(&alias.name)
+        sql::identifier_checked(&alias.name)?
     } else {
         name
     };
@@ -815,10 +815,10 @@ fn group_expression(
     let expression = if let Some(position) = projection_position(ast, "GROUP BY")? {
         projected_position(projection, position, "GROUP BY")?
     } else if let ast::Expr::Identifier(identifier) = ast {
-        match binder.bind(ast) {
+        match binder.group_key(ast) {
             Ok(expression) => expression,
             Err(error) if error.kind() == ErrorKind::ColumnNotFound => {
-                let name = sql::identifier(identifier);
+                let name = sql::identifier_checked(identifier)?;
                 let mut matches = projection.iter().filter(|item| item.name == name);
                 let found = matches.next().ok_or(error)?;
                 if matches.any(|other| other.expr != found.expr) {
@@ -832,7 +832,7 @@ fn group_expression(
             Err(error) => return Err(error),
         }
     } else {
-        binder.bind(ast)?
+        binder.group_key(ast)?
     };
     fn has_aggregate(expr: &Expr) -> bool {
         use crate::expr::ExprKind;
@@ -917,7 +917,7 @@ fn order_expression(
 ) -> Result<Expr> {
     let ast = unparenthesized(ast);
     if let ast::Expr::Identifier(ident) = ast {
-        let name = sql::identifier(ident);
+        let name = sql::identifier_checked(ident)?;
         let mut matches = projection.iter().filter(|p| p.name == name);
         if let Some(found) = matches.next() {
             if matches.any(|p| p.expr != found.expr) {
@@ -994,11 +994,10 @@ fn bind_insert(
         return Err(Error::not_implemented("INSERT target"));
     };
     let target = catalog.table(&sql::object_name(name)?)?;
-    let alias = stmt
-        .table_alias
-        .as_ref()
-        .map(|a| sql::identifier(&a.alias))
-        .unwrap_or_else(|| target.name.clone());
+    let alias = match &stmt.table_alias {
+        Some(alias) => sql::identifier_checked(&alias.alias)?,
+        None => target.name.clone(),
+    };
     let columns = if stmt.columns.is_empty() {
         (0..target.columns.len()).collect()
     } else {
@@ -1055,7 +1054,7 @@ fn bind_insert(
         })) => {
             let mut cols = cols
                 .iter()
-                .map(|name| target.column(&sql::identifier(name)))
+                .map(|name| target.column(&sql::identifier_checked(name)?))
                 .collect::<Result<Vec<_>>>()?;
             reject_duplicate_columns(&cols)?;
             cols.sort_unstable();

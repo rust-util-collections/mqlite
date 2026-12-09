@@ -1,9 +1,9 @@
 //! PostgreSQL-style parsing and statement classification.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ops::ControlFlow};
 
 use sqlparser::{
-    ast::{self, Statement},
+    ast::{self, Statement, Visit, Visitor},
     dialect::PostgreSqlDialect,
     parser::Parser,
     tokenizer::{Token, TokenWithSpan, Tokenizer},
@@ -73,11 +73,29 @@ pub(crate) fn identifier(ident: &ast::Ident) -> String {
 
 pub(crate) fn object_name(name: &ast::ObjectName) -> Result<String> {
     match name.0.as_slice() {
-        [part] => part
-            .as_ident()
-            .map(identifier)
-            .ok_or_else(|| Error::not_implemented("computed identifiers")),
+        [part] => {
+            let ident = part
+                .as_ident()
+                .ok_or_else(|| Error::not_implemented("computed identifiers"))?;
+            identifier_checked(ident)
+        }
         _ => Err(Error::not_implemented("qualified database objects")),
+    }
+}
+
+/// Returns the normalized identifier, rejecting a NUL byte because it cannot be
+/// represented in returned `TEXT` and would invalidate a stored descriptor.
+/// Only parsed identifier positions reach this check; string literals retain
+/// their `InvalidParameter` classification in the binder.
+pub(crate) fn identifier_checked(ident: &ast::Ident) -> Result<String> {
+    let value = identifier(ident);
+    if value.contains('\0') {
+        Err(Error::new(
+            ErrorKind::Syntax,
+            "NUL byte in quoted identifier",
+        ))
+    } else {
+        Ok(value)
     }
 }
 
@@ -93,6 +111,61 @@ pub(crate) fn parameter_index(name: &str) -> Result<usize> {
             )
         })?;
     Ok(index - 1)
+}
+
+fn check_statement_identifiers(statement: &Statement) -> Result<()> {
+    struct IdentifierCheck;
+
+    impl Visitor for IdentifierCheck {
+        type Break = Error;
+
+        fn pre_visit_ident(&mut self, ident: &ast::Ident) -> ControlFlow<Error> {
+            match identifier_checked(ident) {
+                Ok(_) => ControlFlow::Continue(()),
+                Err(error) => ControlFlow::Break(error),
+            }
+        }
+
+        fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Error> {
+            // Key lists parse single-quoted column names as values, even though
+            // these positions denote columns rather than TEXT expressions.
+            fn check_columns(columns: &[ast::IndexColumn]) -> ControlFlow<Error> {
+                for column in columns {
+                    if let ast::Expr::Value(value) = &column.column.expr
+                        && let ast::Value::SingleQuotedString(name) = &value.value
+                        && name.contains('\0')
+                    {
+                        return ControlFlow::Break(Error::new(
+                            ErrorKind::Syntax,
+                            "NUL byte in quoted identifier",
+                        ));
+                    }
+                }
+                ControlFlow::Continue(())
+            }
+
+            match statement {
+                Statement::CreateTable(create) => {
+                    for constraint in &create.constraints {
+                        let columns = match constraint {
+                            ast::TableConstraint::PrimaryKey(key) => &key.columns,
+                            ast::TableConstraint::Unique(key) => &key.columns,
+                            _ => continue,
+                        };
+                        check_columns(columns)?;
+                    }
+                }
+                Statement::CreateIndex(create) => check_columns(&create.columns)?,
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    match statement.visit(&mut IdentifierCheck) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(error) => Err(error),
+    }
 }
 
 pub(crate) fn parse(sql: &str) -> Result<ParsedStatement> {
@@ -116,6 +189,16 @@ pub(crate) fn parse(sql: &str) -> Result<ParsedStatement> {
                     "zero-length delimited identifier",
                 ));
             }
+            Token::Word(word) if word.quote_style.is_some() && word.value.contains('\0') => {
+                return Err(Error::new(
+                    ErrorKind::Syntax,
+                    "NUL byte in delimited identifier",
+                ));
+            }
+            // Single-quoted tokens are ambiguous here: the parser accepts one
+            // as an identifier, but it is also an ordinary TEXT literal. The
+            // identifier positions are checked after parsing so a literal keeps
+            // its `InvalidParameter` classification in the binder.
             _ => {}
         }
     }
@@ -138,6 +221,7 @@ pub(crate) fn parse(sql: &str) -> Result<ParsedStatement> {
         ));
     }
     let ast = statements.pop().unwrap();
+    check_statement_identifiers(&ast)?;
     let class = classify(&ast)?;
     Ok(ParsedStatement {
         ast,
@@ -211,9 +295,9 @@ fn classify(statement: &Statement) -> Result<StatementClass> {
         Rollback {
             chain: false,
             savepoint: Some(name),
-        } => Control::RollbackTo(identifier(name)),
-        Savepoint { name } => Control::Savepoint(identifier(name)),
-        ReleaseSavepoint { name } => Control::Release(identifier(name)),
+        } => Control::RollbackTo(identifier_checked(name)?),
+        Savepoint { name } => Control::Savepoint(identifier_checked(name)?),
+        ReleaseSavepoint { name } => Control::Release(identifier_checked(name)?),
         _ => return Err(Error::not_implemented("SQL statement")),
     };
     Ok(StatementClass::Control(control))
@@ -235,24 +319,146 @@ fn tokenize(dialect: &PostgreSqlDialect, sql: &str) -> Result<Vec<TokenWithSpan>
         .map_err(|err| Error::caused_by(ErrorKind::Syntax, err))?;
     for item in &mut tokens {
         if let Token::EscapedStringLiteral(slot) = &mut item.token {
-            *slot = literals.pop_front().ok_or_else(|| {
-                Error::new(ErrorKind::InvalidState, "unexpected escape string token")
-            })?;
+            *slot = literals
+                .pop_front()
+                .ok_or_else(|| Error::new(ErrorKind::Syntax, "unexpected escape string token"))?;
         }
     }
     if !literals.is_empty() {
         return Err(Error::new(
-            ErrorKind::InvalidState,
+            ErrorKind::Syntax,
             "unconsumed escape string literal",
         ));
     }
     Ok(tokens)
 }
 
-fn is_word_or_dollar(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_' || ch == '$'
+/// The PostgreSQL dialect's unquoted identifier rules. Matching them exactly
+/// keeps escape-string and dollar-quote detection aligned with `sqlparser`'s
+/// tokenizer, including non-ASCII identifier characters and `$` inside names.
+fn is_identifier_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || !ch.is_ascii()
 }
 
+fn is_identifier_part(ch: char) -> bool {
+    ch.is_alphabetic() || ch.is_ascii_digit() || ch == '$' || ch == '_' || !ch.is_ascii()
+}
+
+/// Advance over one unquoted identifier, starting at its first character.
+fn scan_identifier(sql: &str, start: usize) -> usize {
+    let mut end = start;
+    for (rel, ch) in sql[start..].char_indices() {
+        if rel == 0 || is_identifier_part(ch) {
+            end = start + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// Consume decimal digits with PostgreSQL's digit-separating underscores.
+fn scan_digits(bytes: &[u8], mut i: usize) -> usize {
+    let mut saw_digit = false;
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        } else if byte == b'_' && saw_digit && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Consume digits of a non-decimal literal such as `0x1E` or `0b1010`.
+fn scan_radix_digits(bytes: &[u8], mut i: usize, radix: u32) -> usize {
+    if bytes.get(i) == Some(&b'_') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while let Some(&byte) = bytes.get(i) {
+        let digit = (byte as char).is_digit(radix);
+        if digit {
+            saw_digit = true;
+            i += 1;
+        } else if byte == b'_'
+            && saw_digit
+            && bytes
+                .get(i + 1)
+                .is_some_and(|next| (*next as char).is_digit(radix))
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Consume one numeric token exactly where `sqlparser` would end it, so a
+/// following `E'...'` is only treated as a boundary when it really starts a
+/// token. Hex digits, the `L` suffix and exponent signs are part of the token;
+/// an `E` without exponent digits is not.
+fn scan_number(sql: &str, start: usize) -> usize {
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    if bytes[i] == b'.' {
+        i += 1;
+        let fraction = scan_digits(bytes, i);
+        if fraction == i {
+            // A lone period is a token of its own.
+            return i;
+        }
+        i = fraction;
+    } else {
+        let integer_start = i;
+        i = scan_digits(bytes, i);
+        if i == integer_start + 1 && bytes[integer_start] == b'0' {
+            let radix = match bytes.get(i) {
+                Some(b'x' | b'X') => Some(16),
+                Some(b'o' | b'O') => Some(8),
+                Some(b'b' | b'B') => Some(2),
+                _ => None,
+            };
+            if let Some(radix) = radix {
+                i = scan_radix_digits(bytes, i + 1, radix);
+                return i;
+            }
+        }
+        if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            i = scan_digits(bytes, i);
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut look = i + 1;
+        if matches!(bytes.get(look), Some(b'+' | b'-')) {
+            look += 1;
+        }
+        let exponent = bytes.get(look).is_some_and(u8::is_ascii_digit)
+            || (bytes.get(look) == Some(&b'_')
+                && bytes.get(look + 1).is_some_and(u8::is_ascii_digit));
+        if exponent {
+            i = scan_digits(bytes, look);
+        }
+    }
+    if bytes.get(i) == Some(&b'L') {
+        i += 1;
+    }
+    i
+}
+
+/// Replace escape strings with `E''` placeholders while preserving the byte
+/// length and line breaks of the original SQL.
+///
+/// The scanner walks token by token so every boundary decision matches the
+/// tokenizer that later consumes the sanitized text: `$` inside an unquoted
+/// identifier is not a dollar quote, an `E` inside a word or placeholder is not
+/// an escape prefix, and a numeric token is consumed in full before the next
+/// token is classified.
 fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
     let bytes = sql.as_bytes();
     let mut sanitized = String::with_capacity(sql.len());
@@ -320,11 +526,11 @@ fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
                     } else {
                         i = bytes.len();
                     }
-                    sanitized.push_str(&sql[start..i]);
                 } else {
-                    sanitized.push('$');
-                    i += 1;
+                    // `$tag` is a placeholder; a lone `$` is its own token.
+                    i = tag_end;
                 }
+                sanitized.push_str(&sql[start..i]);
             }
             b'\'' => {
                 let start = i;
@@ -343,13 +549,7 @@ fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
                 }
                 sanitized.push_str(&sql[start..i]);
             }
-            b'e' | b'E'
-                if bytes.get(i + 1) == Some(&b'\'')
-                    && sql[..i]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|ch| !is_word_or_dollar(ch)) =>
-            {
+            b'e' | b'E' if bytes.get(i + 1) == Some(&b'\'') => {
                 let (decoded, end) = decode_escape_string(sql, i)?;
                 sanitized.push_str("E''");
                 for &b in &bytes[i + 3..end] {
@@ -358,10 +558,32 @@ fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
                 literals.push_back(decoded);
                 i = end;
             }
+            b'0'..=b'9' | b'.' => {
+                let end = scan_number(sql, i);
+                // A numeric token that ends at an `E` immediately followed by a
+                // quote is a malformed exponent (`1E'...'`). Report that before
+                // the escape decoder can surface a lower-precedence literal
+                // error such as an invalid escape sequence.
+                if matches!(bytes.get(end), Some(b'e' | b'E')) && bytes.get(end + 1) == Some(&b'\'')
+                {
+                    return Err(Error::new(
+                        ErrorKind::Syntax,
+                        "invalid numeric literal before escape string",
+                    ));
+                }
+                sanitized.push_str(&sql[i..end]);
+                i = end;
+            }
             _ => {
                 let ch = sql[i..].chars().next().unwrap();
-                sanitized.push(ch);
-                i += ch.len_utf8();
+                if is_identifier_start(ch) {
+                    let end = scan_identifier(sql, i);
+                    sanitized.push_str(&sql[i..end]);
+                    i = end;
+                } else {
+                    sanitized.push(ch);
+                    i += ch.len_utf8();
+                }
             }
         }
     }

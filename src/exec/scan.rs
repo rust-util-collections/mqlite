@@ -315,15 +315,30 @@ pub(super) fn get_row_bounded(
     txn: &TxnView,
     table: &Table,
     key: &[u8],
+    extra_live: usize,
     budget: usize,
     stats: &mut StatementStats,
 ) -> Result<Option<Vec<Value>>> {
     stats.row_gets += 1;
+    // Charge the caller's live key state before the lookup so a miss is bounded
+    // too; the same charge stays live beside the encoded and decoded row.
+    super::budget(extra_live, budget)?;
     txn.with_value(PhysicalTable::Rows, key, |value| {
         value
             .map(|bytes| {
-                super::budget(bytes.len(), budget)?;
-                decode_row_with_layout(bytes, &table.layout)
+                // Charge the caller's keys and the encoded entry before decoding,
+                // then charge the owned decoded row beside the same keys. When
+                // lookup keys are retained the borrowed encoded entry is still
+                // live with them, so the decoded check includes it too.
+                super::budget(bytes.len().saturating_add(extra_live), budget)?;
+                let decoded = decode_row_with_layout(bytes, &table.layout)?;
+                super::budget(
+                    super::row_size(&decoded)?
+                        .saturating_add(if extra_live > 0 { bytes.len() } else { 0 })
+                        .saturating_add(extra_live),
+                    budget,
+                )?;
+                Ok(decoded)
             })
             .transpose()
     })
@@ -747,23 +762,35 @@ impl SourceScan {
                     unreachable!()
                 };
                 match &access.path {
-                    AccessPath::PrimaryPoint => {
-                        get_row_into(txn, table, &key, mask, budget, row, stats)
-                    }
+                    AccessPath::PrimaryPoint => get_row_into(
+                        txn,
+                        table,
+                        &key,
+                        mask,
+                        super::live_key_cost(&key),
+                        budget,
+                        row,
+                        stats,
+                    ),
                     AccessPath::UniquePoint(index) => {
                         stats.unique_gets += 1;
+                        let key_cost = super::live_key_cost(&key);
+                        // The logical and native index keys stay live for a hit or miss.
+                        budget.reserve(key_cost)?;
                         txn.with_value(PhysicalTable::Indexes, &key, |value| {
                             let Some(primary) = value else {
                                 return Ok(false);
                             };
-                            let entry_len = key.len().saturating_add(primary.len());
+                            let entry_len = key_cost.saturating_add(primary.len());
                             budget.reserve(entry_len)?;
                             if access.covered {
                                 budget.prepare_for(entry_len.saturating_add(
                                     table.columns.len().saturating_mul(size_of::<Value>()),
                                 ));
                                 decode_index_masked(table, index, &key, Some(primary), mask, row)?;
-                                budget.reserve(super::row_size(row)?)?;
+                                // The index entry bytes (including the primary
+                                // value) stay live beside the decoded row.
+                                budget.reserve(super::row_size(row)?.saturating_add(entry_len))?;
                             } else {
                                 let pk = validate_and_extract_pk_parts(
                                     table,
@@ -772,7 +799,10 @@ impl SourceScan {
                                     Some(primary),
                                     false,
                                 )?;
-                                fetch_primary(txn, table, pk, mask, budget, row, stats)?;
+                                // The outer index entry stays live while the
+                                // base-row keys are built and charged inside
+                                // `fetch_primary`.
+                                fetch_primary(txn, table, pk, mask, entry_len, budget, row, stats)?;
                             }
                             Ok(true)
                         })
@@ -822,7 +852,7 @@ impl SourceScan {
                     return Err(missing_row());
                 };
                 let trusted = bytes.is_validated_for(table.id);
-                decode_checked_row(bytes.as_slice(), table, mask, trusted, budget, row)?;
+                decode_checked_row(bytes.as_slice(), table, mask, trusted, 0, budget, row)?;
                 if !trusted {
                     bytes.mark_validated_for(table.id);
                 }
@@ -836,7 +866,7 @@ impl SourceScan {
                         |b, len| b.reserve(len),
                         |b, _, bytes| {
                             stats.row_visits += 1;
-                            decode_checked_row(bytes, table, mask, false, b, row)
+                            decode_checked_row(bytes, table, mask, false, 0, b, row)
                         },
                     ),
                     AccessPath::IndexRange(index) => range.next_with(
@@ -855,7 +885,10 @@ impl SourceScan {
                                 b.reserve(super::row_size(row)?)?;
                             } else {
                                 let pk = validate_and_extract_pk(table, index, key, value)?;
-                                fetch_primary(txn, table, pk, mask, b, row, stats)?;
+                                // The outer index entry stays live while the
+                                // base-row keys are built and charged inside
+                                // `fetch_primary`.
+                                fetch_primary(txn, table, pk, mask, entry_len, b, row, stats)?;
                             }
                             Ok(())
                         },
@@ -878,31 +911,44 @@ pub(super) fn decode_checked_row(
     table: &Table,
     mask: &ColumnMask,
     trusted: bool,
+    extra_live: usize,
     budget: &mut DecodeBudget<'_>,
     row: &mut Vec<Value>,
 ) -> Result<()> {
-    budget.reserve(bytes.len())?;
+    budget.reserve(bytes.len().saturating_add(extra_live))?;
     if !trusted {
         validate_row_bytes(bytes, &table.layout)?;
     }
     let decoded_bytes = masked_owned_size(bytes, &table.layout, mask)?;
-    budget.reserve(decoded_bytes)?;
+    // When lookup keys are retained, the decoded row grows beside the
+    // still-borrowed encoded entry and those keys, so the encoded length stays
+    // charged here too.
+    budget.reserve(
+        decoded_bytes
+            .saturating_add(if extra_live > 0 { bytes.len() } else { 0 })
+            .saturating_add(extra_live),
+    )?;
     decode_row_masked(bytes, &table.layout, mask, true, row)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_row_into(
     txn: &TxnView,
     table: &Table,
     key: &[u8],
     mask: &ColumnMask,
+    extra_live: usize,
     budget: &mut DecodeBudget<'_>,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
 ) -> Result<bool> {
     stats.row_gets += 1;
+    // Charge the caller's live key state before the lookup so a miss is bounded,
+    // then keep it charged beside the encoded and decoded row.
+    budget.reserve(extra_live)?;
     txn.with_value(PhysicalTable::Rows, key, |value| {
         if let Some(value) = value {
-            decode_checked_row(value, table, mask, false, budget, row)?;
+            decode_checked_row(value, table, mask, false, extra_live, budget, row)?;
             Ok(true)
         } else {
             Ok(false)
@@ -910,18 +956,22 @@ fn get_row_into(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_primary(
     txn: &TxnView,
     table: &Table,
     primary: &[u8],
     mask: &ColumnMask,
+    extra_live: usize,
     budget: &mut DecodeBudget<'_>,
     row: &mut Vec<Value>,
     stats: &mut StatementStats,
 ) -> Result<()> {
     let mut row_id = KeyBytes::from_slice(&table.id.to_be_bytes());
     row_id.extend_from_slice(primary);
-    if !get_row_into(txn, table, &row_id, mask, budget, row, stats)? {
+    // The physical base-row key and its native form stay live for the lookup.
+    let extra_live = extra_live.saturating_add(super::live_key_cost(&row_id));
+    if !get_row_into(txn, table, &row_id, mask, extra_live, budget, row, stats)? {
         return Err(missing_row());
     }
     Ok(())
@@ -954,7 +1004,15 @@ fn filtered_index_row(
         limit,
     )?;
     let primary = decode_index_entry_masked(table, index, key, value, &ColumnMask::all(), row)?;
-    super::budget(super::row_size(row)?.saturating_add(retained), limit)?;
+    // The decoded index columns coexist with the borrowed encoded entry during
+    // residual evaluation, even when the residual discards the candidate.
+    super::budget(
+        super::row_size(row)?
+            .saturating_add(key.len())
+            .saturating_add(value.len())
+            .saturating_add(retained),
+        limit,
+    )?;
     if !super::query::matches_predicate(select, row, ctx.params)? {
         row.clear();
         return Ok(false);
@@ -968,6 +1026,7 @@ fn filtered_index_row(
         table,
         primary,
         ctx.mask,
+        key.len().saturating_add(value.len()),
         &mut base_budget,
         row,
         stats,
@@ -1016,6 +1075,13 @@ pub(super) fn visit_range(
         }
         return Err(Error::new(ErrorKind::InvalidState, "expected a range"));
     };
+    // Both bounds stay live on the stack for the whole scan because `bounds`
+    // borrows from them, so the uncovered base-row fetch allowance is net of
+    // their length.
+    let bound_live = lower
+        .len()
+        .saturating_add(upper.as_deref().map_or(0, <[u8]>::len));
+    let fetch_budget = scan_budget.saturating_sub(bound_live);
     let bounds = (
         Bound::Included(lower.as_slice()),
         upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
@@ -1120,7 +1186,15 @@ pub(super) fn visit_range(
                     bounds,
                     access.reverse,
                     |key, value| {
-                        if filtered_index_row(ctx, select, key, value, retained, stats, &mut row)? {
+                        if filtered_index_row(
+                            ctx,
+                            select,
+                            key,
+                            value,
+                            retained.saturating_add(bound_live),
+                            stats,
+                            &mut row,
+                        )? {
                             let cont = !matches!(visit(&row)?, VisitStep::Stop);
                             row.clear();
                             Ok(cont)
@@ -1133,10 +1207,14 @@ pub(super) fn visit_range(
             let read = |key: &[u8], value: &[u8]| {
                 stats.index_visits += 1;
                 row.clear();
+                // An uncovered lookup keeps the retained range bounds live beside
+                // the index entry; a covered scan does not fetch a base row.
+                let lookup_live =
+                    retained.saturating_add(if access.covered { 0 } else { bound_live });
                 super::budget(
                     key.len()
                         .saturating_add(value.len())
-                        .saturating_add(retained),
+                        .saturating_add(lookup_live),
                     limit,
                 )?;
                 if access.covered {
@@ -1144,8 +1222,17 @@ pub(super) fn visit_range(
                     super::budget(super::row_size(&row)?.saturating_add(retained), limit)?;
                 } else {
                     let primary = validate_and_extract_pk(table, index, key, value)?;
-                    let mut base_budget = DecodeBudget::fixed(scan_budget);
-                    fetch_primary(txn, table, primary, mask, &mut base_budget, &mut row, stats)?;
+                    let mut base_budget = DecodeBudget::fixed(fetch_budget);
+                    fetch_primary(
+                        txn,
+                        table,
+                        primary,
+                        mask,
+                        key.len().saturating_add(value.len()),
+                        &mut base_budget,
+                        &mut row,
+                        stats,
+                    )?;
                 }
                 Ok(!matches!(visit(&row)?, VisitStep::Stop))
             };
