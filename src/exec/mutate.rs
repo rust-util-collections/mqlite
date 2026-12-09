@@ -262,7 +262,10 @@ pub(crate) fn import_row(
     encoded: &[u8],
 ) -> Result<()> {
     let row = decode_row_with_layout(encoded, &table.layout)?;
-    budget(row_size(&row)?, txn.statement_limit())?;
+    let retained = row_size(&row)?
+        .saturating_add(encoded.len())
+        .saturating_add(key.len());
+    budget(retained, txn.statement_limit())?;
     validate_row(table, &row)?;
     if row
         .iter()
@@ -292,8 +295,8 @@ pub(crate) fn import_row(
         None,
         Some((&row, key)),
         &mut StatementStats::default(),
-        0,
-        usize::MAX,
+        retained,
+        txn.statement_limit(),
     )?;
     txn.put(PhysicalTable::Rows, key, encoded)
 }
@@ -644,13 +647,11 @@ fn insert_rows(
                 None,
                 Some((&row, primary.as_slice())),
                 &mut result.stats,
-                0,
-                usize::MAX,
+                extra_live,
+                limit,
             )?;
-            let live = row_bytes
-                .saturating_add(result.returned_bytes)
-                .saturating_add(primary.len());
-            let encoded = encode_row_with_layout(&row, &table.layout, limit.saturating_sub(live))?;
+            let encoded =
+                encode_row_with_layout(&row, &table.layout, limit.saturating_sub(extra_live))?;
             txn.put(PhysicalTable::Rows, &primary, &encoded)?;
             result.stats.row_writes += 1;
             primary
@@ -1145,17 +1146,20 @@ fn modify_rows(
             )?;
         } else {
             let old_key = row_key(table, &old);
-            prevent_orphans(txn, &statement.incoming, &old, 0, usize::MAX)?;
+            let retained = bytes
+                .saturating_add(result.returned_bytes)
+                .saturating_add(old_key.len());
+            prevent_orphans(txn, &statement.incoming, &old, retained, limit)?;
             apply_indexes(
                 txn,
                 table,
                 Some((&old, old_key.as_slice())),
                 None,
                 &mut result.stats,
-                0,
-                usize::MAX,
+                retained,
+                limit,
             )?;
-            txn.delete(PhysicalTable::Rows, &old_key)?;
+            delete_primary(txn, &old_key, retained, limit)?;
             result.stats.row_writes += 1;
             drop(old_key);
             result.record(
@@ -1168,6 +1172,13 @@ fn modify_rows(
         bytes = surviving_bytes;
     }
     Ok(())
+}
+
+// The logical key is already included in retained. Storage creates a tagged
+// copy for the deletion while that key and the caller's rows are still live.
+fn delete_primary(txn: &mut TxnView, key: &[u8], retained: usize, limit: usize) -> Result<()> {
+    budget(retained.saturating_add(key.len()).saturating_add(1), limit)?;
+    txn.delete(PhysicalTable::Rows, key)
 }
 
 // Called with the memory available after retained targets and RETURNING rows.
@@ -1235,8 +1246,8 @@ fn store_updated_row(
         retained,
         limit,
     )?;
-    if old_key != new_key {
-        txn.delete(PhysicalTable::Rows, &old_key)?;
+    if destination_probe {
+        delete_primary(txn, &old_key, retained, limit)?;
         stats.row_writes += 1;
     }
     let changed = new != old.as_slice();

@@ -4284,7 +4284,7 @@ fn primary_move_preserves_foreign_key_error_precedence() -> Result<()> {
 }
 
 #[test]
-fn primary_move_charges_foreign_key_range_bounds() -> Result<()> {
+fn parent_updates_and_deletes_charge_foreign_key_range_bounds() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fk_bounds");
     let old = vec![0u8; 3000];
@@ -4313,6 +4313,8 @@ fn primary_move_charges_foreign_key_range_bounds() -> Result<()> {
             )
             .unwrap_err();
         assert_eq!(err.sqlstate(), Some("54000"));
+        let delete = c.execute("DELETE FROM p", &[]).unwrap_err();
+        assert_eq!(delete.sqlstate(), Some("54000"));
         c.execute("DELETE FROM child", &[])?;
     }
     drop(c);
@@ -4328,5 +4330,73 @@ fn primary_move_charges_foreign_key_range_bounds() -> Result<()> {
         )?,
         1
     );
+    assert_eq!(c.execute("DELETE FROM p", &[])?, 1);
+    Ok(())
+}
+
+#[test]
+fn nonunique_index_maintenance_charges_live_keys_on_insert_and_delete() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index_writes");
+    let value = vec![0u8; 3_000];
+    let db = Database::create_new(&path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, k BYTEA NOT NULL)",
+        &[],
+    )?;
+    c.execute("CREATE INDEX by_k ON t(k)", &[])?;
+    c.execute("INSERT INTO t VALUES (1, $1)", &[ValueRef::Bytea(&value)])?;
+    drop(c);
+    db.close()?;
+
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 10_000;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let insert = c.execute("INSERT INTO t VALUES (2, $1)", &[ValueRef::Bytea(&value)]);
+    assert_eq!(insert.unwrap_err().sqlstate(), Some("54000"));
+    let delete = c.execute("DELETE FROM t WHERE id = 1", &[]);
+    assert_eq!(delete.unwrap_err().sqlstate(), Some("54000"));
+    drop(c);
+    db.close()?;
+
+    let db = Database::open(&path, Default::default())?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute("INSERT INTO t VALUES (2, $1)", &[ValueRef::Bytea(&value)])?,
+        1
+    );
+    assert_eq!(c.execute("DELETE FROM t", &[])?, 2);
+    Ok(())
+}
+
+#[test]
+fn cold_pinned_point_read_charges_the_copy_of_the_encoded_row() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pinned_row_copy");
+    let db = Database::create_new(&path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, payload BYTEA)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES (1, $1)",
+        &[ValueRef::Bytea(&[1; 3_000])],
+    )?;
+    drop(c);
+    db.close()?;
+
+    for (cap, fits) in [(4_500, false), (8_000, true)] {
+        let mut options = mqlite::DatabaseOptions::default();
+        options.statement_memory_limit = cap;
+        let db = Database::open(&path, options)?;
+        let mut c = db.connect()?;
+        let sql = "SELECT id FROM t WHERE id = 1";
+        if fits {
+            let mut rows = c.query(sql, &[])?;
+            assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        } else {
+            expect_resource_limit(&mut c, sql, "cold encoded-row copy")?;
+        }
+    }
     Ok(())
 }

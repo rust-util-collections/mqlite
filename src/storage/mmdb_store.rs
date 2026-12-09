@@ -168,7 +168,8 @@ impl Published {
                 .with_value(&options, &native_key, |value| {
                     value
                         .map(|bytes| {
-                            budget_pinned(key_live, bytes.len(), limit)?;
+                            // The MMDB slice is live while the pinned owner copies it.
+                            budget_pinned(key_live, bytes.len().saturating_mul(2), limit)?;
                             let cached = if admit {
                                 self.cache
                                     .insert_point(self.epoch, &native_key, bytes)
