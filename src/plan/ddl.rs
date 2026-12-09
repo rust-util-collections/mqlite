@@ -45,7 +45,7 @@ pub(super) fn create_table(
     let mut columns = Vec::new();
     let mut column_names = std::collections::HashSet::new();
     for definition in &create.columns {
-        let name = sql::identifier(&definition.name);
+        let name = sql::identifier_checked(&definition.name)?;
         if !column_names.insert(name.clone()) {
             return Err(Error::new(ErrorKind::DuplicateObject, "duplicate column"));
         }
@@ -76,7 +76,11 @@ pub(super) fn create_table(
     let mut explicit_not_null = vec![false; columns.len()];
     for (i, definition) in create.columns.iter().enumerate() {
         for option in &definition.options {
-            let constraint_name = option.name.as_ref().map(sql::identifier);
+            let constraint_name = option
+                .name
+                .as_ref()
+                .map(sql::identifier_checked)
+                .transpose()?;
             match &option.option {
                 ast::ColumnOption::Null => {
                     if explicit_not_null[i] {
@@ -117,8 +121,10 @@ pub(super) fn create_table(
                 }
                 ast::ColumnOption::PrimaryKey(pk) => {
                     check_primary(pk)?;
-                    let explicit =
-                        constraint_name.or_else(|| pk.name.as_ref().map(sql::identifier));
+                    let explicit = match constraint_name {
+                        Some(name) => Some(name),
+                        None => pk.name.as_ref().map(sql::identifier_checked).transpose()?,
+                    };
                     set_primary(
                         &mut primary,
                         KeySpec {
@@ -130,8 +136,10 @@ pub(super) fn create_table(
                 }
                 ast::ColumnOption::Unique(uk) => {
                     check_unique(uk)?;
-                    let explicit =
-                        constraint_name.or_else(|| uk.name.as_ref().map(sql::identifier));
+                    let explicit = match constraint_name {
+                        Some(name) => Some(name),
+                        None => uk.name.as_ref().map(sql::identifier_checked).transpose()?,
+                    };
                     record_constraint(explicit.as_ref())?;
                     unique.push(KeySpec {
                         name: explicit,
@@ -140,14 +148,22 @@ pub(super) fn create_table(
                 }
                 ast::ColumnOption::Check(check) => {
                     let expr = checked_expr(check)?;
-                    let explicit =
-                        constraint_name.or_else(|| check.name.as_ref().map(sql::identifier));
+                    let explicit = match constraint_name {
+                        Some(name) => Some(name),
+                        None => check
+                            .name
+                            .as_ref()
+                            .map(sql::identifier_checked)
+                            .transpose()?,
+                    };
                     record_constraint(explicit.as_ref())?;
                     checks.push(expr);
                 }
                 ast::ColumnOption::ForeignKey(fk) => {
-                    let explicit =
-                        constraint_name.or_else(|| fk.name.as_ref().map(sql::identifier));
+                    let explicit = match constraint_name {
+                        Some(name) => Some(name),
+                        None => fk.name.as_ref().map(sql::identifier_checked).transpose()?,
+                    };
                     record_constraint(explicit.as_ref())?;
                     foreign.push((vec![i], fk));
                 }
@@ -159,7 +175,7 @@ pub(super) fn create_table(
         match constraint {
             ast::TableConstraint::PrimaryKey(pk) => {
                 check_primary(pk)?;
-                let explicit = pk.name.as_ref().map(sql::identifier);
+                let explicit = pk.name.as_ref().map(sql::identifier_checked).transpose()?;
                 set_primary(
                     &mut primary,
                     KeySpec {
@@ -171,7 +187,7 @@ pub(super) fn create_table(
             }
             ast::TableConstraint::Unique(uk) => {
                 check_unique(uk)?;
-                let explicit = uk.name.as_ref().map(sql::identifier);
+                let explicit = uk.name.as_ref().map(sql::identifier_checked).transpose()?;
                 record_constraint(explicit.as_ref())?;
                 unique.push(KeySpec {
                     name: explicit,
@@ -180,7 +196,11 @@ pub(super) fn create_table(
             }
             ast::TableConstraint::Check(check) => {
                 let expr = checked_expr(check)?;
-                let explicit = check.name.as_ref().map(sql::identifier);
+                let explicit = check
+                    .name
+                    .as_ref()
+                    .map(sql::identifier_checked)
+                    .transpose()?;
                 record_constraint(explicit.as_ref())?;
                 checks.push(expr);
             }
@@ -188,10 +208,10 @@ pub(super) fn create_table(
                 let list = fk
                     .columns
                     .iter()
-                    .map(|name| column(&columns, &sql::identifier(name)))
+                    .map(|name| column(&columns, &sql::identifier_checked(name)?))
                     .collect::<Result<Vec<_>>>()?;
                 reject_duplicate_columns(&list)?;
-                let explicit = fk.name.as_ref().map(sql::identifier);
+                let explicit = fk.name.as_ref().map(sql::identifier_checked).transpose()?;
                 record_constraint(explicit.as_ref())?;
                 foreign.push((list, fk));
             }
@@ -398,7 +418,7 @@ fn index_columns(indexes: &[ast::IndexColumn], columns: &[Column]) -> Result<Vec
         let ast::Expr::Identifier(name) = &index.column.expr else {
             return Err(Error::not_implemented("expression indexes"));
         };
-        result.push(column(columns, &sql::identifier(name))?);
+        result.push(column(columns, &sql::identifier_checked(name)?)?);
     }
     reject_duplicate_columns(&result)?;
     Ok(result)
@@ -430,7 +450,7 @@ fn bind_foreign(
     } else {
         fk.referred_columns
             .iter()
-            .map(|name| parent.column(&sql::identifier(name)))
+            .map(|name| parent.column(&sql::identifier_checked(name)?))
             .collect::<Result<Vec<_>>>()?
     };
     if parent_columns.len() != child_columns.len()

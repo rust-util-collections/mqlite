@@ -99,6 +99,7 @@ fn decode_budget_releases_deeper_tables_before_decoding_oversize_candidate() -> 
         &table,
         &ColumnMask::all(),
         false,
+        0,
         &mut decode_budget,
         &mut row,
     )?;
@@ -129,6 +130,7 @@ fn decode_budget_releases_deeper_tables_before_decoding_oversize_candidate() -> 
         &table,
         &ColumnMask::all(),
         false,
+        0,
         &mut decode_budget,
         &mut row,
     )?;
@@ -152,6 +154,7 @@ fn decode_budget_releases_deeper_tables_before_decoding_oversize_candidate() -> 
         &table,
         &ColumnMask::all(),
         false,
+        0,
         &mut decode_budget,
         &mut row,
     )
@@ -162,5 +165,64 @@ fn decode_budget_releases_deeper_tables_before_decoding_oversize_candidate() -> 
         row.is_empty(),
         "oversize candidate must not be decoded into row"
     );
+    Ok(())
+}
+
+#[test]
+fn create_index_checks_source_entry_before_decoding() -> Result<()> {
+    use crate::storage::PhysicalTable;
+    use crate::{Database, DatabaseOptions, ValueRef};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("malformed_index_source");
+    let db = Database::create_new(&path, DatabaseOptions::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)", &[])?;
+    c.execute(
+        "INSERT INTO t VALUES (1, $1)",
+        &[ValueRef::Text(&"x".repeat(1000))],
+    )?;
+    drop(c);
+    db.close()?;
+    let native = mmdb::DB::open(
+        mmdb::DbOptions::default()
+            .with_create_if_missing(false)
+            .with_adopt_manifest_geometry(true),
+        &path,
+    )
+    .unwrap();
+    let mut iter = native
+        .iter_with_prefix(&[PhysicalTable::Rows as u8], &mmdb::ReadOptions::default())
+        .unwrap();
+    iter.seek_to_first();
+    let key = iter.key().unwrap().to_vec();
+    let mut value = iter.value().unwrap().to_vec();
+    let pos = value.windows(10).position(|w| w == b"xxxxxxxxxx").unwrap();
+    value[pos] = 0;
+    drop(iter);
+    let mut batch = mmdb::WriteBatch::new();
+    batch.put(&key, &value);
+    native
+        .write_with_options(
+            &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            batch,
+        )
+        .unwrap();
+    native.close().unwrap();
+    for cap in [500, 4096] {
+        let options = DatabaseOptions {
+            statement_memory_limit: cap,
+            ..DatabaseOptions::default()
+        };
+        let db = Database::open(&path, options)?;
+        let mut c = db.connect()?;
+        let err = c.execute("CREATE INDEX ix ON t(v)", &[]).unwrap_err();
+        if cap == 500 {
+            assert_eq!(err.sqlstate(), Some("54000"));
+        } else {
+            assert_eq!(err.kind(), ErrorKind::Corrupt);
+        }
+        drop(c);
+        db.close()?;
+    }
     Ok(())
 }

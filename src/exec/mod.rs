@@ -251,20 +251,23 @@ pub(crate) fn try_query_optional(
             return Ok((None, StatementStats::default()));
         }
         let table = &statement.sources[0].table;
-        let Some(key) = access[0].point_key(table, &[], params, txn.statement_limit())? else {
+        let cap = txn.statement_limit();
+        let Some(key) = access[0].point_key(table, &[], params, cap)? else {
             return Ok((None, StatementStats::default()));
         };
+        let key_cost = live_key_cost(&key);
+        // Charge both live key forms before the lookup so a miss is bounded too.
+        budget(key_cost, cap)?;
         let stats = StatementStats {
             row_gets: 1,
             ..Default::default()
         };
-        let cap = txn.statement_limit();
         let native = txn.native()?;
         let row = native.with_point_row(table.id, &key, |entry| {
             let Some((bytes, trusted)) = entry else {
                 return Ok(None);
             };
-            budget(bytes.len(), cap)?;
+            budget(bytes.len().saturating_add(key_cost), cap)?;
             if !trusted {
                 crate::storage::codec::validate_row_bytes(bytes, &table.layout)?;
             }
@@ -273,7 +276,13 @@ pub(crate) fn try_query_optional(
             }
             let prospective =
                 crate::storage::codec::projected_owned_size(bytes, &table.layout, projection)?;
-            budget(bytes.len().saturating_add(prospective), cap)?;
+            budget(
+                bytes
+                    .len()
+                    .saturating_add(prospective)
+                    .saturating_add(key_cost),
+                cap,
+            )?;
             let values = crate::storage::codec::project_owned_with_layout(
                 bytes,
                 &table.layout,
@@ -296,24 +305,40 @@ fn encoded_point(
 ) -> Result<Cursor> {
     let (offset, limit) = limits;
     let mut stats = StatementStats::default();
-    let bytes = if limit != Some(0)
-        && let Some(key) = access.point_key(table, &[], params, txn.statement_limit())?
-    {
-        stats.row_gets = 1;
-        txn.native()?
-            .read_pinned(crate::storage::PhysicalTable::Rows, &key)?
+    let cap = txn.statement_limit();
+    let key = if limit != Some(0) {
+        access.point_key(table, &[], params, cap)?
     } else {
         None
     };
+    let key_cost = key.as_ref().map_or(0, |key| live_key_cost(key));
+    // Charge both live key forms before the lookup so a miss is bounded too.
+    // Without a key the cost is zero, which never exceeds the cap.
+    budget(key_cost, cap)?;
+    let bytes = match key.as_ref() {
+        Some(key) => {
+            stats.row_gets = 1;
+            txn.native()?
+                .read_pinned(crate::storage::PhysicalTable::Rows, key, cap)?
+        }
+        None => None,
+    };
+    // `read_pinned` drops the native lookup key it built, so only the caller's
+    // logical key stays live beside the encoded row and the projected fields.
+    let key_live = key.as_ref().map_or(0, |key| key.len());
     let value = bytes
         .map(|bytes| {
             budget(
-                bytes.as_slice().len().saturating_add(
-                    projection
-                        .len()
-                        .saturating_mul(size_of::<crate::types::Field>()),
-                ),
-                txn.statement_limit(),
+                bytes
+                    .as_slice()
+                    .len()
+                    .saturating_add(
+                        projection
+                            .len()
+                            .saturating_mul(size_of::<crate::types::Field>()),
+                    )
+                    .saturating_add(key_live),
+                cap,
             )?;
             let trusted = bytes.is_validated_for(table.id);
             let fields = crate::storage::codec::project_fields_with_layout(
@@ -558,6 +583,12 @@ impl Cursor {
         self.state = CursorState::Finished;
         self.current.clear();
     }
+}
+
+/// Live cost of a logical lookup key and the one-byte-prefixed native MMDB key
+/// built from it. Both remain live across a point lookup and its callbacks.
+pub(super) fn live_key_cost(key: &[u8]) -> usize {
+    key.len().saturating_mul(2).saturating_add(1)
 }
 
 fn budget(size: usize, limit: usize) -> Result<()> {

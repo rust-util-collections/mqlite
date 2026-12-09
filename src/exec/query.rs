@@ -590,6 +590,23 @@ fn join_key_size(key: &JoinKey) -> usize {
     })
 }
 
+/// Size of the join key `extract_join_key` will allocate for `row`, computed
+/// without cloning the owned `Text`/`Bytea` atoms so the budget can be checked
+/// before the allocation. Returns `None` when a NULL component makes the row
+/// unmatchable.
+fn join_key_size_for_row(row: &[Value], cols: &[usize]) -> Option<usize> {
+    let mut size = size_of::<JoinKey>();
+    for &col in cols {
+        size = size.saturating_add(match row.get(col)? {
+            Value::Null => return None,
+            Value::Text(text) => size_of::<JoinKeyAtom>() + text.len(),
+            Value::Bytea(bytes) => size_of::<JoinKeyAtom>() + bytes.len(),
+            Value::Boolean(_) | Value::Integer(_) | Value::BigInt(_) => size_of::<JoinKeyAtom>(),
+        });
+    }
+    Some(size)
+}
+
 struct HashBuild {
     map: HashMap<JoinKey, Vec<Vec<Value>>, FastBuildHasher>,
     bytes: usize,
@@ -773,7 +790,7 @@ impl InputRows {
                 .iter()
                 .fold(0usize, |acc, lvl| acc.saturating_add(lvl.hash_bytes()));
             let level_hash = self.levels[depth].hash_bytes();
-            let deeper_hash = self.levels[depth + 1..]
+            let mut deeper_hash = self.levels[depth + 1..]
                 .iter()
                 .fold(0usize, |acc, lvl| acc.saturating_add(lvl.hash_bytes()));
             // Size the next source's live decode allowance from all currently
@@ -992,6 +1009,38 @@ impl InputRows {
                         }
                     } else {
                         if !*probing {
+                            // Decide before cloning the probe key whether it can
+                            // coexist with the outer row, the build table and any
+                            // completed deeper tables. Release the deeper tables
+                            // first; if it still does not fit before the first
+                            // match, release this table and replay as a nested
+                            // loop instead of rejecting a plan that can execute.
+                            if let Some(probe_size) =
+                                join_key_size_for_row(&self.row, &spec.outer_cols)
+                            {
+                                let build = table.as_ref().expect("hash table built");
+                                let mut needed = outer_live
+                                    .saturating_add(shallow_hash)
+                                    .saturating_add(build.bytes)
+                                    .saturating_add(deeper_hash)
+                                    .saturating_add(retained)
+                                    .saturating_add(probe_size);
+                                if needed > cap && deeper_hash > 0 {
+                                    let freed = release_hash_tables(deeper);
+                                    needed = needed.saturating_sub(freed);
+                                    // The released tables no longer contribute to the
+                                    // deeper charge checked again below.
+                                    deeper_hash = deeper_hash.saturating_sub(freed);
+                                }
+                                if needed > cap {
+                                    *table = None;
+                                    *fallback = true;
+                                    *probing = false;
+                                    *probe_key = None;
+                                    *match_index = 0;
+                                    continue;
+                                }
+                            }
                             *probe_key = extract_join_key(&self.row, &spec.outer_cols);
                             *match_index = 0;
                             *probing = true;
@@ -1007,7 +1056,10 @@ impl InputRows {
                                 .saturating_add(shallow_hash)
                                 .saturating_add(build.bytes)
                                 .saturating_add(deeper_hash)
-                                .saturating_add(retained);
+                                .saturating_add(retained)
+                                // The retained probe key stays live beside the
+                                // cloned match, consistent with `hash_bytes`.
+                                .saturating_add(join_key_size(key));
                             if needed > cap && deeper_hash > 0 {
                                 let freed = release_hash_tables(deeper);
                                 needed = needed.saturating_sub(freed);
@@ -1684,6 +1736,9 @@ pub(super) fn materialize(
             used = used.saturating_add(output_bytes);
             rows.push(row);
         }
+        // Release the input, including any retained join hash state and probe
+        // key, before the final destination-header accounting and collection.
+        drop(input);
     }
     if sort {
         rows.sort_unstable_by(|a, b| compare_order(a, b, &select.order));

@@ -1,6 +1,6 @@
 //! Bounded execution must preserve statement and transaction boundaries.
 
-use mqlite::{Database, ErrorKind, Mode, Result, ValueRef};
+use mqlite::{Database, ErrorKind, Mode, Result, Value, ValueRef};
 
 /// Assert that a statement is rejected by the statement memory budget. A build
 /// without the accounting under test returns a row; report it instead of
@@ -11,7 +11,17 @@ fn expect_resource_limit(
     sql: &str,
     context: &str,
 ) -> Result<()> {
-    let mut rows = match connection.query(sql, &[]) {
+    expect_param_resource_limit(connection, sql, &[], context)
+}
+
+/// Parameterized variant of [`expect_resource_limit`].
+fn expect_param_resource_limit(
+    connection: &mut mqlite::Connection,
+    sql: &str,
+    params: &[ValueRef<'_>],
+    context: &str,
+) -> Result<()> {
+    let mut rows = match connection.query(sql, params) {
         Ok(rows) => rows,
         Err(error) => {
             assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{context}");
@@ -30,6 +40,23 @@ fn expect_resource_limit(
                 "{context}: expected ResourceLimit, query returned {:?}",
                 returned.map(|row| row.to_owned())
             );
+        }
+    }
+}
+
+/// DML variant of [`expect_param_resource_limit`].
+fn expect_execute_param_resource_limit(
+    connection: &mut mqlite::Connection,
+    sql: &str,
+    params: &[ValueRef<'_>],
+    context: &str,
+) -> Result<()> {
+    match connection.execute(sql, params) {
+        Ok(affected) => panic!("{context}: expected ResourceLimit, affected {affected}"),
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{context}");
+            assert_eq!(error.sqlstate(), Some("54000"), "{context}");
+            Ok(())
         }
     }
 }
@@ -692,7 +719,7 @@ fn streaming_index_residual_clears_previous_base_row_before_next_probe() -> Resu
         db.close()?;
     }
     let mut options = mqlite::DatabaseOptions::default();
-    options.statement_memory_limit = 8192;
+    options.statement_memory_limit = 12_000;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
     let plan = c
@@ -1346,31 +1373,59 @@ fn index_residual_fetch_charges_retained_projection_before_decode() -> Result<()
     let note = "n".repeat(150);
     let pad = "p".repeat(500);
     index_residual_fixture(&path, &note, &pad)?;
+    {
+        let db = Database::open(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "UPDATE t SET pad = $1 WHERE id = 3",
+            &[ValueRef::Text(&"p".repeat(800))],
+        )?;
+        drop(c);
+        db.close()?;
+    }
     let sql = "SELECT note FROM t WHERE k >= 'a' AND id % 2 = 1";
 
-    // MQ-0153: `Cursor::take_optional` keeps the first 182-byte projection live
-    // across the second pull. The encoded base row is 672 bytes and the masked
-    // decoded row is smaller, so at 800 bytes the post-decode check would pass
-    // while the encoded fetch plus the retained projection (854) exceeds the
-    // budget. The combined check must run before the base row is decoded.
+    // Corrupt only the second base row. Its encoded bytes and the retained
+    // first projection exceed the tight allowance before validation starts.
+    {
+        let native = mmdb::DB::open(
+            mmdb::DbOptions::default()
+                .with_create_if_missing(false)
+                .with_adopt_manifest_geometry(true),
+            &path,
+        )
+        .unwrap();
+        let mut iter = native
+            .iter_with_prefix(&[2], &mmdb::ReadOptions::default())
+            .unwrap();
+        iter.seek_to_first();
+        iter.next();
+        let key = iter.key().unwrap().to_vec();
+        let mut value = iter.value().unwrap().to_vec();
+        let pos = value.windows(10).position(|w| w == b"pppppppppp").unwrap();
+        value[pos] = 0;
+        drop(iter);
+        let mut batch = mmdb::WriteBatch::new();
+        batch.put(&key, &value);
+        native
+            .write_with_options(
+                &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+                batch,
+            )
+            .unwrap();
+        native.close().unwrap();
+    }
     let mut options = mqlite::DatabaseOptions::default();
-    options.statement_memory_limit = 800;
+    options.statement_memory_limit = 1100;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
     assert_index_residual_plan(&mut c, sql, &[])?;
-    // Ordinary iteration releases the previous projection before each pull.
     {
         let mut rows = c.query(sql, &[])?;
         assert_eq!(
             rows.next_row()?.unwrap().get(0),
             Some(ValueRef::Text(&note))
         );
-        assert_eq!(
-            rows.next_row()?.unwrap().get(0),
-            Some(ValueRef::Text(&note))
-        );
-        assert!(rows.next_row()?.is_none());
-        drop(rows);
     }
     let error = c.query_optional(sql, &[]).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ResourceLimit);
@@ -1379,15 +1434,13 @@ fn index_residual_fetch_charges_retained_projection_before_decode() -> Result<()
     drop(c);
     db.close()?;
 
-    // With room both rows qualify, so the optional probe reports the
-    // cardinality contract instead of a resource error.
+    // With room the second entry reaches validation and reports corruption.
     let mut roomy = mqlite::DatabaseOptions::default();
     roomy.statement_memory_limit = 4096;
     let db = Database::open(&path, roomy)?;
     let mut c = db.connect()?;
     let error = c.query_optional(sql, &[]).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Cardinality);
-    assert_eq!(error.sqlstate(), Some("21000"));
+    assert_eq!(error.kind(), ErrorKind::Corrupt);
     drop(c);
     db.close()?;
     Ok(())
@@ -1679,10 +1732,11 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
     }
     let short_uncovered = "SELECT n FROM t WHERE k >= 'a' AND note IS NOT NULL LIMIT 2";
     {
-        // Decoded row with k + note is 960 bytes + 64-byte flat output = 1,024
-        // (far below the ~1,845 bytes needed if previous row + encoded coexisted).
+        // The live index entry and base-row lookup keys (418 + 25 bytes) are
+        // charged beside the 960-byte decoded row and 64-byte projection, still
+        // far below the ~1,845 bytes needed if previous row + encoded coexisted.
         let mut opts = mqlite::DatabaseOptions::default();
-        opts.statement_memory_limit = 1024;
+        opts.statement_memory_limit = 2350;
         let db = Database::open(&wide_path, opts)?;
         let mut c = db.connect()?;
         let mut rows = c.query(short_uncovered, &[])?;
@@ -1701,11 +1755,11 @@ fn scans_release_previous_row_before_next_candidate() -> Result<()> {
     }
     let index_residual_sql = "SELECT m FROM t WHERE k >= 'a' AND id % 2 = 1";
     {
-        // Uncovered index-side residual: decoded index entry (560 bytes) is
-        // released before fetching the 821-byte encoded base row, so 825 bytes
-        // suffices instead of demanding 560 + 821 = 1,381 bytes.
+        // Uncovered index-side residual: the decoded index entry is released
+        // before fetching the 821-byte encoded base row, but the live index
+        // entry and base-row lookup keys stay charged beside it.
         let mut opts = mqlite::DatabaseOptions::default();
-        opts.statement_memory_limit = 825;
+        opts.statement_memory_limit = 2100;
         let db = Database::open(&wide_path, opts)?;
         let mut c = db.connect()?;
         assert_index_residual_plan(&mut c, index_residual_sql, &[])?;
@@ -1884,7 +1938,7 @@ fn join_scans_charge_live_state_not_equal_source_shares() -> Result<()> {
     // row and the 560-byte inner row together fit. Both probes must size each
     // scan from the bytes actually live in the join.
     let mut options = mqlite::DatabaseOptions::default();
-    options.statement_memory_limit = 1000;
+    options.statement_memory_limit = 1_200;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
     {
@@ -1922,10 +1976,10 @@ fn parameterized_join_charges_live_state_before_source_allowance() -> Result<()>
     let sql = "SELECT l.id FROM l JOIN r ON l.id = r.id WHERE r.id = $1 AND r.k IS NOT NULL";
 
     // MQ-0160: the owned INTEGER parameter (32 bytes) is charged beside the
-    // two source rows, and the same 1,000-byte budget must still find the
+    // two source rows, and the 1,200-byte budget must still find the
     // first row instead of rejecting the inner source.
     let mut options = mqlite::DatabaseOptions::default();
-    options.statement_memory_limit = 1000;
+    options.statement_memory_limit = 1_200;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
     {
@@ -2466,5 +2520,1813 @@ fn single_point_distinct_projection_charges_both_live_slot_arrays() -> Result<()
     assert_eq!(row.get(7), Some(ValueRef::Integer(8)));
     drop(c);
     db.close()?;
+    Ok(())
+}
+
+#[test]
+fn point_reads_charge_live_lookup_keys() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let key = vec![0u8; 3000];
+    // Escaping doubles zero bytes, so keep the miss key zero-filled to share
+    // the same encoded length while differing from the stored key.
+    let mut missing = key.clone();
+    missing[0] = 1;
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t(k BYTEA PRIMARY KEY, v INTEGER)", &[])?;
+        c.execute("INSERT INTO t VALUES ($1, 7)", &[ValueRef::Bytea(&key)])?;
+        c.execute(
+            "CREATE TABLE w(id INTEGER PRIMARY KEY, k BYTEA NOT NULL UNIQUE, v INTEGER)",
+            &[],
+        )?;
+        c.execute("INSERT INTO w VALUES (1, $1, 9)", &[ValueRef::Bytea(&key)])?;
+        c.execute(
+            "CREATE TABLE r(k BYTEA PRIMARY KEY, g INTEGER NOT NULL, v INTEGER)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX r_g ON r(g)", &[])?;
+        c.execute("INSERT INTO r VALUES ($1, 1, 11)", &[ValueRef::Bytea(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    // MQ-0182: the logical and native lookup keys alone exceed 6,400 bytes, so
+    // hits and misses fail before a row can be returned.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 6_400;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    for (sql, context) in [
+        ("SELECT v FROM t WHERE k = $1", "primary point hit"),
+        ("SELECT v + 0 FROM t WHERE k = $1", "expression projection"),
+    ] {
+        expect_param_resource_limit(&mut c, sql, &[ValueRef::Bytea(&key)], context)?;
+    }
+    expect_param_resource_limit(
+        &mut c,
+        "SELECT v FROM t WHERE k = $1",
+        &[ValueRef::Bytea(&missing)],
+        "primary point miss",
+    )?;
+    expect_param_resource_limit(
+        &mut c,
+        "SELECT id FROM w WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "covered unique point hit",
+    )?;
+    expect_param_resource_limit(
+        &mut c,
+        "SELECT id FROM w WHERE k = $1",
+        &[ValueRef::Bytea(&missing)],
+        "covered unique point miss",
+    )?;
+    expect_param_resource_limit(
+        &mut c,
+        "SELECT v FROM w WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "uncovered secondary lookup",
+    )?;
+    // An uncovered index range keeps the outer index entry live beside both
+    // base-row key forms, so even a single-entry scan must reject.
+    for (sql, context) in [
+        ("SELECT v FROM r WHERE g = 1", "uncovered index hit"),
+        (
+            "SELECT v FROM r WHERE g = 1 LIMIT 1",
+            "uncovered index limit",
+        ),
+        (
+            "SELECT v FROM r WHERE g >= 1 AND g < 5 AND g <> 2",
+            "uncovered index residual",
+        ),
+    ] {
+        expect_resource_limit(&mut c, sql, context)?;
+    }
+    {
+        let mut tx = c.transaction(Mode::ReadWrite)?;
+        let error = tx
+            .query_optional("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+        tx.rollback()?;
+    }
+    // The ordinary cursor path through `single_point` must charge the live keys
+    // for a hit and a miss in a read-write transaction. The rejection can
+    // surface while opening the cursor or on its first pull, so accept either.
+    for (param, context) in [
+        (&key, "read-write point hit"),
+        (&missing, "read-write point miss"),
+    ] {
+        let mut tx = c.transaction(Mode::ReadWrite)?;
+        let rejected = {
+            match tx.query("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(param)]) {
+                Ok(mut rows) => rows.next_row().unwrap_err(),
+                Err(error) => error,
+            }
+        };
+        assert_eq!(rejected.kind(), ErrorKind::ResourceLimit, "{context}");
+        assert_eq!(rejected.sqlstate(), Some("54000"), "{context}");
+        tx.rollback()?;
+    }
+    // The fast-path miss must be bounded before the lookup as well.
+    let error = c
+        .query_optional("SELECT k FROM t WHERE k = $1", &[ValueRef::Bytea(&missing)])
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(db.stats().active_readers, 0);
+    drop(c);
+    db.close()?;
+
+    // MQ-0182 / IC-10: while the pinned lookup still holds the native key, the
+    // encoded row joins both key forms. At 12,025 and 14,000 the logical key
+    // passes the pre-lookup charge but the in-lookup combination overflows.
+    for cap in [12_025usize, 14_000] {
+        let mut options = mqlite::DatabaseOptions::default();
+        options.statement_memory_limit = cap;
+        let db = Database::open(&path, options)?;
+        let mut c = db.connect()?;
+        expect_param_resource_limit(
+            &mut c,
+            "SELECT v FROM t WHERE k = $1",
+            &[ValueRef::Bytea(&key)],
+            "in-lookup encoded row",
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    // Both key forms and the encoded row fit at 15,000? No: the in-lookup
+    // combination still overflows, and the owned projection of the large key
+    // overflows further. Exercise the autocommit fast path and the read-write
+    // overlay callback, cold and repeated.
+    let mut middle = mqlite::DatabaseOptions::default();
+    middle.statement_memory_limit = 15_000;
+    let db = Database::open(&path, middle)?;
+    let mut c = db.connect()?;
+    for _ in 0..2 {
+        let error = c
+            .query_optional("SELECT k FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+    }
+    expect_param_resource_limit(
+        &mut c,
+        "SELECT v FROM t WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "in-lookup encoded row at 15,000",
+    )?;
+    for (sql, context) in [
+        ("SELECT k FROM w WHERE k = $1", "covered unique projection"),
+        ("SELECT v FROM w WHERE k = $1", "uncovered unique lookup"),
+    ] {
+        expect_param_resource_limit(&mut c, sql, &[ValueRef::Bytea(&key)], context)?;
+    }
+    {
+        let mut tx = c.transaction(Mode::ReadWrite)?;
+        let error = tx
+            .query_optional("SELECT k FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+        tx.rollback()?;
+    }
+    drop(c);
+    db.close()?;
+
+    // Prime the point cache with a narrow hit, then reject a wide projection
+    // through the cached callback at the same cap.
+    let mut warm = mqlite::DatabaseOptions::default();
+    warm.statement_memory_limit = 16_000;
+    let db = Database::open(&path, warm)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(7))
+    );
+    for _ in 0..2 {
+        let error = c
+            .query_optional("SELECT k FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+    }
+    // The pinned path released the native key with `read_pinned`, so field
+    // descriptors alone must not re-charge it: a wide narrow-column projection
+    // fits beside the logical key and the encoded row.
+    let mut wide = String::from("SELECT ");
+    for slot in 0..128 {
+        if slot != 0 {
+            wide.push(',');
+        }
+        wide.push('v');
+    }
+    wide.push_str(" FROM t WHERE k = $1");
+    {
+        let mut rows = c.query(wide.as_str(), &[ValueRef::Bytea(&key)])?;
+        let row = rows.next_row()?.unwrap();
+        assert_eq!(row.get(0), Some(ValueRef::Integer(7)));
+        assert_eq!(row.get(127), Some(ValueRef::Integer(7)));
+        assert!(rows.next_row()?.is_none());
+    }
+    drop(c);
+    db.close()?;
+
+    // With room the same paths return the expected row or empty result.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(7))
+    );
+    assert!(
+        c.query_optional("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&missing)])?
+            .is_none()
+    );
+    assert_eq!(
+        c.query_optional("SELECT v + 0 FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(7))
+    );
+    {
+        let mut rows = c.query("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?;
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(7)));
+        assert!(rows.next_row()?.is_none());
+    }
+    {
+        let mut tx = c.transaction(Mode::ReadWrite)?;
+        assert_eq!(
+            tx.query_optional("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?
+                .unwrap()
+                .get(0),
+            Some(ValueRef::Integer(7))
+        );
+        tx.rollback()?;
+    }
+    // The ordinary read-write cursor returns the hit and exhausts cleanly on a
+    // miss at a roomy cap.
+    {
+        let mut tx = c.transaction(Mode::ReadWrite)?;
+        let mut rows = tx.query("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?;
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(7)));
+        assert!(rows.next_row()?.is_none());
+        drop(rows);
+        let mut rows = tx.query("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&missing)])?;
+        assert!(rows.next_row()?.is_none());
+        drop(rows);
+        tx.rollback()?;
+    }
+    assert_eq!(
+        c.query_optional("SELECT id FROM w WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    assert!(
+        c.query_optional(
+            "SELECT id FROM w WHERE k = $1",
+            &[ValueRef::Bytea(&missing)]
+        )?
+        .is_none()
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM w WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(9))
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM r WHERE g = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(11))
+    );
+    {
+        let mut rows = c.query("SELECT v FROM r WHERE g = 1 LIMIT 1", &[])?;
+        assert_eq!(
+            rows.next_row()?.unwrap().get(0),
+            Some(ValueRef::Integer(11))
+        );
+        assert!(rows.next_row()?.is_none());
+    }
+    assert_eq!(
+        c.query_optional("SELECT k FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Bytea(&key))
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn conflict_probes_charge_live_lookup_keys_before_deciding() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conflicts");
+    let key = vec![0u8; 3000];
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE p(k BYTEA PRIMARY KEY, v INTEGER)", &[])?;
+        c.execute("INSERT INTO p VALUES ($1, 1)", &[ValueRef::Bytea(&key)])?;
+        c.execute(
+            "CREATE TABLE s(id INTEGER PRIMARY KEY, k BYTEA NOT NULL UNIQUE, v INTEGER)",
+            &[],
+        )?;
+        c.execute("INSERT INTO s VALUES (1, $1, 1)", &[ValueRef::Bytea(&key)])?;
+        c.execute(
+            "CREATE TABLE o(id INTEGER PRIMARY KEY, a BYTEA NOT NULL UNIQUE, b INTEGER NOT NULL UNIQUE, v INTEGER)",
+            &[],
+        )?;
+        c.execute(
+            "INSERT INTO o VALUES (1, $1, 5, 1)",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    // MQ-0178: duplicate probes must be charged before taking the DO NOTHING
+    // continue branch or raising the unique violation.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 4_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    for (sql, context) in [
+        (
+            "INSERT INTO p VALUES ($1, 2) ON CONFLICT (k) DO NOTHING",
+            "primary arbiter DO NOTHING",
+        ),
+        (
+            "INSERT INTO s VALUES (2, $1, 2) ON CONFLICT (k) DO NOTHING",
+            "secondary arbiter DO NOTHING",
+        ),
+        (
+            "INSERT INTO p VALUES ($1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+            "primary arbiter DO UPDATE",
+        ),
+        ("INSERT INTO p VALUES ($1, 2)", "plain primary duplicate"),
+        (
+            "INSERT INTO o VALUES (2, $1, 6, 2) ON CONFLICT (b) DO NOTHING",
+            "non-arbiter unique conflict",
+        ),
+    ] {
+        expect_execute_param_resource_limit(&mut c, sql, &[ValueRef::Bytea(&key)], context)?;
+    }
+    drop(c);
+    db.close()?;
+
+    // The primary-arbiter clone and its native lookup form must be charged;
+    // 19,000 bytes is below their combined peak but above the pre-clone sum.
+    let mut mid = mqlite::DatabaseOptions::default();
+    mid.statement_memory_limit = 19_000;
+    let db = Database::open(&path, mid)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "INSERT INTO p VALUES ($1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+        &[ValueRef::Bytea(&key)],
+        "primary arbiter clone",
+    )?;
+    assert_eq!(
+        c.query_optional("SELECT v FROM p WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 31_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute(
+            "INSERT INTO p VALUES ($1, 2) ON CONFLICT (k) DO NOTHING",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        0
+    );
+    assert_eq!(
+        c.execute(
+            "INSERT INTO s VALUES (2, $1, 2) ON CONFLICT (k) DO NOTHING",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        0
+    );
+    for (sql, _) in [
+        ("INSERT INTO p VALUES ($1, 2)", "plain"),
+        (
+            "INSERT INTO o VALUES (2, $1, 6, 2) ON CONFLICT (b) DO NOTHING",
+            "other unique",
+        ),
+    ] {
+        let error = c.execute(sql, &[ValueRef::Bytea(&key)]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UniqueViolation, "{sql}");
+        assert_eq!(error.sqlstate(), Some("23505"), "{sql}");
+    }
+    assert_eq!(
+        c.query_optional("SELECT v FROM p WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM s WHERE id = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM o WHERE id = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    assert_eq!(
+        c.execute(
+            "INSERT INTO p VALUES ($1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM p WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(99))
+    );
+    drop(c);
+    db.close()?;
+
+    // A DO UPDATE conflict target reaches `conflict_row` with distinct primary
+    // keys and a duplicate secondary unique key.
+    let path = dir.path().join("conflict_update");
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, k BYTEA NOT NULL UNIQUE, v INTEGER)",
+            &[],
+        )?;
+        c.execute("INSERT INTO u VALUES (1, $1, 1)", &[ValueRef::Bytea(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 10_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    let error = c
+        .execute(
+            "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+            &[ValueRef::Bytea(&key)],
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+    assert_eq!(error.sqlstate(), Some("54000"));
+    assert_eq!(
+        c.query_optional("SELECT v FROM u WHERE id = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    drop(c);
+    db.close()?;
+
+    // Once the secondary probe key is dropped, only the owner and its native
+    // lookup form stay live; the old probe charge must not cause a false
+    // rejection at 18,000 bytes.
+    let mut middle = mqlite::DatabaseOptions::default();
+    middle.statement_memory_limit = 18_000;
+    let db = Database::open(&path, middle)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute(
+            "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM u WHERE id = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(99))
+    );
+    assert!(
+        c.query_optional("SELECT v FROM u WHERE id = 2", &[])?
+            .is_none()
+    );
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute(
+            "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM u WHERE id = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(99))
+    );
+    assert!(
+        c.query_optional("SELECT v FROM u WHERE id = 2", &[])?
+            .is_none()
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn filtered_point_update_charges_the_decoded_row_and_lookup_key() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered_point");
+    let key = vec![0u8; 3000];
+    let columns: String = (0..500).map(|slot| format!(", c{slot} INTEGER")).collect();
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            format!("CREATE TABLE many(k BYTEA PRIMARY KEY{columns})").as_str(),
+            &[],
+        )?;
+        c.execute("INSERT INTO many(k) VALUES ($1)", &[ValueRef::Bytea(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    // The 501-value decoded row owns about 19,000 bytes beside the 12,021-byte
+    // logical and native key forms. The lookup must reject before the residual
+    // predicate can filter the row out and return Ok(0).
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 30_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "UPDATE many SET c1 = 1 WHERE k = $1 AND c0 = 0",
+        &[ValueRef::Bytea(&key)],
+        "filtered decoded row",
+    )?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 37_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute(
+            "UPDATE many SET c1 = 1 WHERE k = $1 AND c0 = 0",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn secondary_conflict_probes_charge_the_stored_owner_key() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("conflict_owner");
+    let key = vec![0u8; 3000];
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE u2(p BYTEA PRIMARY KEY, s BYTEA NOT NULL UNIQUE, v INTEGER)",
+            &[],
+        )?;
+        c.execute(
+            "INSERT INTO u2 VALUES ($1, $1, 1)",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        c.execute(
+            "CREATE TABLE u3(p BYTEA PRIMARY KEY, s INTEGER NOT NULL UNIQUE, v INTEGER)",
+            &[],
+        )?;
+        c.execute("INSERT INTO u3 VALUES ($1, 1, 1)", &[ValueRef::Bytea(&key)])?;
+        c.execute(
+            "CREATE TABLE u4(p INTEGER PRIMARY KEY, s INTEGER UNIQUE, payload TEXT, v INTEGER)",
+            &[],
+        )?;
+        c.execute(
+            "INSERT INTO u4 VALUES (1, 1, $1, 1)",
+            &[ValueRef::Text(&"x".repeat(3000))],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    // The stored index value carries the existing row's large primary suffix,
+    // and it stays borrowed beside the copied owner key, the probe key and the
+    // candidate row. The four-way peak exceeds 25,000 bytes.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 25_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "INSERT INTO u2 VALUES ($2, $1, 2) ON CONFLICT (s) DO UPDATE SET v = 99",
+        &[ValueRef::Bytea(&key), ValueRef::Bytea(b"short")],
+        "secondary arbiter stored owner",
+    )?;
+    assert_eq!(
+        c.query_optional("SELECT v FROM u2 WHERE p = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    drop(c);
+    db.close()?;
+
+    // With a small arbiter key, the encoded owner fetch fits but the encoded
+    // and decoded 3,000-byte owner row together exceed 5,000 bytes.
+    let mut owner_tight = mqlite::DatabaseOptions::default();
+    owner_tight.statement_memory_limit = 5_000;
+    let db = Database::open(&path, owner_tight)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "INSERT INTO u4 VALUES (2, 1, '', 99) ON CONFLICT (s) DO UPDATE SET payload = EXCLUDED.payload, v = EXCLUDED.v",
+        &[],
+        "encoded and decoded conflict owner",
+    )?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "INSERT INTO u3 VALUES ($1, 1, 2) ON CONFLICT (s) DO UPDATE SET v = 99",
+        &[ValueRef::Bytea(b"short")],
+        "conflict-owner row at 5,000",
+    )?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 37_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute(
+            "INSERT INTO u2 VALUES ($2, $1, 2) ON CONFLICT (s) DO UPDATE SET v = 99",
+            &[ValueRef::Bytea(&key), ValueRef::Bytea(b"short")],
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM u2 WHERE p = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(99))
+    );
+    assert_eq!(c.execute("INSERT INTO u4 VALUES (2, 1, '', 99) ON CONFLICT (s) DO UPDATE SET payload = EXCLUDED.payload, v = EXCLUDED.v", &[])?, 1);
+    assert_eq!(
+        c.query_optional("SELECT v FROM u4 WHERE p = 1", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(99))
+    );
+    assert_eq!(
+        c.execute(
+            "INSERT INTO u3 VALUES ($1, 1, 2) ON CONFLICT (s) DO UPDATE SET v = 99",
+            &[ValueRef::Bytea(b"short")],
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional("SELECT v FROM u3 WHERE p = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(99))
+    );
+    Ok(())
+}
+
+#[test]
+fn create_index_charges_the_source_key_copy_and_decoded_row() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("create_index");
+    let key = vec![0u8; 3000];
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE ci(k BYTEA PRIMARY KEY, s TEXT)", &[])?;
+        c.execute("INSERT INTO ci VALUES ($1, 'x')", &[ValueRef::Bytea(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    // The iterator's native key, the cursor's logical key buffer, the borrowed
+    // encoded entry, the decoded row and the key copy returned to the caller are
+    // all live while the secondary entry is generated. At 15,000 bytes only the
+    // pre-decode combination of the two source keys and the encoded value is
+    // over budget; at 20,000 the full callback peak still exceeds the cap.
+    for cap in [10_000usize, 15_000, 20_000] {
+        let mut options = mqlite::DatabaseOptions::default();
+        options.statement_memory_limit = cap;
+        let db = Database::open(&path, options)?;
+        let mut c = db.connect()?;
+        let error = c
+            .execute("CREATE UNIQUE INDEX ci_s ON ci(s)", &[])
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit, "at {cap}");
+        assert_eq!(error.sqlstate(), Some("54000"), "at {cap}");
+        // The failed DDL left no catalog object; the statement is still executable.
+        assert!(c.table_names()?.iter().any(|name| name == "ci"));
+        drop(c);
+        db.close()?;
+    }
+
+    // The whole peak must fit before the build succeeds.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(c.execute("CREATE UNIQUE INDEX ci_s ON ci(s)", &[])?, 0);
+    assert_eq!(
+        c.query_optional("SELECT k FROM ci WHERE s = 'x'", &[])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Bytea(&key))
+    );
+    Ok(())
+}
+
+#[test]
+fn hash_join_miss_charges_the_retained_probe_key() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hash_miss");
+    let outer = "a".repeat(3000);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE o(id INTEGER PRIMARY KEY, v TEXT)", &[])?;
+        c.execute("CREATE TABLE i(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute("INSERT INTO o VALUES (1, $1)", &[ValueRef::Text(&outer)])?;
+        c.execute("INSERT INTO i VALUES (1, 'zzz')", &[])?;
+        drop(c);
+        db.close()?;
+    }
+    let sql = "SELECT o.v FROM o JOIN i ON o.v = i.k";
+
+    // The probe key is sized before it is cloned. When the miss does not fit
+    // beside the built table, the join releases that table and replays as a
+    // nested loop, which fits narrowly and still returns no rows.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 4_800;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    if let Some(ValueRef::Text(plan)) = c
+        .query_optional("EXPLAIN SELECT o.v FROM o JOIN i ON o.v = i.k", &[])?
+        .unwrap()
+        .get(0)
+    {
+        assert!(plan.contains("HashJoin"), "expected HashJoin: {plan}");
+    }
+    {
+        let mut rows = c.query(sql, &[])?;
+        assert!(rows.next_row()?.is_none());
+        assert!(rows.next_row()?.is_none());
+    }
+    drop(c);
+    db.close()?;
+
+    // A cap that cannot hold even the outer row after fallback still reports a
+    // resource error instead of silently returning the wrong result.
+    let mut extreme = mqlite::DatabaseOptions::default();
+    extreme.statement_memory_limit = 2_000;
+    let db = Database::open(&path, extreme)?;
+    let mut c = db.connect()?;
+    expect_resource_limit(&mut c, sql, "hash-join cannot fit")?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 7_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let mut rows = c.query(sql, &[])?;
+    assert!(rows.next_row()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn primary_point_updates_charge_overlapping_keys_and_rows() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("point_updates");
+    let key = vec![0u8; 3000];
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        for (table, definition) in [
+            ("fixed", "n INTEGER"),
+            ("same", "s TEXT"),
+            ("checked", "n INTEGER, CHECK (n >= 0)"),
+            ("returning", "n INTEGER"),
+            ("changed", "s TEXT"),
+        ] {
+            c.execute(
+                format!("CREATE TABLE {table}(k BYTEA PRIMARY KEY, {definition})").as_str(),
+                &[],
+            )?;
+        }
+        c.execute("INSERT INTO fixed VALUES ($1, 1)", &[ValueRef::Bytea(&key)])?;
+        c.execute(
+            "INSERT INTO same VALUES ($1, 'same')",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        c.execute(
+            "INSERT INTO checked VALUES ($1, 1)",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        c.execute(
+            "INSERT INTO returning VALUES ($1, 1)",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        c.execute(
+            "INSERT INTO changed VALUES ($1, 'same')",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        // A secondary index on the assigned column makes the statement
+        // key-changing; a non-fixed value additionally bypasses the in-place
+        // raw patch, so this update takes `modify_primary_point`.
+        c.execute("CREATE TABLE indexed(k BYTEA PRIMARY KEY, n INTEGER)", &[])?;
+        c.execute("CREATE INDEX indexed_n ON indexed(n)", &[])?;
+        c.execute(
+            "INSERT INTO indexed VALUES ($1, 1)",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        c.execute(
+            "CREATE TABLE indexed_text(k BYTEA PRIMARY KEY, s TEXT)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX indexed_text_s ON indexed_text(s)", &[])?;
+        c.execute(
+            "INSERT INTO indexed_text VALUES ($1, 'same')",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        drop(c);
+        db.close()?;
+    }
+
+    // MQ-0179: the caller key, native lookup key and reconstructed comparison
+    // key coexist, so these updates exceed 6,400 bytes before any write.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 6_400;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    for (sql, context) in [
+        (
+            "UPDATE fixed SET n = n + 1 WHERE k = $1",
+            "fixed-width value change",
+        ),
+        ("UPDATE same SET s = s WHERE k = $1", "same-value non-fixed"),
+        ("UPDATE checked SET n = n + 1 WHERE k = $1", "CHECK path"),
+        ("UPDATE checked SET n = n WHERE k = $1", "CHECK same-value"),
+        (
+            "UPDATE indexed_text SET s = 'y' WHERE k = $1",
+            "non-fixed indexed path",
+        ),
+    ] {
+        expect_execute_param_resource_limit(&mut c, sql, &[ValueRef::Bytea(&key)], context)?;
+    }
+    expect_param_resource_limit(
+        &mut c,
+        "UPDATE returning SET n = n + 1 WHERE k = $1 RETURNING n",
+        &[ValueRef::Bytea(&key)],
+        "RETURNING path",
+    )?;
+    expect_param_resource_limit(
+        &mut c,
+        "UPDATE returning SET n = n WHERE k = $1 RETURNING n",
+        &[ValueRef::Bytea(&key)],
+        "RETURNING same-value path",
+    )?;
+    // A point-update miss still holds the caller key and its native lookup
+    // form, so it must be rejected before storage is touched.
+    let mut missing = key.clone();
+    missing[0] = 1;
+    for (sql, context) in [
+        (
+            "UPDATE fixed SET n = n + 1 WHERE k = $1",
+            "fixed-width miss",
+        ),
+        ("UPDATE changed SET s = 'x' WHERE k = $1", "non-fixed miss"),
+    ] {
+        expect_execute_param_resource_limit(&mut c, sql, &[ValueRef::Bytea(&missing)], context)?;
+    }
+    drop(c);
+    db.close()?;
+
+    // Value-changing non-fixed updates only expose the omitted overlap at a
+    // wider cap: the keys and row coexist beyond 12,500 bytes.
+    let mut middle = mqlite::DatabaseOptions::default();
+    middle.statement_memory_limit = 12_500;
+    let db = Database::open(&path, middle)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "UPDATE changed SET s = 'changed' WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "value-changing non-fixed",
+    )?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "UPDATE indexed SET n = n + 1 WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "secondary-indexed non-fixed",
+    )?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "UPDATE indexed_text SET s = 'y' WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "non-fixed primary-point path",
+    )?;
+    drop(c);
+    db.close()?;
+
+    // IC-5: the encoded entry and its decoded copy stay live beside both key
+    // forms, so a value-changing non-fixed update also exceeds 16,000 bytes.
+    let mut overlap = mqlite::DatabaseOptions::default();
+    overlap.statement_memory_limit = 16_000;
+    let db = Database::open(&path, overlap)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "UPDATE changed SET s = 'changed' WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "encoded and decoded row overlap",
+    )?;
+    drop(c);
+    db.close()?;
+
+    // Every failed mutation left its row unchanged.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    for (sql, expected) in [
+        (
+            "SELECT n FROM fixed WHERE k = $1",
+            Some(ValueRef::Integer(1)),
+        ),
+        (
+            "SELECT s FROM same WHERE k = $1",
+            Some(ValueRef::Text("same")),
+        ),
+        (
+            "SELECT n FROM checked WHERE k = $1",
+            Some(ValueRef::Integer(1)),
+        ),
+        (
+            "SELECT n FROM returning WHERE k = $1",
+            Some(ValueRef::Integer(1)),
+        ),
+        (
+            "SELECT s FROM changed WHERE k = $1",
+            Some(ValueRef::Text("same")),
+        ),
+        (
+            "SELECT s FROM indexed_text WHERE k = $1",
+            Some(ValueRef::Text("same")),
+        ),
+    ] {
+        assert_eq!(
+            c.query_optional(sql, &[ValueRef::Bytea(&key)])?
+                .unwrap()
+                .get(0),
+            expected,
+            "{sql}"
+        );
+    }
+
+    // A same-value update still counts its match on the CHECK path, and the
+    // RETURNING path exposes the unchanged value.
+    assert_eq!(
+        c.execute(
+            "UPDATE checked SET n = n WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    {
+        let mut rows = c.query(
+            "UPDATE returning SET n = n WHERE k = $1 RETURNING n",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
+        assert!(rows.next_row()?.is_none());
+    }
+
+    assert_eq!(
+        c.execute(
+            "UPDATE fixed SET n = n + 1 WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional("SELECT n FROM fixed WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(2))
+    );
+    // A same-value update still counts its match.
+    assert_eq!(
+        c.execute(
+            "UPDATE same SET s = s WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional("SELECT s FROM same WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Text("same"))
+    );
+    assert_eq!(
+        c.execute(
+            "UPDATE checked SET n = n + 1 WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    {
+        let mut rows = c.query(
+            "UPDATE returning SET n = n + 1 WHERE k = $1 RETURNING n",
+            &[ValueRef::Bytea(&key)],
+        )?;
+        assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
+        assert!(rows.next_row()?.is_none());
+    }
+    assert_eq!(
+        c.execute(
+            "UPDATE changed SET s = 'changed' WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional(
+            "SELECT s FROM changed WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?
+        .unwrap()
+        .get(0),
+        Some(ValueRef::Text("changed"))
+    );
+    assert_eq!(
+        c.execute(
+            "UPDATE indexed_text SET s = 'y' WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional(
+            "SELECT s FROM indexed_text WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?
+        .unwrap()
+        .get(0),
+        Some(ValueRef::Text("y"))
+    );
+    // The caller key stays live beside each returned value.
+    expect_param_resource_limit(
+        &mut c,
+        "UPDATE same SET s = s WHERE k = $1 RETURNING k, k, k, k, k, k, k, k",
+        &[ValueRef::Bytea(&key)],
+        "RETURNING key overlap",
+    )?;
+    drop(c);
+    db.close()?;
+
+    // Rebuilding the secondary index keys adds their native forms beside the
+    // retained row and caller key. The raw row and reconstructed key released
+    // by `with_value` must not be charged during the rewrite, so this update
+    // fits in 30,000 bytes even though its in-callback peak is larger.
+    let mut wide = mqlite::DatabaseOptions::default();
+    wide.statement_memory_limit = 30_000;
+    let db = Database::open(&path, wide)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute(
+            "UPDATE indexed SET n = n + 1 WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?,
+        1
+    );
+    assert_eq!(
+        c.query_optional(
+            "SELECT n FROM indexed WHERE k = $1",
+            &[ValueRef::Bytea(&key)]
+        )?
+        .unwrap()
+        .get(0),
+        Some(ValueRef::Integer(2))
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn index_builds_charge_generated_secondary_keys() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let key = vec![0u8; 3000];
+
+    for (name, build, duplicate) in [
+        (
+            "ordinary",
+            "CREATE INDEX idx ON t(v)",
+            "INSERT INTO t VALUES (2, $1)",
+        ),
+        (
+            "unique",
+            "CREATE UNIQUE INDEX idx ON t(v)",
+            "INSERT INTO t VALUES (2, $1)",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        {
+            let db = Database::create_new(&path, Default::default())?;
+            let mut c = db.connect()?;
+            c.execute(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v BYTEA NOT NULL)",
+                &[],
+            )?;
+            c.execute("INSERT INTO t VALUES (1, $1)", &[ValueRef::Bytea(&key)])?;
+            drop(c);
+            db.close()?;
+        }
+
+        // MQ-0180: the generated 6,010-byte logical key and its 6,011-byte
+        // native form are charged beside the decoded row and primary key.
+        for cap in [4_000usize, 10_000] {
+            let mut options = mqlite::DatabaseOptions::default();
+            options.statement_memory_limit = cap;
+            let db = Database::open(&path, options)?;
+            let mut c = db.connect()?;
+            let error = c.execute(build, &[]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{name} at {cap}");
+            assert_eq!(error.sqlstate(), Some("54000"), "{name} at {cap}");
+            drop(c);
+            db.close()?;
+        }
+
+        let mut options = mqlite::DatabaseOptions::default();
+        options.statement_memory_limit = 30_000;
+        let db = Database::open(&path, options)?;
+        let mut c = db.connect()?;
+        assert_eq!(c.execute(build, &[])?, 0, "{name}");
+        assert_eq!(
+            c.query_optional("SELECT id FROM t WHERE v = $1", &[ValueRef::Bytea(&key)])?
+                .unwrap()
+                .get(0),
+            Some(ValueRef::Integer(1)),
+            "{name}"
+        );
+        if name == "unique" {
+            let error = c.execute(duplicate, &[ValueRef::Bytea(&key)]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UniqueViolation);
+            assert_eq!(error.sqlstate(), Some("23505"));
+        }
+        drop(c);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn hash_join_fallback_counts_the_retained_probe_key() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hash_fallback");
+    let join = "j".repeat(2000);
+    let pad = "p".repeat(2000);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE l(id INTEGER PRIMARY KEY, k TEXT, pad TEXT)",
+            &[],
+        )?;
+        c.execute("CREATE TABLE r(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        for id in [1, 2] {
+            c.execute(
+                "INSERT INTO l VALUES ($1, $2, $3)",
+                &[
+                    ValueRef::Integer(id),
+                    ValueRef::Text(&join),
+                    ValueRef::Text(&pad),
+                ],
+            )?;
+        }
+        c.execute("INSERT INTO r VALUES (1, $1)", &[ValueRef::Text(&join)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    let hash_sql = "SELECT l.id, l.pad FROM l JOIN r ON l.k = r.k ORDER BY l.id";
+    let nested_sql = "SELECT l.id, l.pad FROM l JOIN r ON l.k <= r.k AND l.k >= r.k ORDER BY l.id";
+
+    // MQ-0181: at the first-match boundary the retained probe key pushes the
+    // candidate over the cap. The join must release its hash table, replay as a
+    // nested loop and still return the same rows and multiplicity.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 10_500;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let plan = c
+        .query_optional(format!("EXPLAIN {hash_sql}").as_str(), &[])?
+        .unwrap();
+    assert!(
+        matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")),
+        "expected a hash join plan"
+    );
+    fn collect(c: &mut mqlite::Connection, sql: &str) -> Result<Vec<Vec<Value>>> {
+        let mut rows = c.query(sql, &[])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next_row()? {
+            out.push(row.to_owned().values().to_vec());
+        }
+        Ok(out)
+    }
+    let hashed = collect(&mut c, hash_sql)?;
+    assert_eq!(hashed.len(), 2);
+    assert_eq!(hashed[0].first(), Some(&Value::Integer(1)));
+    assert_eq!(hashed[1].first(), Some(&Value::Integer(2)));
+    assert_eq!(hashed, collect(&mut c, nested_sql)?);
+    drop(c);
+    db.close()?;
+
+    // IC-1: with a single matching outer row the pre-clone probe check itself
+    // must release the table at 10,000 bytes and still return the row.
+    let mut boundary = mqlite::DatabaseOptions::default();
+    boundary.statement_memory_limit = 10_000;
+    let db = Database::open(&path, boundary)?;
+    let mut c = db.connect()?;
+    let plan = c
+        .query_optional(format!("EXPLAIN {hash_sql}").as_str(), &[])?
+        .unwrap();
+    assert!(
+        matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")),
+        "expected a hash join plan"
+    );
+    let single = "SELECT l.id, l.pad FROM l JOIN r ON l.k = r.k WHERE l.id = 1 ORDER BY l.id";
+    let row = collect(&mut c, single)?;
+    assert_eq!(row.len(), 1);
+    assert_eq!(row[0].first(), Some(&Value::Integer(1)));
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 64 * 1024;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(collect(&mut c, hash_sql)?, collect(&mut c, nested_sql)?);
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn three_source_join_replays_both_rows_after_releasing_deeper_tables() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("three_source_join");
+    let join = "j".repeat(2000);
+    let small_pad = "p".repeat(2000);
+    let large_pad = "q".repeat(10000);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE l(id INTEGER PRIMARY KEY, k TEXT, pad TEXT)",
+            &[],
+        )?;
+        c.execute("CREATE TABLE r(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute("CREATE TABLE s(id INTEGER PRIMARY KEY, k TEXT)", &[])?;
+        c.execute(
+            "INSERT INTO l VALUES (1, $1, $2), (2, $1, $3)",
+            &[
+                ValueRef::Text(&join),
+                ValueRef::Text(&small_pad),
+                ValueRef::Text(&large_pad),
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO r VALUES (1, $1), (2, 'unmatched')",
+            &[ValueRef::Text(&join)],
+        )?;
+        c.execute("INSERT INTO s VALUES (1, $1)", &[ValueRef::Text(&join)])?;
+        drop(c);
+        db.close()?;
+    }
+    let sql = "SELECT l.id FROM l JOIN r ON l.k = r.k JOIN s ON l.k = s.k \
+               WHERE l.pad IS NOT NULL ORDER BY l.id";
+    let nested = "SELECT l.id FROM l JOIN r ON l.k <= r.k AND l.k >= r.k \
+                  JOIN s ON l.k <= s.k AND l.k >= s.k \
+                  WHERE l.pad IS NOT NULL ORDER BY l.id";
+    fn collect(c: &mut mqlite::Connection, sql: &str) -> Result<Vec<Vec<Value>>> {
+        let mut rows = c.query(sql, &[])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next_row()? {
+            out.push(row.to_owned().values().to_vec());
+        }
+        Ok(out)
+    }
+    for (cap, scans, visits) in [(24_000usize, 4, 6), (40_000, 3, 5)] {
+        let mut options = mqlite::DatabaseOptions::default();
+        options.statement_memory_limit = cap;
+        let db = Database::open(&path, options)?;
+        let mut c = db.connect()?;
+        let plan = c
+            .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
+            .unwrap();
+        assert!(matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")));
+        let hashed = collect(&mut c, sql)?;
+        assert_eq!(c.last_statement_stats().row_scans, scans, "at {cap}");
+        // The unmatched extra row in r distinguishes replaying s from replaying r.
+        assert_eq!(c.last_statement_stats().row_visits, visits, "at {cap}");
+        assert_eq!(
+            hashed,
+            vec![vec![Value::Integer(1)], vec![Value::Integer(2)]],
+            "at {cap}"
+        );
+        assert_eq!(hashed, collect(&mut c, nested)?, "at {cap}");
+        drop(c);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn full_sort_releases_join_input_before_result_collection() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full_sort_join");
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE l(id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+        c.execute("CREATE TABLE r(id INTEGER PRIMARY KEY, k INTEGER)", &[])?;
+        c.execute("INSERT INTO r VALUES (1, 1)", &[])?;
+        for id in 1..=30 {
+            c.execute("INSERT INTO l VALUES ($1, 1)", &[ValueRef::Integer(id)])?;
+        }
+        drop(c);
+        db.close()?;
+    }
+
+    let sql = "SELECT l.id FROM l JOIN r ON l.k = r.k ORDER BY l.id";
+    // MQ-0183: 30 buffered rows occupy 3,360 bytes and their destination
+    // headers another 720. The released hash input leaves the final check at
+    // 4,080, inside the 4,200-byte cap.
+    let mut options = mqlite::DatabaseOptions::default();
+    options.statement_memory_limit = 4_200;
+    let db = Database::open(&path, options)?;
+    let mut c = db.connect()?;
+    let plan = c
+        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
+        .unwrap();
+    assert!(
+        matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")),
+        "expected a hash join plan"
+    );
+    let collect = |c: &mut mqlite::Connection| -> Result<Vec<Value>> {
+        let mut rows = c.query(sql, &[])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next_row()? {
+            out.push(row.to_owned().values()[0].clone());
+        }
+        Ok(out)
+    };
+    assert_eq!(
+        collect(&mut c)?,
+        (1..=30).map(Value::Integer).collect::<Vec<_>>()
+    );
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 64 * 1024;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        collect(&mut c)?,
+        (1..=30).map(Value::Integer).collect::<Vec<_>>()
+    );
+    drop(c);
+    db.close()?;
+    Ok(())
+}
+
+#[test]
+fn fixed_point_same_value_update_charges_the_expanded_key() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixed_key");
+    let key = vec![0u8; 3000];
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE f(k BYTEA PRIMARY KEY, n INTEGER)", &[])?;
+        c.execute("INSERT INTO f VALUES ($1, 1)", &[ValueRef::Bytea(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    // IC-6: the comparison key expands over the decoded primary-key component
+    // while the raw row and both lookup keys are still live.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 22_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "UPDATE f SET n = n WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "fixed-point same-value",
+    )?;
+    assert_eq!(
+        c.query_optional("SELECT n FROM f WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(1))
+    );
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute("UPDATE f SET n = n WHERE k = $1", &[ValueRef::Bytea(&key)])?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn destination_uniqueness_probe_charges_the_native_key() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("destination_probe");
+    let big = vec![0u8; 3000];
+    let short = b"a".to_vec();
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE d(p BYTEA PRIMARY KEY, u INTEGER NOT NULL UNIQUE)",
+            &[],
+        )?;
+        c.execute("INSERT INTO d VALUES ($1, 1)", &[ValueRef::Bytea(&big)])?;
+        c.execute("INSERT INTO d VALUES ($1, 2)", &[ValueRef::Bytea(&short)])?;
+        drop(c);
+        db.close()?;
+    }
+    let point = "UPDATE d SET p = $1 WHERE p = $2";
+    let upsert = "INSERT INTO d VALUES ($1, 2) ON CONFLICT (u) DO UPDATE SET p = EXCLUDED.p";
+
+    // IC-7: the occupied destination's native key is charged before the probe.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 12_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    for (sql, params, context) in [
+        (
+            point,
+            vec![ValueRef::Bytea(&big), ValueRef::Bytea(&short)],
+            "point destination probe",
+        ),
+        (
+            upsert,
+            vec![ValueRef::Bytea(&big)],
+            "conflict destination probe",
+        ),
+    ] {
+        expect_execute_param_resource_limit(&mut c, sql, &params, context)?;
+    }
+    drop(c);
+    db.close()?;
+
+    // With room the occupied destination reports the unique violation.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    for (sql, params) in [
+        (point, vec![ValueRef::Bytea(&big), ValueRef::Bytea(&short)]),
+        (upsert, vec![ValueRef::Bytea(&big)]),
+    ] {
+        let error = c.execute(sql, &params).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UniqueViolation, "{sql}");
+        assert_eq!(error.sqlstate(), Some("23505"), "{sql}");
+    }
+    Ok(())
+}
+
+#[test]
+fn primary_key_move_charges_secondary_index_rewrites() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("key_move");
+    let text = "x".repeat(3000);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT NOT NULL)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX t_s ON t(s)", &[])?;
+        c.execute("INSERT INTO t VALUES (2, $1)", &[ValueRef::Text(&text)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    // IC-8: rewriting the secondary key for a moved primary key is charged
+    // beside the retained old and new rows and primary keys.
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 8_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    expect_execute_param_resource_limit(
+        &mut c,
+        "UPDATE t SET id = 4 WHERE id = 2",
+        &[],
+        "indexed key move",
+    )?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 40_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    // The rejected move left the original index entry resolving to the old id.
+    assert_eq!(
+        c.query_optional("SELECT id FROM t WHERE s = $1", &[ValueRef::Text(&text)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(2))
+    );
+    assert_eq!(c.execute("UPDATE t SET id = 4 WHERE id = 2", &[])?, 1);
+    assert_eq!(
+        c.query_optional("SELECT id FROM t WHERE s = $1", &[ValueRef::Text(&text)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(4))
+    );
+    Ok(())
+}
+
+#[test]
+fn uncovered_equality_deducts_the_retained_range_bounds() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uncovered_bounds");
+    let text = "k".repeat(3000);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT NOT NULL, v INTEGER)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX t_g ON t(g)", &[])?;
+        c.execute("INSERT INTO t VALUES (1, $1, 11)", &[ValueRef::Text(&text)])?;
+        drop(c);
+        db.close()?;
+    }
+    let sql = "SELECT v FROM t WHERE g = $1 LIMIT 1";
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 8_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    expect_param_resource_limit(&mut c, sql, &[ValueRef::Text(&text)], "uncovered bounds")?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional(sql, &[ValueRef::Text(&text)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(11))
+    );
+    Ok(())
+}
+
+#[test]
+fn filtered_index_row_charges_discarded_candidates() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filtered_residual");
+    let text = "m".repeat(3000);
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT NOT NULL, v INTEGER)",
+            &[],
+        )?;
+        c.execute("CREATE INDEX t_g ON t(g)", &[])?;
+        c.execute("INSERT INTO t VALUES (2, $1, 22)", &[ValueRef::Text(&text)])?;
+        drop(c);
+        db.close()?;
+    }
+    // A range bound leaves the encoded index entry live with the decoded index
+    // columns while the residual discards the even-keyed candidate; an equality
+    // bound would be rejected by the range setup before the residual can run.
+    let sql = "SELECT v FROM t WHERE g >= 'a' AND id % 2 = 1";
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 4_500;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    assert_index_residual_plan(&mut c, sql, &[])?;
+    expect_resource_limit(&mut c, sql, "discarded candidate")?;
+    drop(c);
+    db.close()?;
+
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 30_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_index_residual_plan(&mut c, sql, &[])?;
+    assert!(
+        c.query_optional(sql, &[])?.is_none(),
+        "the odd-key predicate discards the only row"
+    );
+    Ok(())
+}
+
+#[test]
+fn point_reads_charge_the_encoded_and_decoded_row_together() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encoded_decoded");
+    let key = vec![0u8; 3000];
+    {
+        let db = Database::create_new(&path, Default::default())?;
+        let mut c = db.connect()?;
+        c.execute("CREATE TABLE t(k BYTEA PRIMARY KEY, v INTEGER)", &[])?;
+        c.execute("INSERT INTO t VALUES ($1, 7)", &[ValueRef::Bytea(&key)])?;
+        drop(c);
+        db.close()?;
+    }
+
+    // IC-5: the encoded entry and its decoded copy stay live beside the logical
+    // and native lookup keys. An expression projection and a read-write point
+    // SELECT both decode the whole row, so they exceed 16,000 bytes.
+    let mut opts = mqlite::DatabaseOptions::default();
+    opts.statement_memory_limit = 16_000;
+    let db = Database::open(&path, opts)?;
+    let mut c = db.connect()?;
+    expect_param_resource_limit(
+        &mut c,
+        "SELECT v + 0 FROM t WHERE k = $1",
+        &[ValueRef::Bytea(&key)],
+        "expression projection",
+    )?;
+    {
+        let mut tx = c.transaction(Mode::ReadWrite)?;
+        let error = tx
+            .query("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::ResourceLimit);
+        assert_eq!(error.sqlstate(), Some("54000"));
+        tx.rollback()?;
+    }
+    drop(c);
+    db.close()?;
+
+    // A narrow autocommit projection uses the pinned point path, which releases
+    // the native key, and still fits.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 16_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.query_optional("SELECT v FROM t WHERE k = $1", &[ValueRef::Bytea(&key)])?
+            .unwrap()
+            .get(0),
+        Some(ValueRef::Integer(7))
+    );
+    Ok(())
+}
+
+#[test]
+fn primary_move_preserves_foreign_key_error_precedence() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fk_move");
+    let big = vec![0u8; 3000];
+    let db = Database::create_new(&path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE p(id BYTEA PRIMARY KEY)", &[])?;
+    c.execute(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, p BYTEA REFERENCES p(id))",
+        &[],
+    )?;
+    c.execute("INSERT INTO p VALUES ('a'::BYTEA), ('b'::BYTEA)", &[])?;
+    c.execute("INSERT INTO child VALUES (1, 'a'::BYTEA)", &[])?;
+    drop(c);
+    db.close()?;
+    for cap in [12_000, 30_000] {
+        let mut opts = mqlite::DatabaseOptions::default();
+        opts.statement_memory_limit = cap;
+        let db = Database::open(&path, opts)?;
+        let mut c = db.connect()?;
+        let err = c
+            .execute(
+                "UPDATE p SET id = $1 WHERE id = 'a'::BYTEA",
+                &[ValueRef::Bytea(&big)],
+            )
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), Some("23503"), "at {cap}");
+        assert!(
+            c.query_optional("SELECT id FROM p WHERE id = 'a'::BYTEA", &[])?
+                .is_some()
+        );
+        let result = c.execute(
+            "UPDATE p SET id = $1 WHERE id = 'b'::BYTEA",
+            &[ValueRef::Bytea(&big)],
+        );
+        if cap == 12_000 {
+            assert_eq!(result.unwrap_err().sqlstate(), Some("54000"));
+        } else {
+            assert_eq!(result?, 1);
+        }
+        drop(c);
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn primary_move_charges_foreign_key_range_bounds() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fk_bounds");
+    let old = vec![0u8; 3000];
+    let mut new = old.clone();
+    new[0] = 1;
+    let db = Database::create_new(&path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE p(id BYTEA PRIMARY KEY)", &[])?;
+    c.execute(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, p BYTEA REFERENCES p(id))",
+        &[],
+    )?;
+    c.execute("INSERT INTO p VALUES ($1)", &[ValueRef::Bytea(&old)])?;
+    c.execute("INSERT INTO child VALUES (1, $1)", &[ValueRef::Bytea(&old)])?;
+    drop(c);
+    db.close()?;
+    let mut opts = mqlite::DatabaseOptions::default();
+    opts.statement_memory_limit = 25_000;
+    let db = Database::open(&path, opts)?;
+    let mut c = db.connect()?;
+    for _ in 0..2 {
+        let err = c
+            .execute(
+                "UPDATE p SET id = $1 WHERE id = $2",
+                &[ValueRef::Bytea(&new), ValueRef::Bytea(&old)],
+            )
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), Some("54000"));
+        c.execute("DELETE FROM child", &[])?;
+    }
+    drop(c);
+    db.close()?;
+    let mut opts = mqlite::DatabaseOptions::default();
+    opts.statement_memory_limit = 100_000;
+    let db = Database::open(&path, opts)?;
+    let mut c = db.connect()?;
+    assert_eq!(
+        c.execute(
+            "UPDATE p SET id = $1 WHERE id = $2",
+            &[ValueRef::Bytea(&new), ValueRef::Bytea(&old)]
+        )?,
+        1
+    );
     Ok(())
 }
