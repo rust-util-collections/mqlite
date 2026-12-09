@@ -4372,7 +4372,7 @@ fn nonunique_index_maintenance_charges_live_keys_on_insert_and_delete() -> Resul
 }
 
 #[test]
-fn cold_pinned_point_read_charges_the_copy_of_the_encoded_row() -> Result<()> {
+fn cold_pinned_point_read_fits_without_an_extra_row_copy() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pinned_row_copy");
     let db = Database::create_new(&path, Default::default())?;
@@ -4385,7 +4385,7 @@ fn cold_pinned_point_read_charges_the_copy_of_the_encoded_row() -> Result<()> {
     drop(c);
     db.close()?;
 
-    for (cap, fits) in [(4_500, false), (8_000, true)] {
+    for (cap, fits) in [(2_500, false), (4_500, true)] {
         let mut options = mqlite::DatabaseOptions::default();
         options.statement_memory_limit = cap;
         let db = Database::open(&path, options)?;
@@ -4395,7 +4395,7 @@ fn cold_pinned_point_read_charges_the_copy_of_the_encoded_row() -> Result<()> {
             let mut rows = c.query(sql, &[])?;
             assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
         } else {
-            expect_resource_limit(&mut c, sql, "cold encoded-row copy")?;
+            expect_resource_limit(&mut c, sql, "encoded row exceeds budget")?;
         }
     }
     Ok(())

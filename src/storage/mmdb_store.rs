@@ -163,25 +163,33 @@ impl Published {
         if cacheable {
             // Borrow cold SST blocks via MMDB's thread-local scratch buffer
             // instead of allocating a transient 8 KiB `Arc<Vec<u8>>` block.
-            return self
+            let mut needs_native_pin = false;
+            let copied = self
                 .db
-                .with_value(&options, &native_key, |value| {
-                    value
-                        .map(|bytes| {
-                            // The MMDB slice is live while the pinned owner copies it.
-                            budget_pinned(key_live, bytes.len().saturating_mul(2), limit)?;
-                            let cached = if admit {
-                                self.cache
-                                    .insert_point(self.epoch, &native_key, bytes)
-                                    .unwrap_or_else(|| CachedValue::new(bytes))
-                            } else {
-                                CachedValue::new(bytes)
-                            };
-                            Ok(PinnedBytes::Cached(cached))
-                        })
-                        .transpose()
+                .with_value(&options, &native_key, |value| -> Result<_> {
+                    let Some(bytes) = value else {
+                        return Ok(None);
+                    };
+                    budget_pinned(key_live, bytes.len(), limit)?;
+                    // If only one copy fits, release the borrowed slice and pin the
+                    // same row from this immutable snapshot below.
+                    if bytes.len() > limit.saturating_sub(key_live).saturating_sub(bytes.len()) {
+                        needs_native_pin = true;
+                        return Ok(None);
+                    }
+                    let cached = if admit {
+                        self.cache
+                            .insert_point(self.epoch, &native_key, bytes)
+                            .unwrap_or_else(|| CachedValue::new(bytes))
+                    } else {
+                        CachedValue::new(bytes)
+                    };
+                    Ok(Some(PinnedBytes::Cached(cached)))
                 })
-                .map_err(storage_error)?;
+                .map_err(storage_error)??;
+            if !needs_native_pin {
+                return Ok(copied);
+            }
         }
         let value = self
             .db
@@ -2863,6 +2871,29 @@ impl RangeCursor {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn cold_point_read_pins_natively_when_only_one_row_copy_fits() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let options = DatabaseOptions::default();
+        let store = Store::create_new(&path, &options)?;
+        let write = store.begin_write()?;
+        let payload = [7; 96];
+        write.put(PhysicalTable::Rows, b"row", &payload)?;
+        write.commit()?;
+        store.close()?;
+
+        let store = Store::open(&path, &options)?;
+        let read = store.begin_read()?;
+        let cap = payload.len() + 3 + 4; // logical and tagged native keys
+        let pin = read.read_pinned(PhysicalTable::Rows, b"row", cap)?.unwrap();
+        assert!(matches!(pin, PinnedBytes::Native(_)));
+        assert_eq!(pin.as_slice(), &payload);
+        drop(pin);
+        drop(read);
+        store.close()
+    }
 
     #[test]
     fn native_edit_limits_include_the_table_prefix_and_allow_exact_fits() -> Result<()> {
