@@ -1561,14 +1561,11 @@ fn supported_aggregates_in_group_by_are_grouping_errors() -> mqlite::Result<()> 
         assert_eq!(error.sqlstate(), Some("0A000"), "{sql}");
     }
 
-    let mut rows = c.query(
+    let values = all(
+        &mut c,
         "SELECT n, COUNT(*), MAX(id) FROM t GROUP BY n ORDER BY n",
         &[],
     )?;
-    let mut values = Vec::new();
-    while let Some(row) = rows.next_row()? {
-        values.push(row.to_owned().values().to_vec());
-    }
     assert_eq!(
         values,
         vec![
@@ -1598,14 +1595,10 @@ fn nul_bytes_in_delimited_identifiers_are_syntax_errors() -> mqlite::Result<()> 
         assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql:?}");
         assert_eq!(error.sqlstate(), Some("42601"), "{sql:?}");
     }
-    let error = c
-        .prepare("CREATE TABLE 'a\0b'(id INTEGER PRIMARY KEY)")
-        .err()
-        .unwrap();
-    assert_eq!(error.sqlstate(), Some("42601"));
     let error = c.execute("CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CONSTRAINT 'a\0b' CHECK(id > 0))", &[]).unwrap_err();
     assert_eq!(error.sqlstate(), Some("42601"));
     for sql in [
+        "CREATE TABLE 'a\0b'(id INTEGER PRIMARY KEY)",
         "SELECT 1 AS 'a\0b'",
         "SELECT base.'a\0b' FROM base",
         "SELECT id FROM 'a\0b'",
@@ -1615,14 +1608,20 @@ fn nul_bytes_in_delimited_identifiers_are_syntax_errors() -> mqlite::Result<()> 
         "UPDATE base SET 'a\0b' = 1",
         "DELETE FROM 'a\0b'",
         "CREATE INDEX ix ON base(base.'a\0b')",
-        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(COALESCE(base.'a\0b', 1) > 0))",
         "CREATE INDEX 'a\0b' ON base(v)",
         "CREATE INDEX ix ON 'a\0b'(v)",
         "DROP TABLE IF EXISTS 'a\0b'",
         "EXPLAIN CREATE TABLE 'a\0b'(id INTEGER PRIMARY KEY)",
-        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' > 0))",
         "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, UNIQUE(id) INCLUDE ('a\0b'))",
         "INSERT INTO base VALUES (1, 1) ON CONFLICT ON CONSTRAINT 'a\0b' DO NOTHING",
+        "SELECT 'a\0b'.* FROM base",
+        "INSERT INTO base AS 'a\0b' VALUES (1, 1)",
+        "INSERT INTO base VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET 'a\0b' = 1",
+        "INSERT INTO base VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = base.'a\0b'",
+        "SELECT id FROM base UNION SELECT base.'a\0b' FROM base",
+        "SELECT id FROM base AS b JOIN base AS c ON b.id = c.'a\0b'",
+        "SELECT id FROM base AS b('a\0b')",
+        "SELECT id FROM base ORDER BY base.'a\0b'",
     ] {
         assert_eq!(
             c.prepare(sql)
@@ -1635,6 +1634,8 @@ fn nul_bytes_in_delimited_identifiers_are_syntax_errors() -> mqlite::Result<()> 
     }
     // Check key lists and expressions even when IF NOT EXISTS skips DDL.
     for sql in [
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' > 0))",
+        "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(COALESCE(base.'a\0b', 1) > 0))",
         "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(CASE WHEN id > 0 THEN base.'a\0b' ELSE 1 END > 0))",
         "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' IS UNKNOWN))",
         "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' IS NOT UNKNOWN))",
@@ -1662,25 +1663,6 @@ fn nul_bytes_in_delimited_identifiers_are_syntax_errors() -> mqlite::Result<()> 
             "{sql:?}"
         );
     }
-    for sql in [
-        "SELECT 'a\0b'.* FROM base",
-        "INSERT INTO base AS 'a\0b' VALUES (1, 1)",
-        "INSERT INTO base VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET 'a\0b' = 1",
-        "INSERT INTO base VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = base.'a\0b'",
-        "SELECT id FROM base UNION SELECT base.'a\0b' FROM base",
-        "SELECT id FROM base AS b JOIN base AS c ON b.id = c.'a\0b'",
-        "SELECT id FROM base AS b('a\0b')",
-        "SELECT id FROM base ORDER BY base.'a\0b'",
-    ] {
-        assert_eq!(
-            c.prepare(sql)
-                .err()
-                .unwrap_or_else(|| panic!("accepted {sql:?}"))
-                .sqlstate(),
-            Some("42601"),
-            "{sql:?}"
-        );
-    }
     let derived_control = "SELECT id FROM (SELECT id FROM base) AS d('ab')";
     c.prepare(derived_control)?;
     let derived = "SELECT id FROM (SELECT id FROM base) AS d('a\0b')";
@@ -1692,13 +1674,6 @@ fn nul_bytes_in_delimited_identifiers_are_syntax_errors() -> mqlite::Result<()> 
     assert!(
         error.to_string().contains("NUL byte in quoted identifier"),
         "{derived:?}: {error}"
-    );
-    let sql = "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(base.'a\0b' > 0))";
-    assert_eq!(c.execute(sql, &[]).unwrap_err().sqlstate(), Some("42601"));
-    let nested = "CREATE TABLE IF NOT EXISTS base(id INTEGER PRIMARY KEY, CHECK(COALESCE(base.'a\0b', 1) > 0))";
-    assert_eq!(
-        c.execute(nested, &[]).unwrap_err().sqlstate(),
-        Some("42601")
     );
     // Failed DDL leaves no catalog object behind.
     assert_eq!(c.table_names()?, vec!["base".to_owned()]);
@@ -1754,6 +1729,7 @@ fn nul_bytes_in_non_name_identifier_positions_are_syntax_errors() -> mqlite::Res
         "CREATE TABLE c4(id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY ('a\u{0}b') REFERENCES p(id))",
         "CREATE TABLE c5(id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY (x) REFERENCES p('a\u{0}b'))",
         "CREATE TABLE c6(id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY (x) REFERENCES p(id), CONSTRAINT 'a\u{0}b' CHECK(id > 0))",
+        "INSERT INTO t VALUES (1, 1) ON CONFLICT ('a\u{0}b') DO NOTHING",
     ] {
         let prepared_error = c.prepare(sql).err().unwrap();
         assert_eq!(prepared_error.sqlstate(), Some("42601"), "{sql:?}");
@@ -1761,21 +1737,6 @@ fn nul_bytes_in_non_name_identifier_positions_are_syntax_errors() -> mqlite::Res
         assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql:?}");
         assert_eq!(error.sqlstate(), Some("42601"), "{sql:?}");
     }
-    assert_eq!(
-        c.prepare("INSERT INTO t VALUES (1, 1) ON CONFLICT ('a\u{0}b') DO NOTHING")
-            .err()
-            .unwrap()
-            .sqlstate(),
-        Some("42601")
-    );
-    let error = c
-        .execute(
-            "INSERT INTO t VALUES (1, 1) ON CONFLICT ('a\u{0}b') DO NOTHING",
-            &[],
-        )
-        .unwrap_err();
-    assert_eq!(error.kind(), mqlite::ErrorKind::Syntax);
-    assert_eq!(error.sqlstate(), Some("42601"));
     let sql = "SELECT t.'a\u{0}b' FROM t";
     let error = c.query_optional(sql, &[]).unwrap_err();
     assert_eq!(error.kind(), mqlite::ErrorKind::Syntax, "{sql:?}");
