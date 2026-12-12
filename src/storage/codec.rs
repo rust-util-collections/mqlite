@@ -31,18 +31,19 @@ impl KeySink for KeyBytes {
     }
 }
 
+fn last_non_max_byte(prefix: &[u8]) -> Option<usize> {
+    prefix.iter().rposition(|&byte| byte != 0xff)
+}
+
 pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<KeyBytes> {
-    let last = prefix.iter().rposition(|byte| *byte != 0xff)?;
+    let last = last_non_max_byte(prefix)?;
     let mut upper = KeyBytes::from_slice(&prefix[..=last]);
     upper[last] += 1;
     Some(upper)
 }
 
 pub(crate) fn prefix_successor_len(prefix: &[u8]) -> usize {
-    prefix
-        .iter()
-        .rposition(|&byte| byte != 0xff)
-        .map_or(0, |last| last + 1)
+    last_non_max_byte(prefix).map_or(0, |last| last + 1)
 }
 
 #[cfg(test)]
@@ -130,6 +131,16 @@ fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
     Ok(value)
 }
 
+fn take_text_key<'a>(data: &mut &'a [u8]) -> Result<&'a str> {
+    let pos = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
+    if *data.get(pos + 1).ok_or_else(corrupt)? != 0 {
+        return Err(corrupt());
+    }
+    let text = std::str::from_utf8(&data[..pos]).map_err(|_| corrupt())?;
+    *data = &data[pos + 2..];
+    Ok(text)
+}
+
 fn read_bool(data: &mut &[u8]) -> Result<bool> {
     match take(data, 1)?[0] {
         0 => Ok(false),
@@ -148,15 +159,7 @@ pub(crate) fn read_non_null_key(data: &mut &[u8], ty: SqlType) -> Result<Value> 
         BigInt => Value::BigInt(
             (u64::from_be_bytes(take(data, 8)?.try_into().unwrap()) ^ (1 << 63)) as i64,
         ),
-        Text => {
-            let pos = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
-            if *data.get(pos + 1).ok_or_else(corrupt)? != 0 {
-                return Err(corrupt());
-            }
-            let text = std::str::from_utf8(&data[..pos]).map_err(|_| corrupt())?;
-            *data = &data[pos + 2..];
-            Value::Text(text.to_owned())
-        }
+        Text => Value::Text(take_text_key(data)?.to_owned()),
         Bytea => {
             let first_zero = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
             match *data.get(first_zero + 1).ok_or_else(corrupt)? {
@@ -219,13 +222,7 @@ pub(crate) fn validate_col_key_slice<'a>(
             let _ = take(data, 8)?;
         }
         SqlType::Text => {
-            let pos = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
-            if *data.get(pos + 1).ok_or_else(corrupt)? != 0
-                || std::str::from_utf8(&data[..pos]).is_err()
-            {
-                return Err(corrupt());
-            }
-            *data = &data[pos + 2..];
+            let _ = take_text_key(data)?;
         }
         SqlType::Bytea => loop {
             let pos = data.iter().position(|&b| b == 0).ok_or_else(corrupt)?;
@@ -425,6 +422,16 @@ impl RowLayout {
         let end = u32::from_le_bytes(bytes[dir_off..dir_off + 4].try_into().unwrap()) as usize;
         (self.payload_base + start, self.payload_base + end)
     }
+    #[inline]
+    fn slot_owned_size(&self, bytes: &[u8], slot: &ColSlot) -> usize {
+        let payload = if self.is_null_trusted(bytes, slot) || slot.ty.is_fixed() {
+            0
+        } else {
+            let (s, e) = self.var_bounds_trusted(bytes, slot.offset_or_var as usize);
+            e - s
+        };
+        size_of::<Value>().saturating_add(payload)
+    }
 }
 
 pub(crate) fn encode_row_with_layout(
@@ -443,13 +450,13 @@ pub(crate) fn encode_row_with_layout(
                     return Err(corrupt());
                 }
             }
-            (SqlType::Text, Value::Text(s)) => {
-                var_bytes = var_bytes.checked_add(s.len()).ok_or_else(|| {
-                    Error::new(ErrorKind::ResourceLimit, "encoded row size overflow")
-                })?;
-            }
-            (SqlType::Bytea, Value::Bytea(b)) => {
-                var_bytes = var_bytes.checked_add(b.len()).ok_or_else(|| {
+            (SqlType::Text, Value::Text(_)) | (SqlType::Bytea, Value::Bytea(_)) => {
+                let len = match value {
+                    Value::Text(s) => s.len(),
+                    Value::Bytea(b) => b.len(),
+                    _ => unreachable!(),
+                };
+                var_bytes = var_bytes.checked_add(len).ok_or_else(|| {
                     Error::new(ErrorKind::ResourceLimit, "encoded row size overflow")
                 })?;
             }
@@ -499,15 +506,14 @@ pub(crate) fn encode_row_with_layout(
                 let off = slot.offset_or_var as usize;
                 out[off..off + 8].copy_from_slice(&v.to_le_bytes());
             }
-            Value::Text(s) => {
-                out.extend_from_slice(s.as_bytes());
-                cur_var_end += s.len() as u32;
-                let dir_off = layout.var_dir_offset + (slot.offset_or_var as usize) * 4;
-                out[dir_off..dir_off + 4].copy_from_slice(&cur_var_end.to_le_bytes());
-            }
-            Value::Bytea(b) => {
-                out.extend_from_slice(b);
-                cur_var_end += b.len() as u32;
+            Value::Text(_) | Value::Bytea(_) => {
+                let raw = match value {
+                    Value::Text(s) => s.as_bytes(),
+                    Value::Bytea(b) => b.as_slice(),
+                    _ => unreachable!(),
+                };
+                out.extend_from_slice(raw);
+                cur_var_end += raw.len() as u32;
                 let dir_off = layout.var_dir_offset + (slot.offset_or_var as usize) * 4;
                 out[dir_off..dir_off + 4].copy_from_slice(&cur_var_end.to_le_bytes());
             }
@@ -757,19 +763,13 @@ pub(crate) fn masked_owned_size(
 ) -> Result<usize> {
     let mut total = 0usize;
     for (col, slot) in layout.slots.iter().enumerate() {
-        let payload = if !mask.contains(col) || layout.is_null_trusted(bytes, slot) {
-            0
+        let size = if mask.contains(col) {
+            layout.slot_owned_size(bytes, slot)
         } else {
-            match slot.ty {
-                SqlType::Text | SqlType::Bytea => {
-                    let (s, e) = layout.var_bounds_trusted(bytes, slot.offset_or_var as usize);
-                    e - s
-                }
-                SqlType::Boolean | SqlType::Integer | SqlType::BigInt => 0,
-            }
+            size_of::<Value>()
         };
         total = total
-            .checked_add(size_of::<Value>().saturating_add(payload))
+            .checked_add(size)
             .ok_or_else(Error::row_size_overflow)?;
     }
     Ok(total)
@@ -785,19 +785,8 @@ pub(crate) fn projected_owned_size(
     let mut total = 0usize;
     for &(source, _) in projection {
         let slot = layout.slots.get(source).ok_or_else(corrupt)?;
-        let payload = if layout.is_null_trusted(bytes, slot) {
-            0
-        } else {
-            match slot.ty {
-                SqlType::Text | SqlType::Bytea => {
-                    let (s, e) = layout.var_bounds_trusted(bytes, slot.offset_or_var as usize);
-                    e - s
-                }
-                SqlType::Boolean | SqlType::Integer | SqlType::BigInt => 0,
-            }
-        };
         total = total
-            .checked_add(size_of::<Value>().saturating_add(payload))
+            .checked_add(layout.slot_owned_size(bytes, slot))
             .ok_or_else(Error::row_size_overflow)?;
     }
     Ok(total)
