@@ -49,6 +49,50 @@ fn missing_row() -> Error {
     Error::new(ErrorKind::Corrupt, "index entry refers to a missing row")
 }
 
+fn record_seen_column<'a>(
+    seen: &mut smallvec::SmallVec<[(usize, &'a [u8]); 8]>,
+    column: usize,
+    consumed: &'a [u8],
+) -> Result<()> {
+    if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column) {
+        if *prev != consumed {
+            return Err(Error::new(
+                ErrorKind::Corrupt,
+                "index key repeats a column with different values",
+            ));
+        }
+    } else {
+        seen.push((column, consumed));
+    }
+    Ok(())
+}
+
+fn index_primary_payload<'a>(index: &Index, value: &'a [u8]) -> Result<Option<&'a [u8]>> {
+    if index.unique && !value.is_empty() {
+        Ok(Some(value))
+    } else if !index.unique && !value.is_empty() {
+        Err(Error::new(ErrorKind::Corrupt, "index payload is not empty"))
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_unique_null_split(primary: Option<&[u8]>, has_null: bool) -> Result<()> {
+    if primary.is_none() && !has_null {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "non-null unique index entry missing primary payload",
+        ));
+    }
+    if primary.is_some() && has_null {
+        return Err(Error::new(
+            ErrorKind::Corrupt,
+            "null unique index entry has unexpected primary payload",
+        ));
+    }
+    Ok(())
+}
+
 fn decode_components<'a>(
     bytes: &mut &'a [u8],
     table: &Table,
@@ -61,40 +105,18 @@ fn decode_components<'a>(
     for &column in columns {
         let start = *bytes;
         let nullable = table.columns[column].nullable;
-        let is_null = if mask.contains(column) {
+        let (consumed, is_null) = if mask.contains(column) {
             let value = read_col_key(bytes, table.types[column], nullable)?;
             let consumed = &start[..start.len() - bytes.len()];
             let is_null = value == Value::Null;
-            if !is_null {
-                if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column) {
-                    if *prev != consumed {
-                        return Err(Error::new(
-                            ErrorKind::Corrupt,
-                            "index key repeats a column with different values",
-                        ));
-                    }
-                } else {
-                    seen.push((column, consumed));
-                }
-            }
             row[column] = value;
-            is_null
+            (consumed, is_null)
         } else {
-            let (consumed, is_null) = validate_col_key_slice(bytes, table.types[column], nullable)?;
-            if !is_null {
-                if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column) {
-                    if *prev != consumed {
-                        return Err(Error::new(
-                            ErrorKind::Corrupt,
-                            "index key repeats a column with different values",
-                        ));
-                    }
-                } else {
-                    seen.push((column, consumed));
-                }
-            }
-            is_null
+            validate_col_key_slice(bytes, table.types[column], nullable)?
         };
+        if !is_null {
+            record_seen_column(seen, column, consumed)?;
+        }
         has_null |= is_null;
     }
     Ok(has_null)
@@ -108,14 +130,7 @@ pub(super) fn validate_and_extract_pk<'a>(
     key: &'a [u8],
     value: &'a [u8],
 ) -> Result<&'a [u8]> {
-    let primary = if index.unique && !value.is_empty() {
-        Some(value)
-    } else {
-        if !index.unique && !value.is_empty() {
-            return Err(Error::new(ErrorKind::Corrupt, "index payload is not empty"));
-        }
-        None
-    };
+    let primary = index_primary_payload(index, value)?;
     validate_and_extract_pk_parts(table, index, key, primary, index.unique)
 }
 
@@ -139,16 +154,7 @@ fn validate_and_extract_pk_parts<'a>(
         )?;
         idx_has_null |= is_null;
         if !is_null {
-            if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column) {
-                if *prev != consumed {
-                    return Err(Error::new(
-                        ErrorKind::Corrupt,
-                        "index key repeats a column with different values",
-                    ));
-                }
-            } else {
-                seen.push((column, consumed));
-            }
+            record_seen_column(&mut seen, column, consumed)?;
         }
     }
     if primary.is_some() && !suffix.is_empty() {
@@ -158,18 +164,7 @@ fn validate_and_extract_pk_parts<'a>(
         ));
     }
     if enforce_unique_null_split {
-        if primary.is_none() && !idx_has_null {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "non-null unique index entry missing primary payload",
-            ));
-        }
-        if primary.is_some() && idx_has_null {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "null unique index entry has unexpected primary payload",
-            ));
-        }
+        validate_unique_null_split(primary, idx_has_null)?;
     }
     let pk = primary.unwrap_or(suffix);
     let mut input = pk;
@@ -181,15 +176,7 @@ fn validate_and_extract_pk_parts<'a>(
                 "malformed primary key in index entry",
             ));
         }
-        if let Some((_, prev)) = seen.iter().find(|&&(c, _)| c == column)
-            && *prev != consumed
-        {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "index key repeats a column with different values",
-            ));
-        }
-        seen.push((column, consumed));
+        record_seen_column(&mut seen, column, consumed)?;
     }
     if !input.is_empty() {
         return Err(Error::new(
@@ -222,28 +209,10 @@ fn decode_index_entry_masked<'a>(
     mask: &ColumnMask,
     row: &mut Vec<Value>,
 ) -> Result<&'a [u8]> {
-    let primary = if index.unique && !value.is_empty() {
-        Some(value)
-    } else {
-        if !index.unique && !value.is_empty() {
-            return Err(Error::new(ErrorKind::Corrupt, "index payload is not empty"));
-        }
-        None
-    };
+    let primary = index_primary_payload(index, value)?;
     let (pk, has_null) = decode_index_masked(table, index, key, primary, mask, row)?;
     if index.unique {
-        if primary.is_none() && !has_null {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "non-null unique index entry missing primary payload",
-            ));
-        }
-        if primary.is_some() && has_null {
-            return Err(Error::new(
-                ErrorKind::Corrupt,
-                "null unique index entry has unexpected primary payload",
-            ));
-        }
+        validate_unique_null_split(primary, has_null)?;
     }
     Ok(pk)
 }
@@ -433,6 +402,63 @@ struct BatchFetch<'a> {
 }
 
 impl BatchedIndex {
+    fn new(range: RangeCursor, max_row_len: usize) -> Self {
+        Self {
+            range,
+            pending: VecDeque::new(),
+            deferred_error: None,
+            batch_size: 4,
+            max_row_len,
+            exhausted: false,
+        }
+    }
+
+    fn next_bytes(
+        &mut self,
+        ctx: &SourceContext<'_>,
+        request: (&Index, Option<&Select>, Option<usize>),
+        budget: &mut DecodeBudget<'_>,
+        stats: &mut StatementStats,
+        scratch: &mut Vec<Value>,
+    ) -> Result<Option<StorageBytes>> {
+        let (index, filter, remaining) = request;
+        if self.pending.is_empty() {
+            if let Some(err) = self.deferred_error.take() {
+                return Err(err);
+            }
+            if self.exhausted {
+                return Ok(None);
+            }
+            let budget_cap = batch_key_limit(budget.limit(), self.max_row_len);
+            let cap = match remaining {
+                Some(0) => return Ok(None),
+                Some(r) => r.min(budget_cap),
+                None => {
+                    let cur = self.batch_size.min(budget_cap);
+                    self.batch_size = (self.batch_size * 2).min(MAX_BATCH_KEYS);
+                    cur
+                }
+            };
+            self.refill(
+                ctx,
+                &BatchFetch { index, cap, filter },
+                budget,
+                stats,
+                scratch,
+            )?;
+            if self.pending.is_empty() {
+                if let Some(err) = self.deferred_error.take() {
+                    return Err(err);
+                }
+                return Ok(None);
+            }
+        }
+        let Some(bytes) = self.pending.pop_front().unwrap() else {
+            return Err(missing_row());
+        };
+        Ok(Some(bytes))
+    }
+
     /// Read up to `fetch.cap` index entries, optionally filtering them with the
     /// index-side residual, and append the matching base-row keys to `pending`.
     fn refill(
@@ -587,14 +613,7 @@ impl SourceScan {
                     && matches!(access.path, AccessPath::IndexRange(_))
                     && let Some(max_row_len) = table.layout.max_fixed_row_len()
                 {
-                    State::BatchedIndex(Box::new(BatchedIndex {
-                        range: cursor,
-                        pending: VecDeque::new(),
-                        deferred_error: None,
-                        batch_size: 4,
-                        max_row_len,
-                        exhausted: false,
-                    }))
+                    State::BatchedIndex(Box::new(BatchedIndex::new(cursor, max_row_len)))
                 } else {
                     State::Range(Box::new(cursor))
                 }
@@ -639,49 +658,25 @@ impl SourceScan {
             let AccessPath::IndexRange(index) = &ctx.access.path else {
                 unreachable!()
             };
-            let budget_cap = batch_key_limit(scan_budget, batched.max_row_len);
             loop {
                 // Release any previously decoded row before refilling or
                 // decoding the next pending base row so dead payloads do not
                 // coexist with storage bytes or index-filter scratch.
                 row.clear();
-                if batched.pending.is_empty() {
-                    if let Some(err) = batched.deferred_error.take() {
-                        return Err(err);
-                    }
-                    if batched.exhausted {
-                        return Ok(false);
-                    }
-                    let cap = match remaining {
-                        Some(0) => return Ok(false),
-                        Some(r) => r.min(budget_cap),
-                        None => {
-                            let cur = batched.batch_size.min(budget_cap);
-                            batched.batch_size = (batched.batch_size * 2).min(MAX_BATCH_KEYS);
-                            cur
-                        }
-                    };
-                    let mut refill_budget = DecodeBudget::fixed(scan_budget);
-                    batched.refill(
-                        ctx,
-                        &BatchFetch {
-                            index,
-                            cap,
-                            filter: ctx.access.index_residual.then_some(select),
-                        },
-                        &mut refill_budget,
-                        stats,
-                        row,
-                    )?;
-                    if batched.pending.is_empty() {
-                        if let Some(err) = batched.deferred_error.take() {
-                            return Err(err);
-                        }
-                        return Ok(false);
-                    }
-                }
-                let Some(bytes) = batched.pending.pop_front().unwrap() else {
-                    return Err(missing_row());
+                let mut refill_budget = DecodeBudget::fixed(scan_budget);
+                let Some(bytes) = batched.next_bytes(
+                    ctx,
+                    (
+                        index,
+                        ctx.access.index_residual.then_some(select),
+                        remaining,
+                    ),
+                    &mut refill_budget,
+                    stats,
+                    row,
+                )?
+                else {
+                    return Ok(false);
                 };
                 super::budget(bytes.as_slice().len().saturating_add(retained), limit)?;
                 let trusted = bytes.is_validated_for(table.id);
@@ -820,36 +815,10 @@ impl SourceScan {
                         "batched index state without index path",
                     ));
                 };
-                if batched.pending.is_empty() {
-                    if let Some(err) = batched.deferred_error.take() {
-                        return Err(err);
-                    }
-                    if batched.exhausted {
-                        return Ok(false);
-                    }
-                    let budget_cap = batch_key_limit(budget.limit(), batched.max_row_len);
-                    let cap = batched.batch_size.min(budget_cap);
-                    batched.batch_size = (batched.batch_size * 2).min(MAX_BATCH_KEYS);
-                    batched.refill(
-                        ctx,
-                        &BatchFetch {
-                            index,
-                            cap,
-                            filter: None,
-                        },
-                        budget,
-                        stats,
-                        row,
-                    )?;
-                    if batched.pending.is_empty() {
-                        if let Some(err) = batched.deferred_error.take() {
-                            return Err(err);
-                        }
-                        return Ok(false);
-                    }
-                }
-                let Some(bytes) = batched.pending.pop_front().unwrap() else {
-                    return Err(missing_row());
+                let Some(bytes) =
+                    batched.next_bytes(ctx, (index, None, None), budget, stats, row)?
+                else {
+                    return Ok(false);
                 };
                 let trusted = bytes.is_validated_for(table.id);
                 decode_checked_row(bytes.as_slice(), table, mask, trusted, 0, budget, row)?;
@@ -1104,61 +1073,29 @@ pub(super) fn visit_range(
                 && txn.is_read_only()
                 && let Some(max_row_len) = table.layout.max_fixed_row_len()
             {
-                let mut batched = BatchedIndex {
-                    range: RangeCursor::new(
+                let mut batched = BatchedIndex::new(
+                    RangeCursor::new(
                         txn.native()?,
                         PhysicalTable::Indexes,
                         lower,
                         upper,
                         access.reverse,
                     )?,
-                    pending: VecDeque::new(),
-                    deferred_error: None,
-                    batch_size: 4,
                     max_row_len,
-                    exhausted: false,
-                };
+                );
                 let mut remaining = qualifying_limit;
-                let budget_cap = batch_key_limit(scan_budget, max_row_len);
                 loop {
                     row.clear();
-                    if batched.pending.is_empty() {
-                        if let Some(err) = batched.deferred_error.take() {
-                            return Err(err);
-                        }
-                        if batched.exhausted {
-                            return Ok(());
-                        }
-                        let cap = match remaining {
-                            Some(0) => return Ok(()),
-                            Some(r) => r.min(budget_cap),
-                            None => {
-                                let cur = batched.batch_size.min(budget_cap);
-                                batched.batch_size = (batched.batch_size * 2).min(MAX_BATCH_KEYS);
-                                cur
-                            }
-                        };
-                        let mut refill_budget = DecodeBudget::fixed(scan_budget);
-                        batched.refill(
-                            ctx,
-                            &BatchFetch {
-                                index,
-                                cap,
-                                filter: access.index_residual.then_some(select),
-                            },
-                            &mut refill_budget,
-                            stats,
-                            &mut row,
-                        )?;
-                        if batched.pending.is_empty() {
-                            if let Some(err) = batched.deferred_error.take() {
-                                return Err(err);
-                            }
-                            return Ok(());
-                        }
-                    }
-                    let Some(bytes) = batched.pending.pop_front().unwrap() else {
-                        return Err(missing_row());
+                    let mut refill_budget = DecodeBudget::fixed(scan_budget);
+                    let Some(bytes) = batched.next_bytes(
+                        ctx,
+                        (index, access.index_residual.then_some(select), remaining),
+                        &mut refill_budget,
+                        stats,
+                        &mut row,
+                    )?
+                    else {
+                        return Ok(());
                     };
                     super::budget(bytes.as_slice().len().saturating_add(retained), limit)?;
                     let trusted = bytes.is_validated_for(table.id);
