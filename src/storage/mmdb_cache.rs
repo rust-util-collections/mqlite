@@ -15,8 +15,13 @@ use super::PhysicalTable;
 const MIN_SHARDS: usize = 16;
 const MAX_SHARDS: usize = 256;
 const INDEX_EPOCH_STRIPES: usize = 256;
+const POINT_SLOT_OVERHEAD: usize = 96;
 const MAX_RANGE_ITEMS: usize = 64;
 pub(super) const MAX_RANGE_BYTES: usize = 16 * 1024;
+
+const fn read_cache_meta_bytes(seen_len: usize, seen_ranges_len: usize) -> usize {
+    (seen_len + seen_ranges_len + INDEX_EPOCH_STRIPES) * size_of::<AtomicU64>()
+}
 
 /// Seeded non-cryptographic 64-bit hasher for internal engine hash tables.
 #[derive(Debug, Clone, Copy)]
@@ -172,18 +177,23 @@ impl<K: Hash + Eq, V> Shard<K, V> {
                 continue;
             }
             let victim = self.hand;
-            let removed = self.slots.swap_remove(victim);
+            let removed = self.unlink_slot(victim);
             self.index.remove(&removed.key);
-            self.bytes -= removed.charge;
-            if victim < self.slots.len() {
-                let moved = &self.slots[victim].key;
-                *self.index.get_mut(moved).expect("moved cache slot indexed") = victim;
-            }
-            if self.hand >= self.slots.len() {
-                self.hand = 0;
-            }
             return true;
         }
+    }
+
+    fn unlink_slot(&mut self, idx: usize) -> Slot<K, V> {
+        let removed = self.slots.swap_remove(idx);
+        self.bytes -= removed.charge;
+        if idx < self.slots.len() {
+            let moved = &self.slots[idx].key;
+            *self.index.get_mut(moved).expect("moved cache slot indexed") = idx;
+        }
+        if self.hand >= self.slots.len() {
+            self.hand = 0;
+        }
+        removed
     }
 
     fn remove_key<Q: Hash + Eq + ?Sized>(&mut self, key: &Q)
@@ -191,18 +201,7 @@ impl<K: Hash + Eq, V> Shard<K, V> {
         K: Borrow<Q>,
     {
         if let Some(idx) = self.index.remove(key) {
-            let removed = self.slots.swap_remove(idx);
-            self.bytes -= removed.charge;
-            if idx < self.slots.len() {
-                let moved = &self.slots[idx].key;
-                *self
-                    .index
-                    .get_mut(moved.borrow())
-                    .expect("moved cache slot indexed") = idx;
-            }
-            if self.hand >= self.slots.len() {
-                self.hand = 0;
-            }
+            self.unlink_slot(idx);
         }
     }
 }
@@ -267,16 +266,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     where
         K: Borrow<Q>,
     {
-        let shard = self.shard_by_hash(hash).read().ok()?;
-        if !valid() {
-            return None;
-        }
-        let &idx = shard.index.get(key)?;
-        let slot = &shard.slots[idx];
-        if !slot.referenced.load(Ordering::Relaxed) {
-            slot.referenced.store(true, Ordering::Relaxed);
-        }
-        Some(slot.value.clone())
+        self.with_hashed(key, hash, 0, valid, V::clone).ok()
     }
 
     fn contains_hashed<Q: Hash + Eq + ?Sized>(
@@ -288,20 +278,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
     where
         K: Borrow<Q>,
     {
-        let Ok(shard) = self.shard_by_hash(hash).read() else {
-            return false;
-        };
-        if !valid() {
-            return false;
-        }
-        let Some(&idx) = shard.index.get(key) else {
-            return false;
-        };
-        let slot = &shard.slots[idx];
-        if !slot.referenced.load(Ordering::Relaxed) {
-            slot.referenced.store(true, Ordering::Relaxed);
-        }
-        true
+        self.with_hashed(key, hash, 0, valid, |_| ()).is_ok()
     }
 
     /// Borrow `slot.value` in place under the shard read lock without cloning `V`.
@@ -329,38 +306,6 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
                 slot.referenced.store(true, Ordering::Relaxed);
             }
             return Ok(hit(&slot.value));
-        }
-        let free = self.shard_limit > 0
-            && min_charge <= self.shard_limit / 2
-            && shard.bytes.saturating_add(min_charge) <= self.shard_limit;
-        Err(free)
-    }
-
-    /// Probe `key` under a single read lock, returning `Ok(value)` on hit or
-    /// `Err(has_free_room)` on miss so callers can admit immediately while the
-    /// shard has spare budget and engage 2-hit filtering only under eviction.
-    fn probe_hashed<Q: Hash + Eq + ?Sized>(
-        &self,
-        key: &Q,
-        hash: u64,
-        min_charge: usize,
-        valid: impl FnOnce() -> bool,
-    ) -> Result<V, bool>
-    where
-        K: Borrow<Q>,
-    {
-        let Ok(shard) = self.shard_by_hash(hash).read() else {
-            return Err(false);
-        };
-        if !valid() {
-            return Err(false);
-        }
-        if let Some(&idx) = shard.index.get(key) {
-            let slot = &shard.slots[idx];
-            if !slot.referenced.load(Ordering::Relaxed) {
-                slot.referenced.store(true, Ordering::Relaxed);
-            }
-            return Ok(slot.value.clone());
         }
         let free = self.shard_limit > 0
             && min_charge <= self.shard_limit / 2
@@ -650,8 +595,7 @@ impl ReadCache {
             .max(1)
             .next_power_of_two()
             .clamp(256, 8192);
-        let meta_bytes =
-            (seen_len + seen_ranges_len + INDEX_EPOCH_STRIPES) * size_of::<AtomicU64>();
+        let meta_bytes = read_cache_meta_bytes(seen_len, seen_ranges_len);
         let index_epochs: Vec<AtomicU64> = (0..INDEX_EPOCH_STRIPES)
             .map(|_| AtomicU64::new(0))
             .collect();
@@ -679,10 +623,7 @@ impl ReadCache {
         self.points
             .charged_bytes()
             .saturating_add(self.ranges.charged_bytes())
-            .saturating_add(
-                ((self.seen.len() + self.seen_ranges.len() + INDEX_EPOCH_STRIPES)
-                    * size_of::<AtomicU64>()) as u64,
-            )
+            .saturating_add(read_cache_meta_bytes(self.seen.len(), self.seen_ranges.len()) as u64)
     }
 
     pub(super) fn contains_point(&self, epoch: u64, key: &[u8]) -> bool {
@@ -707,7 +648,7 @@ impl ReadCache {
             return Err(false);
         }
         let hash = self.points.hash_key(key);
-        let min_charge = key.len().saturating_add(96);
+        let min_charge = key.len().saturating_add(POINT_SLOT_OVERHEAD);
         match self
             .points
             .with_hashed(key, hash, min_charge, || self.current(epoch), hit)
@@ -726,25 +667,9 @@ impl ReadCache {
     }
 
     pub(super) fn probe_point(&self, epoch: u64, key: &[u8]) -> (Option<CachedValue>, bool) {
-        if !self.current(epoch) {
-            return (None, false);
-        }
-        let hash = self.points.hash_key(key);
-        let min_charge = key.len().saturating_add(96);
-        match self
-            .points
-            .probe_hashed(key, hash, min_charge, || self.current(epoch))
-        {
+        match self.with_point_non_reentrant(epoch, key, CachedValue::clone) {
             Ok(value) => (Some(value), false),
-            Err(true) => (None, self.current(epoch)),
-            Err(false) => {
-                if !self.current(epoch) {
-                    return (None, false);
-                }
-                let bucket = &self.seen[(hash as usize) & self.seen_mask];
-                let repeated = seen_observe(bucket, hint_tag(hash));
-                (None, repeated && self.current(epoch))
-            }
+            Err(admit) => (None, admit),
         }
     }
 
@@ -767,7 +692,10 @@ impl ReadCache {
         data: &[u8],
         validated_table: u64,
     ) -> Option<CachedValue> {
-        let charge = key.len().saturating_add(data.len()).saturating_add(96);
+        let charge = key
+            .len()
+            .saturating_add(data.len())
+            .saturating_add(POINT_SLOT_OVERHEAD);
         if !self.current(epoch) || charge > self.points.shard_limit / 2 {
             return None;
         }
@@ -839,10 +767,13 @@ impl ReadCache {
             return false;
         }
         let hash = self.ranges.hash_key(&key.storage);
-        match self
-            .ranges
-            .probe_hashed(&key.storage, hash, 256, || self.current(key.reader_epoch))
-        {
+        match self.ranges.with_hashed(
+            &key.storage,
+            hash,
+            256,
+            || self.current(key.reader_epoch),
+            |_| (),
+        ) {
             Ok(_) => false,
             Err(true) => self.current(key.reader_epoch),
             Err(false) => {
