@@ -121,6 +121,26 @@ impl Error {
         )
     }
 
+    pub(crate) fn corrupt(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Corrupt, message)
+    }
+
+    pub(crate) fn statement_budget_exceeded() -> Self {
+        Self::new(ErrorKind::ResourceLimit, "statement memory budget exceeded")
+    }
+
+    pub(crate) fn check_budget(used: usize, limit: usize) -> Result<()> {
+        if used > limit {
+            Err(Self::statement_budget_exceeded())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn row_size_overflow() -> Self {
+        Self::new(ErrorKind::ResourceLimit, "row memory size overflow")
+    }
+
     /// Preserve both causes when aborting a failed transaction also fails.
     pub(crate) fn after_rollback(self, rollback: Result<()>) -> Self {
         match rollback {

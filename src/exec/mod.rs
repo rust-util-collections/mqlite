@@ -475,9 +475,9 @@ impl Cursor {
                     if let Some((bytes, fields)) = value.as_ref() {
                         let prospective =
                             fields.as_slice().iter().try_fold(0usize, |total, field| {
-                                total.checked_add(field.owned_size()).ok_or_else(|| {
-                                    Error::new(ErrorKind::ResourceLimit, "row memory size overflow")
-                                })
+                                total
+                                    .checked_add(field.owned_size())
+                                    .ok_or_else(Error::row_size_overflow)
                             })?;
                         if let Some(view) = txn {
                             budget(
@@ -592,21 +592,14 @@ pub(super) fn live_key_cost(key: &[u8]) -> usize {
 }
 
 fn budget(size: usize, limit: usize) -> Result<()> {
-    if size > limit {
-        Err(Error::new(
-            ErrorKind::ResourceLimit,
-            "statement memory budget exceeded",
-        ))
-    } else {
-        Ok(())
-    }
+    Error::check_budget(size, limit)
 }
 
 fn row_size(row: &[Value]) -> Result<usize> {
     row.iter().try_fold(0usize, |total, value| {
         total
             .checked_add(value.owned_size())
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))
+            .ok_or_else(Error::row_size_overflow)
     })
 }
 

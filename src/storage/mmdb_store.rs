@@ -29,14 +29,7 @@ const FIRST_UNKNOWN_SPACE: u8 = PhysicalTable::Indexes as u8 + 1;
 /// Bound the encoded row together with the caller's logical key and the native
 /// key built for the pinned lookup while all three coexist.
 fn budget_pinned(key_live: usize, value_len: usize, limit: usize) -> Result<()> {
-    if key_live.saturating_add(value_len) > limit {
-        Err(Error::new(
-            ErrorKind::ResourceLimit,
-            "statement memory budget exceeded",
-        ))
-    } else {
-        Ok(())
-    }
+    Error::check_budget(key_live.saturating_add(value_len), limit)
 }
 
 fn storage_error(error: mmdb::Error) -> Error {

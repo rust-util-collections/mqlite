@@ -32,10 +32,6 @@ pub struct LogicalExportReport {
     pub sha256: String,
 }
 
-fn corrupt(message: &str) -> Error {
-    Error::new(ErrorKind::Corrupt, message)
-}
-
 fn limit(message: &str) -> Error {
     Error::new(ErrorKind::ResourceLimit, message)
 }
@@ -44,7 +40,7 @@ fn meta_number(txn: &TxnView, key: &[u8]) -> Result<u64> {
     txn.with_value(PhysicalTable::Meta, key, |value| {
         let number = value
             .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| corrupt("invalid logical metadata number"))?;
+            .ok_or_else(|| Error::corrupt("invalid logical metadata number"))?;
         Ok(u64::from_be_bytes(number))
     })
 }
@@ -121,11 +117,13 @@ impl<R: Read> Decoder<R> {
         let mut trailer = [0u8; 32];
         read_exact(&mut self.input, &mut trailer)?;
         if self.digest.finalize().as_slice() != trailer {
-            return Err(corrupt("logical export checksum mismatch"));
+            return Err(Error::corrupt("logical export checksum mismatch"));
         }
         let mut extra = [0];
         if self.input.read(&mut extra).map_err(Error::io)? != 0 {
-            return Err(corrupt("trailing data after logical export checksum"));
+            return Err(Error::corrupt(
+                "trailing data after logical export checksum",
+            ));
         }
         Ok(())
     }
@@ -134,7 +132,7 @@ impl<R: Read> Decoder<R> {
 fn read_exact(input: &mut impl Read, output: &mut [u8]) -> Result<()> {
     input.read_exact(output).map_err(|error| {
         if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            corrupt("truncated logical export")
+            Error::corrupt("truncated logical export")
         } else {
             Error::io(error)
         }
@@ -180,7 +178,7 @@ impl Database {
         encoder.bytes(&LOGICAL_FORMAT_VERSION.to_be_bytes())?;
         let next_id = meta_number(&tx, NEXT_OBJECT_ID).map_err(|error| tx.fail(error))?;
         if next_id == 0 {
-            return Err(tx.fail(corrupt("invalid object allocator")));
+            return Err(tx.fail(Error::corrupt("invalid object allocator")));
         }
         encoder.number(next_id)?;
         let version = meta_number(&tx, CATALOG_VERSION).map_err(|error| tx.fail(error))?;
@@ -218,7 +216,7 @@ impl Database {
             return Err(if export_error { error } else { tx.fail(error) });
         }
         if integrity.tables != tables.len() as u64 || integrity.rows != rows {
-            return Err(tx.fail(corrupt("logical export verification count mismatch")));
+            return Err(tx.fail(Error::corrupt("logical export verification count mismatch")));
         }
         encoder.bytes(&[END])?;
         encoder.number(rows)?;
@@ -270,7 +268,7 @@ impl Database {
         let table_count = decoder.number()?;
         let budget = options.statement_memory_limit;
         if next_id == 0 {
-            return Err(corrupt("invalid imported object allocator"));
+            return Err(Error::corrupt("invalid imported object allocator"));
         }
         if table_count > budget as u64 / 64 {
             return Err(limit("import catalog exceeds statement budget"));
@@ -297,15 +295,17 @@ impl Database {
                 .map_err(|error| Error::caused_by(ErrorKind::Corrupt, error))?
                 != bytes
             {
-                return Err(corrupt("noncanonical logical table descriptor"));
+                return Err(Error::corrupt("noncanonical logical table descriptor"));
             }
             if table.id <= last_id {
-                return Err(corrupt(
+                return Err(Error::corrupt(
                     "logical table descriptors are not strictly ordered",
                 ));
             }
             if table.id >= next_id || table.all_indexes().any(|index| index.id >= next_id) {
-                return Err(corrupt("object allocator is behind the imported catalog"));
+                return Err(Error::corrupt(
+                    "object allocator is behind the imported catalog",
+                ));
             }
             last_id = table.id;
             let mut tx = db.begin(Mode::ReadWrite, WriteWait::NoWait, None, None)?;
@@ -323,7 +323,7 @@ impl Database {
             let tx = db.begin(Mode::ReadOnly, WriteWait::NoWait, None, None)?;
             let tables = catalog::verified_tables(&tx)?;
             if tables.len() as u64 != table_count {
-                return Err(corrupt("import catalog count mismatch"));
+                return Err(Error::corrupt("import catalog count mismatch"));
             }
             let by_id = tables
                 .into_iter()
@@ -345,21 +345,21 @@ impl Database {
             match decoder.array::<1>()?[0] {
                 END => break,
                 ROW => {}
-                _ => return Err(corrupt("unknown logical record tag")),
+                _ => return Err(Error::corrupt("unknown logical record tag")),
             }
             let key = decoder.blob(budget)?;
             let value = decoder.blob(budget.saturating_sub(key.len()))?;
             if key <= previous {
-                return Err(corrupt("logical row keys are not strictly ordered"));
+                return Err(Error::corrupt("logical row keys are not strictly ordered"));
             }
             let id = key
                 .get(..8)
                 .and_then(|bytes| bytes.try_into().ok())
                 .map(u64::from_be_bytes)
-                .ok_or_else(|| corrupt("invalid logical row key"))?;
+                .ok_or_else(|| Error::corrupt("invalid logical row key"))?;
             let table = tables
                 .get(&id)
-                .ok_or_else(|| corrupt("logical row references an unknown table"))?;
+                .ok_or_else(|| Error::corrupt("logical row references an unknown table"))?;
             let charge = key
                 .len()
                 .saturating_add(value.len())
@@ -384,7 +384,7 @@ impl Database {
                 .ok_or_else(|| limit("logical row count overflow"))?;
         }
         if decoder.number()? != rows {
-            return Err(corrupt("logical row count does not match trailer"));
+            return Err(Error::corrupt("logical row count does not match trailer"));
         }
         decoder.finish()?;
         if let Some(tx) = active.take() {
@@ -392,7 +392,7 @@ impl Database {
         }
         let report = db.check_integrity()?;
         if report.tables != table_count || report.rows != rows {
-            return Err(corrupt("import verification count mismatch"));
+            return Err(Error::corrupt("import verification count mismatch"));
         }
         db.checkpoint()?;
         db.close()?;

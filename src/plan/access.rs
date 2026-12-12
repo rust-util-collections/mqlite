@@ -51,17 +51,6 @@ pub(crate) enum KeyRange {
     },
 }
 
-fn key_budget(bytes: usize, limit: usize) -> Result<()> {
-    if bytes > limit {
-        Err(Error::new(
-            ErrorKind::ResourceLimit,
-            "statement memory budget exceeded",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
 fn key_source(expr: &Expr, offset: usize) -> bool {
     match expr.kind {
         ExprKind::Column(index) => index < offset,
@@ -402,7 +391,9 @@ impl Access {
         params: Params<'_>,
         limit: usize,
     ) -> Result<Option<KeyBytes>> {
-        self.point_key_with_budget(table, outer, params, |needed| key_budget(needed, limit))
+        self.point_key_with_budget(table, outer, params, |needed| {
+            Error::check_budget(needed, limit)
+        })
     }
 
     pub(crate) fn point_key_with_budget(
@@ -454,7 +445,9 @@ impl Access {
         params: Params<'_>,
         limit: usize,
     ) -> Result<KeyRange> {
-        self.range_with_budget(table, outer, params, |needed| key_budget(needed, limit))
+        self.range_with_budget(table, outer, params, |needed| {
+            Error::check_budget(needed, limit)
+        })
     }
 
     pub(crate) fn range_with_budget(

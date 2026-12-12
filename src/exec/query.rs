@@ -17,7 +17,7 @@ use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 fn clone_params_bounded(params: Params<'_>, cap: usize) -> Result<Vec<Value>> {
     let total = params.iter().try_fold(0usize, |acc, param| {
         acc.checked_add(param.owned_size())
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))
+            .ok_or_else(Error::row_size_overflow)
     })?;
     budget(total, cap)?;
     let mut owned = Vec::new();
@@ -122,12 +122,9 @@ impl QueryStream {
                 let mut output_bytes = 0usize;
                 for expression in &statement.projection {
                     let value = expression.eval(row, params, &[])?;
-                    output_bytes =
-                        output_bytes
-                            .checked_add(value.owned_size())
-                            .ok_or_else(|| {
-                                Error::new(ErrorKind::ResourceLimit, "row memory size overflow")
-                            })?;
+                    output_bytes = output_bytes
+                        .checked_add(value.owned_size())
+                        .ok_or_else(Error::row_size_overflow)?;
                     budget(base_live.saturating_add(output_bytes), cap)?;
                     output.push(value);
                 }
@@ -403,7 +400,7 @@ fn eval_discarded(
         let value = expression.eval(row, params, aggregates)?;
         evaluated = evaluated
             .checked_add(value.owned_size())
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            .ok_or_else(Error::row_size_overflow)?;
         budget(base_live.saturating_add(evaluated), cap)?;
     }
     Ok(())
@@ -509,7 +506,7 @@ pub(super) fn single_point(
             .len()
             .checked_mul(size_of::<Value>())
             .and_then(|slots| row_bytes.checked_add(slots))
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            .ok_or_else(Error::row_size_overflow)?;
         budget(combined, txn.statement_limit())?;
         let mut output = Vec::with_capacity(select.projection.len());
         for expr in &select.projection {
@@ -526,7 +523,7 @@ pub(super) fn single_point(
             let value = expr.eval(&row, params, &[])?;
             output_bytes = output_bytes
                 .checked_add(value.owned_size())
-                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+                .ok_or_else(Error::row_size_overflow)?;
             budget(
                 row_bytes.saturating_add(output_bytes),
                 txn.statement_limit(),
@@ -917,12 +914,7 @@ impl InputRows {
                                     let row_bytes = row_size(&self.scratch)?;
                                     self.scratch.clear();
                                     if row_bytes > allowance {
-                                        if row_bytes > scan_budget {
-                                            return Err(Error::new(
-                                                ErrorKind::ResourceLimit,
-                                                "statement memory budget exceeded",
-                                            ));
-                                        }
+                                        budget(row_bytes, scan_budget)?;
                                         exceeded = true;
                                         break;
                                     }
@@ -946,12 +938,7 @@ impl InputRows {
                                     // itself still fits beside the outer row. Drop the
                                     // table and replay as a nested loop unless the row
                                     // alone exceeds `scan_budget`.
-                                    if row_bytes > scan_budget {
-                                        return Err(Error::new(
-                                            ErrorKind::ResourceLimit,
-                                            "statement memory budget exceeded",
-                                        ));
-                                    }
+                                    budget(row_bytes, scan_budget)?;
                                     exceeded = true;
                                     break;
                                 }
@@ -1284,7 +1271,7 @@ fn top_n(
             let v = term.expr.eval(values, params, &[])?;
             order_bytes = order_bytes
                 .checked_add(v.owned_size())
-                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+                .ok_or_else(Error::row_size_overflow)?;
             order_buf.push(v);
         }
         let mut proj_bytes = 0usize;
@@ -1302,7 +1289,7 @@ fn top_n(
             };
             proj_bytes = proj_bytes
                 .checked_add(elem_size)
-                .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+                .ok_or_else(Error::row_size_overflow)?;
         }
         let payload = proj_bytes.saturating_add(order_bytes);
         let cur_ordinal = ordinal;
@@ -1353,10 +1340,7 @@ fn top_n(
                     .min(keep)
                     .min((cap - live) / slot);
                 if capacity <= heap.len() {
-                    return Err(Error::new(
-                        ErrorKind::ResourceLimit,
-                        "statement memory budget exceeded",
-                    ));
+                    return Err(Error::statement_budget_exceeded());
                 }
                 heap.reserve_exact(capacity - heap.len());
             }

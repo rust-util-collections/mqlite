@@ -121,7 +121,7 @@ fn escaped(out: &mut impl KeySink, bytes: &[u8]) {
 }
 
 fn corrupt() -> Error {
-    Error::new(ErrorKind::Corrupt, "malformed logical row or index key")
+    Error::corrupt("malformed logical row or index key")
 }
 
 fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
@@ -770,7 +770,7 @@ pub(crate) fn masked_owned_size(
         };
         total = total
             .checked_add(size_of::<Value>().saturating_add(payload))
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            .ok_or_else(Error::row_size_overflow)?;
     }
     Ok(total)
 }
@@ -798,7 +798,7 @@ pub(crate) fn projected_owned_size(
         };
         total = total
             .checked_add(size_of::<Value>().saturating_add(payload))
-            .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))?;
+            .ok_or_else(Error::row_size_overflow)?;
     }
     Ok(total)
 }

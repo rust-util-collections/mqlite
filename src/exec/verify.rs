@@ -16,14 +16,10 @@ pub struct IntegrityReport {
     pub unique_entries: u64,
 }
 
-fn corrupt(message: &str) -> Error {
-    Error::new(ErrorKind::Corrupt, message)
-}
-
 fn object_id(key: &[u8]) -> Result<u64> {
     let id = key
         .get(..8)
-        .ok_or_else(|| corrupt("physical key lacks an object ID"))?;
+        .ok_or_else(|| Error::corrupt("physical key lacks an object ID"))?;
     Ok(u64::from_be_bytes(id.try_into().unwrap()))
 }
 
@@ -51,11 +47,11 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
     txn.visit(PhysicalTable::Rows, all, false, |key, value| {
         let table = by_id
             .get(&object_id(key)?)
-            .ok_or_else(|| corrupt("row refers to an unknown table"))?;
+            .ok_or_else(|| Error::corrupt("row refers to an unknown table"))?;
         let row = decode_row_with_layout(value, &table.layout)?;
         validate_constraints(txn, table, &row, &mut stats)?;
         if scan::row_key(table, &row).as_slice() != key {
-            return Err(corrupt(
+            return Err(Error::corrupt(
                 "row key does not agree with its primary key values",
             ));
         }
@@ -66,7 +62,7 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
                     Ok(value == Some(&key[8..]))
                 })?;
                 if !actual {
-                    return Err(corrupt("missing or conflicting unique index entry"));
+                    return Err(Error::corrupt("missing or conflicting unique index entry"));
                 }
             } else {
                 let entry = scan::index_key(table, index, &row, key);
@@ -74,7 +70,7 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
                     Ok(entry == Some(b""))
                 })?;
                 if !present {
-                    return Err(corrupt("missing or malformed secondary index entry"));
+                    return Err(Error::corrupt("missing or malformed secondary index entry"));
                 }
             }
         }
@@ -84,30 +80,34 @@ pub(crate) fn verify(txn: &TxnView) -> Result<IntegrityReport> {
     txn.visit(PhysicalTable::Indexes, all, false, |key, value| {
         let (table, index) = indexes
             .get(&object_id(key)?)
-            .ok_or_else(|| corrupt("index entry refers to an unknown index"))?;
+            .ok_or_else(|| Error::corrupt("index entry refers to an unknown index"))?;
         let (_, primary) = scan::decode_index_entry(table, index, key, value)?;
         let row = scan::get_row(txn, table, &primary, &mut stats)?
-            .ok_or_else(|| corrupt("orphaned index entry"))?;
+            .ok_or_else(|| Error::corrupt("orphaned index entry"))?;
         if index.unique && !value.is_empty() {
             if mutate::has_null(&row, &index.columns)
                 || scan::index_prefix(table, index, &row).as_slice() != key
                 || value != &primary[8..]
             {
-                return Err(corrupt("unique index entry does not agree with its row"));
+                return Err(Error::corrupt(
+                    "unique index entry does not agree with its row",
+                ));
             }
             report.unique_entries += 1;
         } else {
             if (index.unique && !mutate::has_null(&row, &index.columns))
                 || scan::index_key(table, index, &row, &primary).as_slice() != key
             {
-                return Err(corrupt("index key does not agree with its row"));
+                return Err(Error::corrupt("index key does not agree with its row"));
             }
         }
         report.index_entries += 1;
         Ok(true)
     })?;
     if txn.has_unclaimed_space()? {
-        return Err(corrupt("unexpected key outside the known physical spaces"));
+        return Err(Error::corrupt(
+            "unexpected key outside the known physical spaces",
+        ));
     }
     Ok(report)
 }
@@ -120,7 +120,7 @@ fn validate_constraints(
 ) -> Result<()> {
     for value in row {
         if matches!(value, Value::Text(text) if text.contains('\0')) {
-            return Err(corrupt("invalid TEXT value"));
+            return Err(Error::corrupt("invalid TEXT value"));
         }
     }
     mutate::validate_row(table, row).map_err(|error| {

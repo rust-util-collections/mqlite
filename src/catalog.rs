@@ -87,10 +87,6 @@ impl Table {
     }
 }
 
-fn corrupt(message: &str) -> Error {
-    Error::new(ErrorKind::Corrupt, message)
-}
-
 fn encode_name(kind: u8, name: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(1 + name.len());
     key.push(kind);
@@ -109,19 +105,19 @@ fn decode_id(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(
         bytes
             .try_into()
-            .map_err(|_| corrupt("invalid catalog ID"))?,
+            .map_err(|_| Error::corrupt("invalid catalog ID"))?,
     ))
 }
 
 pub(crate) fn decode_table(bytes: &[u8]) -> Result<Table> {
     if bytes.len() > MAX_DESCRIPTOR_BYTES {
-        return Err(corrupt("invalid catalog descriptor size"));
+        return Err(Error::corrupt("invalid catalog descriptor size"));
     }
     // The logical format owns these serialized types; changing their layout requires a migration.
     let (mut table, remainder) = postcard::take_from_bytes::<Table>(bytes)
-        .map_err(|_| corrupt("malformed catalog descriptor"))?;
+        .map_err(|_| Error::corrupt("malformed catalog descriptor"))?;
     if !remainder.is_empty() {
-        return Err(corrupt("trailing bytes in catalog descriptor"));
+        return Err(Error::corrupt("trailing bytes in catalog descriptor"));
     }
     validate_table(&table)?;
     table.refresh_layout();
@@ -145,13 +141,13 @@ fn validate_table(table: &Table) -> Result<()> {
         || !table.primary.unique
         || table.indexes.iter().any(|index| index.primary)
     {
-        return Err(corrupt("invalid table descriptor"));
+        return Err(Error::corrupt("invalid table descriptor"));
     }
     let mut names = HashSet::new();
     if !table.columns.iter().all(|column| {
         !column.name.is_empty() && !column.name.contains('\0') && names.insert(&column.name)
     }) {
-        return Err(corrupt("invalid or duplicate column in catalog"));
+        return Err(Error::corrupt("invalid or duplicate column in catalog"));
     }
     let mut ids = HashSet::new();
     for index in table.all_indexes() {
@@ -166,7 +162,7 @@ fn validate_table(table: &Table) -> Result<()> {
                 .iter()
                 .all(|i| *i < count && columns.insert(*i))
         {
-            return Err(corrupt("invalid index descriptor"));
+            return Err(Error::corrupt("invalid index descriptor"));
         }
     }
     if table
@@ -175,7 +171,7 @@ fn validate_table(table: &Table) -> Result<()> {
         .iter()
         .any(|i| table.columns[*i].nullable)
     {
-        return Err(corrupt("nullable primary key in catalog"));
+        return Err(Error::corrupt("nullable primary key in catalog"));
     }
     crate::plan::validate_catalog_expressions(table)
         .map_err(|error| Error::caused_by(ErrorKind::Corrupt, error))?;
@@ -187,7 +183,7 @@ fn validate_table(table: &Table) -> Result<()> {
                 index.id == fk.child_index && index.columns.starts_with(&fk.child_columns)
             })
         {
-            return Err(corrupt("invalid foreign key descriptor"));
+            return Err(Error::corrupt("invalid foreign key descriptor"));
         }
     }
     Ok(())
@@ -403,7 +399,7 @@ impl<'txn> CatalogView<'txn> {
         }
         self.txn
             .with_value(PhysicalTable::Meta, CATALOG_VERSION, |value| {
-                decode_id(value.ok_or_else(|| corrupt("missing catalog version"))?)
+                decode_id(value.ok_or_else(|| Error::corrupt("missing catalog version"))?)
             })
     }
 
@@ -423,7 +419,7 @@ impl<'txn> CatalogView<'txn> {
         };
         let table = self.by_id(id)?;
         if table.name != name {
-            return Err(corrupt("table name and descriptor do not agree"));
+            return Err(Error::corrupt("table name and descriptor do not agree"));
         }
         if let Some(cache) = self.txn.catalog_cache() {
             cache.insert_verified(table.clone());
@@ -449,10 +445,10 @@ impl<'txn> CatalogView<'txn> {
         let table = self
             .txn
             .with_value(PhysicalTable::Catalog, &id_key(id), |value| {
-                decode_table(value.ok_or_else(|| corrupt("missing table descriptor"))?)
+                decode_table(value.ok_or_else(|| Error::corrupt("missing table descriptor"))?)
             })?;
         if table.id != id {
-            return Err(corrupt("table ID and descriptor do not agree"));
+            return Err(Error::corrupt("table ID and descriptor do not agree"));
         }
         Ok(Arc::new(table))
     }
@@ -475,10 +471,10 @@ impl<'txn> CatalogView<'txn> {
             false,
             |key, value| {
                 if decode_id(value)? == 0 {
-                    return Err(corrupt("invalid table name mapping"));
+                    return Err(Error::corrupt("invalid table name mapping"));
                 }
-                let name =
-                    std::str::from_utf8(&key[1..]).map_err(|_| corrupt("invalid table name"))?;
+                let name = std::str::from_utf8(&key[1..])
+                    .map_err(|_| Error::corrupt("invalid table name"))?;
                 remaining = remaining.checked_sub(name.len()).ok_or_else(over_budget)?;
                 let max_slots = remaining / size_of::<String>();
                 if names.len() >= max_slots {
@@ -533,7 +529,7 @@ impl<'txn> CatalogView<'txn> {
                 }
                 let table = decode_table(value)?;
                 if key != id_key(table.id) {
-                    return Err(corrupt("table ID and descriptor do not agree"));
+                    return Err(Error::corrupt("table ID and descriptor do not agree"));
                 }
                 tables.push(Arc::new(table));
                 Ok(true)
@@ -557,7 +553,7 @@ impl<'txn> CatalogView<'txn> {
 
 pub(crate) fn allocate_id(txn: &mut TxnView) -> Result<u64> {
     let id = txn.with_value(PhysicalTable::Meta, NEXT_OBJECT_ID, |value| {
-        decode_id(value.ok_or_else(|| corrupt("missing object allocator"))?)
+        decode_id(value.ok_or_else(|| Error::corrupt("missing object allocator"))?)
     })?;
     let next = id
         .checked_add(1)
@@ -697,7 +693,7 @@ pub(crate) fn verified_tables(txn: &TxnView) -> Result<Vec<Arc<Table>>> {
     let mut expected = std::collections::HashMap::new();
     for table in &tables {
         if !object_ids.insert(table.id) || !relation_names.insert(table.name.as_str()) {
-            return Err(corrupt("duplicate logical object"));
+            return Err(Error::corrupt("duplicate logical object"));
         }
         by_id.insert(table.id, table.as_ref());
         expected.insert(
@@ -707,7 +703,7 @@ pub(crate) fn verified_tables(txn: &TxnView) -> Result<Vec<Arc<Table>>> {
         expected.insert(id_key(table.id).to_vec(), None);
         for index in table.all_indexes() {
             if !object_ids.insert(index.id) || !relation_names.insert(index.name.as_str()) {
-                return Err(corrupt("duplicate index object"));
+                return Err(Error::corrupt("duplicate index object"));
             }
             let mut id = table.id.to_be_bytes().to_vec();
             id.extend_from_slice(&index.id.to_be_bytes());
@@ -715,16 +711,16 @@ pub(crate) fn verified_tables(txn: &TxnView) -> Result<Vec<Arc<Table>>> {
         }
     }
     let allocator = txn.with_value(PhysicalTable::Meta, NEXT_OBJECT_ID, |value| {
-        decode_id(value.ok_or_else(|| corrupt("missing object allocator"))?)
+        decode_id(value.ok_or_else(|| Error::corrupt("missing object allocator"))?)
     })?;
     if object_ids.iter().any(|id| *id >= allocator) {
-        return Err(corrupt("object allocator is behind the catalog"));
+        return Err(Error::corrupt("object allocator is behind the catalog"));
     }
     for table in &tables {
         for fk in &table.foreign_keys {
             let parent = by_id
                 .get(&fk.parent_table)
-                .ok_or_else(|| corrupt("foreign key parent does not exist"))?;
+                .ok_or_else(|| Error::corrupt("foreign key parent does not exist"))?;
             if fk.parent_table == table.id
                 || fk.parent_columns != parent.primary.columns
                 || fk
@@ -733,7 +729,7 @@ pub(crate) fn verified_tables(txn: &TxnView) -> Result<Vec<Arc<Table>>> {
                     .zip(&fk.parent_columns)
                     .any(|(a, b)| table.types[*a] != parent.types[*b])
             {
-                return Err(corrupt(
+                return Err(Error::corrupt(
                     "foreign key target does not match the parent primary key",
                 ));
             }
@@ -747,13 +743,17 @@ pub(crate) fn verified_tables(txn: &TxnView) -> Result<Vec<Arc<Table>>> {
             match expected.remove(key) {
                 Some(Some(expected)) if value == expected => {}
                 Some(None) => {}
-                _ => return Err(corrupt("catalog key has no matching descriptor or mapping")),
+                _ => {
+                    return Err(Error::corrupt(
+                        "catalog key has no matching descriptor or mapping",
+                    ));
+                }
             }
             Ok(true)
         },
     )?;
     if !expected.is_empty() {
-        return Err(corrupt("catalog is missing a name or ID mapping"));
+        return Err(Error::corrupt("catalog is missing a name or ID mapping"));
     }
     Ok(tables)
 }
