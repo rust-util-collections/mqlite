@@ -37,7 +37,14 @@ ascending adversarial order:
 In standalone `$x-review`, update [`docs/audit.md`](../audit.md) upon finishing
 each category without committing. In `$x-fix` and `$x-overhaul`, repair,
 validate, and commit **one root cause immediately at a time** within each
-category before advancing to the next finding or category.
+category before advancing to the next finding or category. **Strict vertical
+isolation:** keep at most one category `C` active at a time; never launch
+`run_workflow` scripts or parallel subagent matrices across categories (`1..9`
+or `2..9`), and never begin inspecting Security categories `7`–`9` until
+categories `1`–`6` have each completely settled on disk. Prefer direct
+in-session inspection of active category `C` on the current `HEAD` (at most 1–2
+read-only file-slice helpers scoped exclusively to `C` when `all` genuinely
+needs splitting).
 
 ## Audit dispositions
 
