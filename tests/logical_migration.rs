@@ -19,23 +19,20 @@ fn seed(db: &Database) -> mqlite::Result<()> {
     Ok(())
 }
 
-fn migration(
-    source_options: DatabaseOptions,
-    target_options: DatabaseOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn logical_roundtrip_and_corruption_rejection() -> Result<(), Box<dyn std::error::Error>> {
+    let options = DatabaseOptions::default();
     let dir = tempfile::tempdir()?;
     let source_path = dir.path().join("source");
-    let source = Database::create_new(&source_path, source_options.clone())?;
+    let source = Database::create_new(&source_path, options.clone())?;
     seed(&source)?;
-    if source_path.is_dir() {
-        assert_eq!(
-            source
-                .export_logical(&source_path.join("inside"))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidArgument
-        );
-    }
+    assert_eq!(
+        source
+            .export_logical(&source_path.join("inside"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
     let export = dir.path().join("logical.export");
     let first = source.export_logical(&export)?;
     assert_eq!((first.rows, first.tables), (4, 2));
@@ -44,7 +41,7 @@ fn migration(
         ErrorKind::AlreadyExists
     );
     let target_path = dir.path().join("target");
-    let target = Database::import_logical(&export, &target_path, target_options.clone())?;
+    let target = Database::import_logical(&export, &target_path, options.clone())?;
     let again = dir.path().join("logical-again.export");
     assert_eq!(target.export_logical(&again)?, first);
     assert_eq!(std::fs::read(&export)?, std::fs::read(&again)?);
@@ -84,13 +81,13 @@ fn migration(
     c.execute("INSERT INTO new_table VALUES(7)", &[])?;
     drop(c);
     target.close()?;
-    let target = Database::open(&target_path, target_options.clone())?;
+    let target = Database::open(&target_path, options.clone())?;
     assert_eq!(target.check_integrity()?.rows, 5);
     target.close()?;
     assert_eq!(source.check_integrity()?.rows, 4);
     source.close()?;
     assert_eq!(
-        Database::import_logical(&export, &target_path, target_options.clone())
+        Database::import_logical(&export, &target_path, options.clone())
             .unwrap_err()
             .kind(),
         ErrorKind::AlreadyExists
@@ -145,22 +142,17 @@ fn migration(
         std::fs::write(&bad, broken)?;
         let unpublished = dir.path().join(format!("unpublished-{suffix}"));
         assert_eq!(
-            Database::import_logical(&bad, &unpublished, target_options.clone())
+            Database::import_logical(&bad, &unpublished, options.clone())
                 .unwrap_err()
                 .kind(),
             expected
         );
         assert!(!unpublished.exists());
     }
-    let reopened = Database::open(&source_path, source_options)?;
+    let reopened = Database::open(&source_path, options)?;
     assert_eq!(reopened.check_integrity()?.rows, 4);
     reopened.close()?;
     Ok(())
-}
-
-#[test]
-fn logical_roundtrip_and_corruption_rejection() -> Result<(), Box<dyn std::error::Error>> {
-    migration(DatabaseOptions::default(), DatabaseOptions::default())
 }
 
 #[test]
