@@ -15,7 +15,9 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use mmdb::{ArcSnapshot, DB, DBIterator, DbOptions, DurabilityMode, WriteBatch, WriteOptions};
+use mmdb::{
+    ArcSnapshot, DB, DBIterator, DbOptions, DurabilityMode, ReadOptions, WriteBatch, WriteOptions,
+};
 
 use super::mmdb_cache::{CachedValue, PackedRange, ReadCache};
 use super::{DatabaseOptions, PhysicalTable, backup, layout};
@@ -25,6 +27,23 @@ type Key = Vec<u8>;
 type Edits = BTreeMap<Key, Option<Vec<u8>>>;
 
 const FIRST_UNKNOWN_SPACE: u8 = PhysicalTable::Indexes as u8 + 1;
+const OVERLAY_ENTRY_OVERHEAD: usize = 80;
+
+const fn overlay_entry_charge(key_len: usize, val_len: usize) -> usize {
+    key_len
+        .saturating_add(val_len)
+        .saturating_add(OVERLAY_ENTRY_OVERHEAD)
+}
+
+fn point_cache_policy(table: PhysicalTable) -> (bool, bool) {
+    let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
+    let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
+    (cacheable, fill_block_cache)
+}
+
+fn write_buffer_size(options: &DatabaseOptions) -> usize {
+    (options.cache_size / 16).clamp(1024 * 1024, 64 * 1024 * 1024)
+}
 
 /// Bound the encoded row together with the caller's logical key and the native
 /// key built for the pinned lookup while all three coexist.
@@ -125,20 +144,25 @@ impl PinnedBytes {
 }
 
 impl Published {
+    fn read_options(&self, fill_cache: bool) -> ReadOptions<'_> {
+        self.snapshot
+            .read_options()
+            .with_fill_cache(fill_cache)
+            .with_fill_index_cache(true)
+    }
+
     pub(crate) fn get_pinned(
         &self,
         table: PhysicalTable,
         suffix: &[u8],
         limit: usize,
     ) -> Result<Option<PinnedBytes>> {
-        let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
-        native_key.extend_from_slice(suffix);
+        let native_key = key_bytes(table, suffix);
         // The caller's logical key and this native key stay live beside the
         // encoded row while the storage callback projects it, so bound all three
         // here where the native key still exists.
         let key_live = suffix.len().saturating_add(native_key.len());
-        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
-        let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
+        let (cacheable, fill_block_cache) = point_cache_policy(table);
         let (cached, admit) = if cacheable {
             self.cache.probe_point(self.epoch, &native_key)
         } else {
@@ -148,11 +172,7 @@ impl Published {
             budget_pinned(key_live, bytes.len(), limit)?;
             return Ok(Some(PinnedBytes::Cached(bytes)));
         }
-        let options = self
-            .snapshot
-            .read_options()
-            .with_fill_cache(fill_block_cache)
-            .with_fill_index_cache(true);
+        let options = self.read_options(fill_block_cache);
         if cacheable {
             // Borrow cold SST blocks via MMDB's thread-local scratch buffer
             // instead of allocating a transient 8 KiB `Arc<Vec<u8>>` block.
@@ -209,8 +229,7 @@ impl Published {
         let mut results: Vec<Option<PinnedBytes>> = (0..suffixes.len()).map(|_| None).collect();
         let mut miss_slots = smallvec::SmallVec::<[(usize, bool); 32]>::new();
         for (slot, suffix) in suffixes.iter().enumerate() {
-            let mut nk = super::codec::KeyBytes::from_slice(&[table as u8]);
-            nk.extend_from_slice(suffix);
+            let nk = key_bytes(table, suffix);
             if cacheable {
                 let (cached, admit) = self.cache.probe_point(self.epoch, &nk);
                 if let Some(bytes) = cached {
@@ -228,11 +247,7 @@ impl Published {
                 .iter()
                 .map(super::codec::KeyBytes::as_slice)
                 .collect();
-            let options = self
-                .snapshot
-                .read_options()
-                .with_fill_cache(!cacheable)
-                .with_fill_index_cache(true);
+            let options = self.read_options(!cacheable);
             let mut fetched: [Option<mmdb::PinnedSlice>; 32] = std::array::from_fn(|_| None);
             self.db
                 .get_many_pinned_into(&options, &miss_refs, &mut fetched[..miss_refs.len()])
@@ -261,11 +276,7 @@ impl Published {
     }
 
     fn iter_range(&self, interval: &Interval, fill_cache: bool) -> Result<DBIterator> {
-        let options = self
-            .snapshot
-            .read_options()
-            .with_fill_cache(fill_cache)
-            .with_fill_index_cache(true);
+        let options = self.read_options(fill_cache);
         self.db
             .iter_with_range(&options, Some(&interval.lower), Some(&interval.upper))
             .map_err(storage_error)
@@ -529,35 +540,42 @@ struct Overlay {
 }
 
 impl Overlay {
-    fn put(&mut self, key: Key, value: Option<&[u8]>, limit: usize) -> Result<()> {
+    fn insert_entry(&mut self, key: Key, value: Option<Vec<u8>>) {
         let key_len = key.len();
-        let new_val_len = value.map_or(0, <[u8]>::len);
-        let charge = key_len.saturating_add(new_val_len).saturating_add(80);
-        let (existed, old_val_len, old_charge) =
-            self.changes.get(&key).map_or((false, 0, 0), |old| {
-                let old_len = old.as_ref().map_or(0, Vec::len);
-                (
-                    true,
-                    old_len,
-                    key_len.saturating_add(old_len).saturating_add(80),
-                )
-            });
-        reserve(self.bytes.saturating_sub(old_charge), charge, limit)?;
         let table_idx = key.first().copied().map(usize::from);
-        if self.changes.insert(key, value.map(Vec::from)).is_none() {
-            self.key_bytes = self.key_bytes.saturating_add(key_len);
-            if let Some(idx) = table_idx
-                && idx < self.edits_per_table.len()
-            {
-                self.edits_per_table[idx] += 1;
+        let new_val_len = value.as_ref().map_or(0, Vec::len);
+        let charge = overlay_entry_charge(key_len, new_val_len);
+        let (old_val_len, old_charge) = match self.changes.insert(key, value) {
+            Some(old) => {
+                let old_len = old.as_ref().map_or(0, Vec::len);
+                (old_len, overlay_entry_charge(key_len, old_len))
             }
-        }
-        debug_assert_eq!(existed, old_charge != 0);
+            None => {
+                self.key_bytes = self.key_bytes.saturating_add(key_len);
+                if let Some(idx) = table_idx
+                    && idx < self.edits_per_table.len()
+                {
+                    self.edits_per_table[idx] += 1;
+                }
+                (0, 0)
+            }
+        };
         self.value_bytes = self
             .value_bytes
             .saturating_sub(old_val_len)
             .saturating_add(new_val_len);
-        self.bytes = self.bytes - old_charge + charge;
+        self.bytes = self.bytes.saturating_sub(old_charge).saturating_add(charge);
+    }
+
+    fn put(&mut self, key: Key, value: Option<&[u8]>, limit: usize) -> Result<()> {
+        let key_len = key.len();
+        let new_val_len = value.map_or(0, <[u8]>::len);
+        let charge = overlay_entry_charge(key_len, new_val_len);
+        let old_charge = self.changes.get(&key).map_or(0, |old| {
+            overlay_entry_charge(key_len, old.as_ref().map_or(0, Vec::len))
+        });
+        reserve(self.bytes.saturating_sub(old_charge), charge, limit)?;
+        self.insert_entry(key, value.map(Vec::from));
         Ok(())
     }
 
@@ -568,7 +586,7 @@ impl Overlay {
             PriorOverlay::Unmodified => {
                 if let Some(old) = self.changes.remove(&key) {
                     let old_len = old.as_ref().map_or(0, Vec::len);
-                    let old_charge = key_len.saturating_add(old_len).saturating_add(80);
+                    let old_charge = overlay_entry_charge(key_len, old_len);
                     self.key_bytes = self.key_bytes.saturating_sub(key_len);
                     self.value_bytes = self.value_bytes.saturating_sub(old_len);
                     self.bytes = self.bytes.saturating_sub(old_charge);
@@ -579,34 +597,31 @@ impl Overlay {
                     }
                 }
             }
-            PriorOverlay::Tombstone | PriorOverlay::Value(_) => {
-                let new_opt = match prior {
-                    PriorOverlay::Value(v) => Some(v),
-                    PriorOverlay::Tombstone => None,
-                    PriorOverlay::Unmodified => unreachable!(),
-                };
-                let new_val_len = new_opt.as_ref().map_or(0, Vec::len);
-                let charge = key_len.saturating_add(new_val_len).saturating_add(80);
-                let (old_val_len, old_charge) = match self.changes.insert(key, new_opt) {
-                    Some(old) => {
-                        let old_len = old.as_ref().map_or(0, Vec::len);
-                        (old_len, key_len.saturating_add(old_len).saturating_add(80))
-                    }
-                    None => {
-                        self.key_bytes = self.key_bytes.saturating_add(key_len);
-                        if let Some(idx) = table_idx
-                            && idx < self.edits_per_table.len()
-                        {
-                            self.edits_per_table[idx] += 1;
-                        }
-                        (0, 0)
-                    }
-                };
-                self.value_bytes = self
-                    .value_bytes
-                    .saturating_sub(old_val_len)
-                    .saturating_add(new_val_len);
-                self.bytes = self.bytes.saturating_sub(old_charge).saturating_add(charge);
+            PriorOverlay::Tombstone => self.insert_entry(key, None),
+            PriorOverlay::Value(v) => self.insert_entry(key, Some(v)),
+        }
+    }
+
+    fn append_to_batch(&self, batch: &mut WriteBatch, schema: &mut u64, schema_mutated: &mut bool) {
+        for (key, value) in &self.changes {
+            if let Some(value) = value {
+                batch.put(key, value);
+            } else {
+                batch.delete(key);
+            }
+            if key.first().copied() == Some(PhysicalTable::Catalog as u8) {
+                *schema_mutated = true;
+            }
+            if is_schema_version_key(key) {
+                *schema_mutated = true;
+                // The SQL catalog writes this fixed eight-byte metadata key.
+                if let Some(number) = value
+                    .as_ref()
+                    .and_then(|bytes| bytes.as_slice().try_into().ok())
+                    .map(u64::from_be_bytes)
+                {
+                    *schema = number;
+                }
             }
         }
     }
@@ -996,19 +1011,7 @@ impl Core {
                     None
                 } else {
                     state.trim(self.history_limit);
-                    let mut next_leader = None;
-                    while let Some(mut req) = state.pending.pop_front() {
-                        if let Some(reply) = req.reply.take() {
-                            next_leader = Some((reply, req));
-                            break;
-                        }
-                        state.release_writer(req.lease_epoch.take());
-                    }
-                    if next_leader.is_none() {
-                        state.committing = false;
-                        self.changed.notify_all();
-                    }
-                    next_leader
+                    self.take_next_leader(&mut state)
                 }
             };
             for reply in drained_faulted {
@@ -1034,6 +1037,65 @@ impl Core {
             state.release_writer(lease_fallback);
             state.trim(self.history_limit);
         }
+    }
+
+    fn take_next_leader(
+        &self,
+        state: &mut CommitState,
+    ) -> Option<(mpsc::SyncSender<FollowerOutcome>, Request)> {
+        let mut next_leader = None;
+        while let Some(mut req) = state.pending.pop_front() {
+            if let Some(reply) = req.reply.take() {
+                next_leader = Some((reply, req));
+                break;
+            }
+            state.release_writer(req.lease_epoch.take());
+        }
+        if next_leader.is_none() {
+            state.committing = false;
+            self.changed.notify_all();
+        }
+        next_leader
+    }
+
+    fn publish_committed<'a, I, R>(
+        &self,
+        next_epoch: u64,
+        schema: u64,
+        next_catalog: Arc<crate::catalog::CatalogCache>,
+        snapshot: ArcSnapshot,
+        keys: (I, usize, usize),
+        after_store: impl FnOnce(&mut CommitState) -> R,
+    ) -> R
+    where
+        I: Clone + Iterator<Item = &'a [u8]>,
+    {
+        let (keys, key_bytes, key_count) = keys;
+        self.cache.publish(next_epoch, keys.clone());
+        let next_published = Arc::new(Published {
+            epoch: next_epoch,
+            schema,
+            snapshot,
+            db: self.db.clone(),
+            faulted: self.faulted.clone(),
+            cache: self.cache.clone(),
+            catalog: next_catalog,
+        });
+        let mut state = self.state.lock().unwrap();
+        debug_assert_eq!(state.epoch + 1, next_epoch);
+        state.epoch = next_epoch;
+        self.published.store(Some(next_published));
+        if state.writers.is_empty() || self.history_limit == 0 {
+            state.history.clear();
+            state.history_bytes = 0;
+            state.floor = next_epoch;
+        } else {
+            let history = History::from_sorted_keys_iter(next_epoch, key_bytes, key_count, keys);
+            state.history_bytes += history.bytes;
+            state.history.push_back(history);
+            state.trim(self.history_limit);
+        }
+        after_store(&mut state)
     }
 
     fn fail_group_and_pending(&self, group: &mut [Request]) {
@@ -1234,28 +1296,9 @@ impl Core {
         let initial_schema = schema;
         let mut schema_mutated = false;
         for &index in &accepted_indices {
-            let request = &group[index];
-            for (key, value) in &request.overlay.changes {
-                if let Some(value) = value {
-                    batch.put(key, value);
-                } else {
-                    batch.delete(key);
-                }
-                if key.first().copied() == Some(PhysicalTable::Catalog as u8) {
-                    schema_mutated = true;
-                }
-                if is_schema_version_key(key) {
-                    schema_mutated = true;
-                    // The SQL catalog writes this fixed eight-byte metadata key.
-                    if let Some(number) = value
-                        .as_ref()
-                        .and_then(|bytes| bytes.as_slice().try_into().ok())
-                        .map(u64::from_be_bytes)
-                    {
-                        schema = number;
-                    }
-                }
-            }
+            group[index]
+                .overlay
+                .append_to_batch(&mut batch, &mut schema, &mut schema_mutated);
             accepted.push(replies[index].take());
         }
         #[cfg(test)]
@@ -1309,75 +1352,42 @@ impl Core {
                     }
                     return direct_result;
                 }
-                if accepted_indices.len() == 1 {
-                    let only = &group[accepted_indices[0]].overlay;
-                    self.cache
-                        .publish(next_epoch, only.changes.keys().map(Vec::as_slice));
-                } else {
-                    self.cache.publish(next_epoch, written.iter().copied());
-                }
                 let next_catalog = if schema_mutated {
                     Arc::new(crate::catalog::CatalogCache::new(self.catalog_limit))
                 } else {
                     prev_catalog
                 };
-                let next_published = Arc::new(Published {
-                    epoch: next_epoch,
-                    schema,
-                    snapshot,
-                    db: self.db.clone(),
-                    faulted: self.faulted.clone(),
-                    cache: self.cache.clone(),
-                    catalog: next_catalog,
-                });
-                let handoff = {
-                    let mut state = self.state.lock().unwrap();
-                    debug_assert_eq!(state.epoch + 1, next_epoch);
-                    state.epoch = next_epoch;
-                    self.published.store(Some(next_published));
-                    if state.writers.is_empty() || self.history_limit == 0 {
-                        state.history.clear();
-                        state.history_bytes = 0;
-                        state.floor = next_epoch;
-                    } else {
-                        let history = if accepted_indices.len() == 1 {
-                            let only = &group[accepted_indices[0]].overlay;
-                            History::from_sorted_keys_iter(
-                                next_epoch,
-                                only.key_bytes,
-                                only.changes.len(),
-                                only.changes.keys().map(Vec::as_slice),
-                            )
-                        } else {
-                            History::from_sorted_keys_iter(
-                                next_epoch,
-                                written_bytes,
-                                written.len(),
-                                written.iter().copied(),
-                            )
-                        };
-                        state.history_bytes += history.bytes;
-                        state.history.push_back(history);
-                        state.trim(self.history_limit);
-                    }
+                let finish_state = |state: &mut CommitState| {
                     if state.committing {
-                        let mut next_leader = None;
-                        while let Some(mut req) = state.pending.pop_front() {
-                            if let Some(reply) = req.reply.take() {
-                                next_leader = Some((reply, req));
-                                break;
-                            }
-                            state.release_writer(req.lease_epoch.take());
-                        }
-                        if next_leader.is_none() {
-                            state.committing = false;
-                            self.changed.notify_all();
-                        }
                         *released_commit = true;
-                        next_leader
+                        self.take_next_leader(state)
                     } else {
                         None
                     }
+                };
+                let handoff = if accepted_indices.len() == 1 {
+                    let only = &group[accepted_indices[0]].overlay;
+                    self.publish_committed(
+                        next_epoch,
+                        schema,
+                        next_catalog,
+                        snapshot,
+                        (
+                            only.changes.keys().map(Vec::as_slice),
+                            only.key_bytes,
+                            only.changes.len(),
+                        ),
+                        finish_state,
+                    )
+                } else {
+                    self.publish_committed(
+                        next_epoch,
+                        schema,
+                        next_catalog,
+                        snapshot,
+                        (written.iter().copied(), written_bytes, written.len()),
+                        finish_state,
+                    )
                 };
                 // Acknowledge only after durable data and the new read root are published.
                 for reply in accepted {
@@ -1460,26 +1470,11 @@ impl Core {
             let mut single_batch = WriteBatch::with_capacity(only.batch_byte_estimate());
             let mut req_schema_mutated = false;
             let mut req_next_schema = cur_schema;
-            for (key, value) in &only.changes {
-                if let Some(value) = value {
-                    single_batch.put(key, value);
-                } else {
-                    single_batch.delete(key);
-                }
-                if key.first().copied() == Some(PhysicalTable::Catalog as u8) {
-                    req_schema_mutated = true;
-                }
-                if is_schema_version_key(key) {
-                    req_schema_mutated = true;
-                    if let Some(number) = value
-                        .as_ref()
-                        .and_then(|bytes| bytes.as_slice().try_into().ok())
-                        .map(u64::from_be_bytes)
-                    {
-                        req_next_schema = number;
-                    }
-                }
-            }
+            only.append_to_batch(
+                &mut single_batch,
+                &mut req_next_schema,
+                &mut req_schema_mutated,
+            );
             let next_ep = {
                 let mut state = self.state.lock().unwrap();
                 if state.epoch == u64::MAX {
@@ -1515,43 +1510,23 @@ impl Core {
             }
             match self.db.write_and_snapshot(options, single_batch) {
                 Ok(snapshot) => {
-                    self.cache
-                        .publish(next_ep, only.changes.keys().map(Vec::as_slice));
                     cur_schema = req_next_schema;
                     if req_schema_mutated {
                         cur_catalog =
                             Arc::new(crate::catalog::CatalogCache::new(self.catalog_limit));
                     }
-                    let next_published = Arc::new(Published {
-                        epoch: next_ep,
-                        schema: cur_schema,
+                    self.publish_committed(
+                        next_ep,
+                        cur_schema,
+                        cur_catalog.clone(),
                         snapshot,
-                        db: self.db.clone(),
-                        faulted: self.faulted.clone(),
-                        cache: self.cache.clone(),
-                        catalog: cur_catalog.clone(),
-                    });
-                    {
-                        let mut state = self.state.lock().unwrap();
-                        debug_assert_eq!(state.epoch + 1, next_ep);
-                        state.epoch = next_ep;
-                        self.published.store(Some(next_published));
-                        if state.writers.is_empty() || self.history_limit == 0 {
-                            state.history.clear();
-                            state.history_bytes = 0;
-                            state.floor = next_ep;
-                        } else {
-                            let history = History::from_sorted_keys_iter(
-                                next_ep,
-                                only.key_bytes,
-                                only.changes.len(),
-                                only.changes.keys().map(Vec::as_slice),
-                            );
-                            state.history_bytes += history.bytes;
-                            state.history.push_back(history);
-                            state.trim(self.history_limit);
-                        }
-                    }
+                        (
+                            only.changes.keys().map(Vec::as_slice),
+                            only.key_bytes,
+                            only.changes.len(),
+                        ),
+                        |_| (),
+                    );
                     Self::finish_reply(reply, direct_result, Ok(()));
                 }
                 Err(single_err) if single_err.kind() == mmdb::ErrorKind::InvalidArgument => {
@@ -1754,7 +1729,7 @@ impl Store {
         native.create_if_missing = create;
         native.error_if_exists = create;
         native.adopt_manifest_geometry = false;
-        native.write_buffer_size = (options.cache_size / 16).clamp(1024 * 1024, 64 * 1024 * 1024);
+        native.write_buffer_size = write_buffer_size(options);
         native.max_immutable_memtables = 2;
         // `BlockCachePool` gives `block_cache_capacity` to segmented shards and
         // an equal capacity to the oversized-block overflow store; sizing each
@@ -1939,7 +1914,7 @@ impl Store {
             cache,
             catalog_limit,
             limit: options.mmdb_transaction_memory_limit,
-            history_limit: (options.cache_size / 16).clamp(1024 * 1024, 64 * 1024 * 1024),
+            history_limit: write_buffer_size(options),
             #[cfg(test)]
             panic_gate: Mutex::new(None),
             #[cfg(test)]
@@ -2123,6 +2098,25 @@ pub(crate) struct WriteTxn {
     overlay: RefCell<Overlay>,
 }
 
+impl WriteTxn {
+    fn probe_overlay<T>(
+        &self,
+        native_key: &[u8],
+        on_hit: impl FnOnce(Option<&[u8]>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        {
+            let overlay = self.overlay.borrow();
+            if let Some(value) = overlay.changes.get(native_key) {
+                return on_hit(value.as_deref()).map(Some);
+            }
+        }
+        self.dependencies
+            .borrow_mut()
+            .point(native_key, self.lease.core.limit)?;
+        Ok(None)
+    }
+}
+
 pub(crate) enum StorageTxn {
     Read(ReadRoot),
     Write(Box<WriteTxn>),
@@ -2165,9 +2159,7 @@ impl StorageTxn {
     ) -> Result<T> {
         match self {
             Self::Read(published) => {
-                let mut native_key =
-                    super::codec::KeyBytes::from_slice(&[PhysicalTable::Rows as u8]);
-                native_key.extend_from_slice(suffix);
+                let native_key = key_bytes(PhysicalTable::Rows, suffix);
                 let mut read = Some(read);
                 match published.cache.with_point_non_reentrant(
                     published.epoch,
@@ -2184,11 +2176,7 @@ impl StorageTxn {
                     Ok(result) => result,
                     Err(admit) => {
                         let read = read.take().unwrap();
-                        let options = published
-                            .snapshot
-                            .read_options()
-                            .with_fill_cache(false)
-                            .with_fill_index_cache(true);
+                        let options = published.read_options(false);
                         published
                             .db
                             .with_value(&options, &native_key, |value| {
@@ -2277,30 +2265,18 @@ impl StorageTxn {
     }
 
     pub(crate) fn exists(&self, table: PhysicalTable, suffix: &[u8]) -> Result<bool> {
-        let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
-        native_key.extend_from_slice(suffix);
-        if let Self::Write(txn) = self {
-            {
-                let overlay = txn.overlay.borrow();
-                if let Some(value) = overlay.changes.get(native_key.as_slice()) {
-                    return Ok(value.is_some());
-                }
-            }
-            txn.dependencies
-                .borrow_mut()
-                .point(&native_key, txn.lease.core.limit)?;
+        let native_key = key_bytes(table, suffix);
+        if let Self::Write(txn) = self
+            && let Some(present) = txn.probe_overlay(&native_key, |value| Ok(value.is_some()))?
+        {
+            return Ok(present);
         }
         let published = self.published();
-        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
-        let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
+        let (cacheable, fill_block_cache) = point_cache_policy(table);
         if cacheable && published.cache.contains_point(published.epoch, &native_key) {
             return Ok(true);
         }
-        let options = published
-            .snapshot
-            .read_options()
-            .with_fill_cache(fill_block_cache)
-            .with_fill_index_cache(true);
+        let options = published.read_options(fill_block_cache);
         published
             .db
             .contains_key_with_options(&options, &native_key)
@@ -2313,22 +2289,17 @@ impl StorageTxn {
         suffix: &[u8],
         read: impl FnOnce(Option<&[u8]>) -> Result<T>,
     ) -> Result<T> {
-        let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
-        native_key.extend_from_slice(suffix);
-        if let Self::Write(txn) = self {
-            {
-                let overlay = txn.overlay.borrow();
-                if let Some(value) = overlay.changes.get(native_key.as_slice()) {
-                    return read(value.as_deref());
-                }
-            }
-            txn.dependencies
-                .borrow_mut()
-                .point(&native_key, txn.lease.core.limit)?;
+        let native_key = key_bytes(table, suffix);
+        let mut read = Some(read);
+        if let Self::Write(txn) = self
+            && let Some(result) =
+                txn.probe_overlay(&native_key, |value| read.take().unwrap()(value))?
+        {
+            return Ok(result);
         }
+        let read = read.take().unwrap();
         let published = self.published();
-        let cacheable = matches!(table, PhysicalTable::Rows | PhysicalTable::Indexes);
-        let fill_block_cache = table == PhysicalTable::Indexes || !cacheable;
+        let (cacheable, fill_block_cache) = point_cache_policy(table);
         let (cached, admit) = if cacheable {
             published.cache.probe_point(published.epoch, &native_key)
         } else {
@@ -2337,11 +2308,7 @@ impl StorageTxn {
         if let Some(bytes) = cached {
             return read(Some(bytes.as_slice()));
         }
-        let options = published
-            .snapshot
-            .read_options()
-            .with_fill_cache(fill_block_cache)
-            .with_fill_index_cache(true);
+        let options = published.read_options(fill_block_cache);
         published
             .db
             .with_value(&options, &native_key, |value| {
@@ -2377,8 +2344,7 @@ impl StorageTxn {
         let Self::Write(txn) = self else {
             return read(OverlayValueRef::Unmodified);
         };
-        let mut native_key = super::codec::KeyBytes::from_slice(&[table as u8]);
-        native_key.extend_from_slice(suffix);
+        let native_key = key_bytes(table, suffix);
         let overlay = txn.overlay.borrow();
         let state = match overlay.changes.get(native_key.as_slice()) {
             None => OverlayValueRef::Unmodified,
@@ -3169,16 +3135,20 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn worker_panic_reports_every_pending_commit_and_allows_close() -> Result<()> {
+    fn check_commit_panic(second_after_gate: bool, require_close_err: bool) -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let store = Store::create_new(&path, &DatabaseOptions::default())?;
         let core = store.opened.read().unwrap().as_ref().unwrap().core.clone();
         let first = store.begin_write()?;
         first.put(PhysicalTable::Rows, b"a", b"first")?;
-        let second = store.begin_write()?;
-        second.put(PhysicalTable::Rows, b"b", b"second")?;
+        let second = if second_after_gate {
+            None
+        } else {
+            let tx = store.begin_write()?;
+            tx.put(PhysicalTable::Rows, b"b", b"second")?;
+            Some(tx)
+        };
 
         let (entered, waiting) = mpsc::sync_channel(0);
         let (proceed, release) = mpsc::sync_channel(0);
@@ -3194,67 +3164,16 @@ mod tests {
         });
         waiting.recv_timeout(Duration::from_secs(5)).unwrap();
 
+        let second = match second {
+            Some(tx) => tx,
+            None => {
+                let tx = store.begin_write()?;
+                tx.put(PhysicalTable::Rows, b"b", b"second")?;
+                tx
+            }
+        };
         let (second_result, second_wait) = mpsc::channel();
         let second_thread = thread::spawn(move || {
-            second_result
-                .send(second.commit().unwrap_err().kind())
-                .unwrap()
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if !core.state.lock().unwrap().pending.is_empty() {
-                break;
-            }
-            assert!(Instant::now() < deadline, "second commit did not enqueue");
-            thread::yield_now();
-        }
-        proceed.send(()).unwrap();
-        assert_eq!(
-            first_wait.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ErrorKind::CommitUnknown
-        );
-        assert_eq!(
-            second_wait.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ErrorKind::Storage
-        );
-        first_thread.join().unwrap();
-        second_thread.join().unwrap();
-        assert_eq!(store.begin_write().unwrap_err().kind(), ErrorKind::Storage);
-        assert_eq!(store.close().unwrap_err().kind(), ErrorKind::Storage);
-        drop(store);
-        let reopened = Store::open(&path, &DatabaseOptions::default())?;
-        let tx = reopened.begin_read()?;
-        assert!(!tx.with_value(PhysicalTable::Rows, b"a", |v| Ok(v.is_some()))?);
-        assert!(!tx.with_value(PhysicalTable::Rows, b"b", |v| Ok(v.is_some()))?);
-        tx.commit()?;
-        reopened.close()
-    }
-
-    #[test]
-    fn inline_commit_panic_disconnects_its_reply_and_drains_new_waiters() -> Result<()> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let store = Store::create_new(&path, &DatabaseOptions::default())?;
-        let core = store.opened.read().unwrap().as_ref().unwrap().core.clone();
-        let first = store.begin_write()?;
-        first.put(PhysicalTable::Rows, b"a", b"first")?;
-        let (entered, waiting) = mpsc::sync_channel(0);
-        let (proceed, release) = mpsc::sync_channel(0);
-        *core.panic_gate.lock().unwrap() = Some(CommitGate {
-            entered,
-            proceed: release,
-        });
-        let (first_result, first_wait) = mpsc::channel();
-        let a = thread::spawn(move || {
-            first_result
-                .send(first.commit().unwrap_err().kind())
-                .unwrap()
-        });
-        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        let second = store.begin_write()?;
-        second.put(PhysicalTable::Rows, b"b", b"second")?;
-        let (second_result, second_wait) = mpsc::channel();
-        let b = thread::spawn(move || {
             second_result
                 .send(second.commit().unwrap_err().kind())
                 .unwrap()
@@ -3270,7 +3189,7 @@ mod tests {
             thread::yield_now();
         };
         proceed.send(()).unwrap();
-        assert!(queued);
+        assert!(queued, "second commit did not enqueue");
         assert_eq!(
             first_wait.recv_timeout(Duration::from_secs(5)).unwrap(),
             ErrorKind::CommitUnknown
@@ -3279,18 +3198,32 @@ mod tests {
             second_wait.recv_timeout(Duration::from_secs(5)).unwrap(),
             ErrorKind::Storage
         );
-        a.join().unwrap();
-        b.join().unwrap();
+        first_thread.join().unwrap();
+        second_thread.join().unwrap();
         assert_eq!(store.begin_write().unwrap_err().kind(), ErrorKind::Storage);
-        let _ = store.close();
-        let reopened = Store::open(&path, &DatabaseOptions::default())?;
-        let read = reopened.begin_read()?;
-        for key in [b"a", b"b"] {
-            assert!(read.with_value(PhysicalTable::Rows, key, |value| Ok(value.is_none()))?);
+        if require_close_err {
+            assert_eq!(store.close().unwrap_err().kind(), ErrorKind::Storage);
+        } else {
+            let _ = store.close();
         }
-        drop(read);
-        reopened.close()?;
-        Ok(())
+        drop(store);
+        let reopened = Store::open(&path, &DatabaseOptions::default())?;
+        let tx = reopened.begin_read()?;
+        for key in [b"a", b"b"] {
+            assert!(tx.with_value(PhysicalTable::Rows, key, |value| Ok(value.is_none()))?);
+        }
+        tx.commit()?;
+        reopened.close()
+    }
+
+    #[test]
+    fn worker_panic_reports_every_pending_commit_and_allows_close() -> Result<()> {
+        check_commit_panic(false, true)
+    }
+
+    #[test]
+    fn inline_commit_panic_disconnects_its_reply_and_drains_new_waiters() -> Result<()> {
+        check_commit_panic(true, false)
     }
 
     #[test]
