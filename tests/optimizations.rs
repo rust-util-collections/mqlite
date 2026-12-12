@@ -7,12 +7,7 @@ fn collect_rows(
     sql: &str,
     params: &[ValueRef<'_>],
 ) -> Result<Vec<Vec<Value>>> {
-    let mut rows = conn.query(sql, params)?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next_row()? {
-        out.push(row.to_owned().values().to_vec());
-    }
-    Ok(out)
+    conn.query(sql, params)?.collect_vec()
 }
 
 #[test]
