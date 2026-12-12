@@ -87,6 +87,16 @@ mod postgres18 {
                 ])
                 .output()?)
         }
+
+        fn sql_ok(&self, sql: &str) -> Result<Output> {
+            let pg = self.sql(sql)?;
+            assert!(
+                pg.status.success(),
+                "{sql}: {}",
+                String::from_utf8_lossy(&pg.stderr)
+            );
+            Ok(pg)
+        }
     }
 
     impl Drop for Reference {
@@ -108,13 +118,25 @@ mod postgres18 {
     }
 
     fn execute_both(reference: &Reference, connection: &mut Connection, sql: &str) -> Result<()> {
+        reference.sql_ok(sql)?;
+        connection.execute(sql, &[])?;
+        Ok(())
+    }
+
+    fn assert_sqlstate_error(
+        reference: &Reference,
+        sql: &str,
+        state: &str,
+        local: mqlite::Error,
+    ) -> Result<()> {
         let pg = reference.sql(sql)?;
+        assert!(!pg.status.success(), "reference accepted {sql}");
         assert!(
-            pg.status.success(),
-            "{sql}: {}",
+            String::from_utf8_lossy(&pg.stderr).contains(&format!("{state}:")),
+            "reference: {}",
             String::from_utf8_lossy(&pg.stderr)
         );
-        connection.execute(sql, &[])?;
+        assert_eq!(local.sqlstate(), Some(state), "{sql}");
         Ok(())
     }
 
@@ -124,19 +146,12 @@ mod postgres18 {
         sql: &str,
         state: &str,
     ) -> Result<()> {
-        let pg = reference.sql(sql)?;
-        assert!(!pg.status.success(), "reference accepted {sql}");
-        assert!(
-            String::from_utf8_lossy(&pg.stderr).contains(&format!("{state}:")),
-            "reference: {}",
-            String::from_utf8_lossy(&pg.stderr)
-        );
-        assert_eq!(
-            connection.execute(sql, &[]).unwrap_err().sqlstate(),
-            Some(state),
-            "{sql}"
-        );
-        Ok(())
+        assert_sqlstate_error(
+            reference,
+            sql,
+            state,
+            connection.execute(sql, &[]).unwrap_err(),
+        )
     }
 
     fn assert_query_error(
@@ -145,19 +160,12 @@ mod postgres18 {
         sql: &str,
         state: &str,
     ) -> Result<()> {
-        let pg = reference.sql(sql)?;
-        assert!(!pg.status.success(), "reference accepted {sql}");
-        assert!(
-            String::from_utf8_lossy(&pg.stderr).contains(&format!("{state}:")),
-            "reference: {}",
-            String::from_utf8_lossy(&pg.stderr)
-        );
-        assert_eq!(
-            connection.query_optional(sql, &[]).unwrap_err().sqlstate(),
-            Some(state),
-            "{sql}"
-        );
-        Ok(())
+        assert_sqlstate_error(
+            reference,
+            sql,
+            state,
+            connection.query_optional(sql, &[]).unwrap_err(),
+        )
     }
 
     fn render(value: ValueRef<'_>) -> String {
@@ -185,12 +193,7 @@ mod postgres18 {
         sql: &str,
         ordered: bool,
     ) -> Result<()> {
-        let pg = reference.sql(sql)?;
-        assert!(
-            pg.status.success(),
-            "{sql}: {}",
-            String::from_utf8_lossy(&pg.stderr)
-        );
+        let pg = reference.sql_ok(sql)?;
         let text = String::from_utf8(pg.stdout)?;
         let mut expected = text.lines().map(str::to_owned).collect::<Vec<_>>();
         let mut actual = Vec::new();
