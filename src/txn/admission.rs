@@ -143,58 +143,6 @@ impl DatabaseStats {
             self.ddl_writer_hold_times.observe(duration);
         }
     }
-}
-
-/// Per-connection writer metrics updated without taking the global admission mutex.
-#[derive(Debug, Default)]
-struct LocalWriterStats {
-    admitted_writers: u64,
-    rejected_writers: u64,
-    cancelled_writers: u64,
-    committed_writes: u64,
-    rolled_back_writes: u64,
-    unknown_commits: u64,
-    writer_wait: Duration,
-    writer_hold: Duration,
-    writer_commit: Duration,
-    writer_admitted_waits: DurationHistogram,
-    writer_rejected_waits: DurationHistogram,
-    writer_cancelled_waits: DurationHistogram,
-    writer_hold_times: DurationHistogram,
-    writer_commit_times: DurationHistogram,
-    ddl_writers: u64,
-    ddl_writer_hold: Duration,
-    ddl_writer_commit: Duration,
-    ddl_writer_hold_times: DurationHistogram,
-    ddl_writer_commit_times: DurationHistogram,
-}
-
-impl LocalWriterStats {
-    fn record_wait(&mut self, duration: Duration, outcome: Option<ErrorKind>) {
-        self.writer_wait += duration;
-        match outcome {
-            None => self.writer_admitted_waits.observe(duration),
-            Some(ErrorKind::Busy) => {
-                self.rejected_writers += 1;
-                self.writer_rejected_waits.observe(duration);
-            }
-            Some(ErrorKind::Cancelled) => {
-                self.cancelled_writers += 1;
-                self.writer_cancelled_waits.observe(duration);
-            }
-            _ => {}
-        }
-    }
-
-    fn record_hold(&mut self, duration: Duration, ddl: bool) {
-        self.writer_hold += duration;
-        self.writer_hold_times.observe(duration);
-        if ddl {
-            self.ddl_writers += 1;
-            self.ddl_writer_hold += duration;
-            self.ddl_writer_hold_times.observe(duration);
-        }
-    }
 
     fn record_finish(&mut self, result: &Result<()>, commit: bool, duration: Duration, ddl: bool) {
         if commit {
@@ -216,30 +164,35 @@ impl LocalWriterStats {
         }
     }
 
-    fn merge_into(&self, dst: &mut DatabaseStats) {
-        dst.admitted_writers = dst.admitted_writers.saturating_add(self.admitted_writers);
-        dst.rejected_writers = dst.rejected_writers.saturating_add(self.rejected_writers);
-        dst.cancelled_writers = dst.cancelled_writers.saturating_add(self.cancelled_writers);
-        dst.committed_writes = dst.committed_writes.saturating_add(self.committed_writes);
-        dst.rolled_back_writes = dst
+    fn merge_writer_stats(&mut self, other: &Self) {
+        self.admitted_writers = self.admitted_writers.saturating_add(other.admitted_writers);
+        self.rejected_writers = self.rejected_writers.saturating_add(other.rejected_writers);
+        self.cancelled_writers = self
+            .cancelled_writers
+            .saturating_add(other.cancelled_writers);
+        self.committed_writes = self.committed_writes.saturating_add(other.committed_writes);
+        self.rolled_back_writes = self
             .rolled_back_writes
-            .saturating_add(self.rolled_back_writes);
-        dst.unknown_commits = dst.unknown_commits.saturating_add(self.unknown_commits);
-        dst.writer_wait += self.writer_wait;
-        dst.writer_hold += self.writer_hold;
-        dst.writer_commit += self.writer_commit;
-        dst.writer_admitted_waits.merge(&self.writer_admitted_waits);
-        dst.writer_rejected_waits.merge(&self.writer_rejected_waits);
-        dst.writer_cancelled_waits
-            .merge(&self.writer_cancelled_waits);
-        dst.writer_hold_times.merge(&self.writer_hold_times);
-        dst.writer_commit_times.merge(&self.writer_commit_times);
-        dst.ddl_writers = dst.ddl_writers.saturating_add(self.ddl_writers);
-        dst.ddl_writer_hold += self.ddl_writer_hold;
-        dst.ddl_writer_commit += self.ddl_writer_commit;
-        dst.ddl_writer_hold_times.merge(&self.ddl_writer_hold_times);
-        dst.ddl_writer_commit_times
-            .merge(&self.ddl_writer_commit_times);
+            .saturating_add(other.rolled_back_writes);
+        self.unknown_commits = self.unknown_commits.saturating_add(other.unknown_commits);
+        self.writer_wait += other.writer_wait;
+        self.writer_hold += other.writer_hold;
+        self.writer_commit += other.writer_commit;
+        self.writer_admitted_waits
+            .merge(&other.writer_admitted_waits);
+        self.writer_rejected_waits
+            .merge(&other.writer_rejected_waits);
+        self.writer_cancelled_waits
+            .merge(&other.writer_cancelled_waits);
+        self.writer_hold_times.merge(&other.writer_hold_times);
+        self.writer_commit_times.merge(&other.writer_commit_times);
+        self.ddl_writers = self.ddl_writers.saturating_add(other.ddl_writers);
+        self.ddl_writer_hold += other.ddl_writer_hold;
+        self.ddl_writer_commit += other.ddl_writer_commit;
+        self.ddl_writer_hold_times
+            .merge(&other.ddl_writer_hold_times);
+        self.ddl_writer_commit_times
+            .merge(&other.ddl_writer_commit_times);
     }
 }
 
@@ -287,7 +240,7 @@ pub(super) struct ConnectionActivity {
     // Zero denotes an idle connection. Other values are nanoseconds since origin plus one.
     read_started: AtomicU64,
     write_started: AtomicU64,
-    writer_stats: Mutex<LocalWriterStats>,
+    writer_stats: Mutex<DatabaseStats>,
 }
 
 #[derive(Debug)]
@@ -366,7 +319,7 @@ impl Drop for ConnectionRegistration {
         #[cfg(test)]
         tests::connection_drop_gate();
         let local = self.activity.writer_stats.lock().unwrap();
-        local.merge_into(&mut state.stats);
+        state.stats.merge_writer_stats(&local);
         drop(local);
         state.connections.remove(&self.ticket);
         state.stats.connections -= 1;
@@ -477,23 +430,7 @@ impl Permit {
                 let duration = commit_started
                     .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
                 let mut state = admission.0.state.lock().unwrap();
-                if commit {
-                    state.stats.writer_commit += duration;
-                    state.stats.writer_commit_times.observe(duration);
-                    if *ddl {
-                        state.stats.ddl_writer_commit += duration;
-                        state.stats.ddl_writer_commit_times.observe(duration);
-                    }
-                }
-                match result {
-                    Ok(()) if commit => state.stats.committed_writes += 1,
-                    Err(error) if error.kind() == ErrorKind::CommitUnknown => {
-                        state.stats.unknown_commits += 1
-                    }
-                    Ok(()) | Err(_) => {
-                        state.stats.rolled_back_writes += 1;
-                    }
-                }
+                state.stats.record_finish(result, commit, duration, *ddl);
                 state.writers.remove(ticket);
                 state.stats.record_hold(hold, *ddl);
                 state.note_drain();
@@ -786,6 +723,12 @@ impl Admission {
             }
             _ => None,
         };
+        let expired_error = || {
+            Error::new(
+                ErrorKind::InUse,
+                "database did not drain before maintenance deadline",
+            )
+        };
         if !state.drained() {
             if wait == WriteWait::NoWait {
                 return Err(Error::new(
@@ -794,10 +737,7 @@ impl Admission {
                 ));
             }
             if deadline.is_some_and(|end| Instant::now() >= end) {
-                return Err(Error::new(
-                    ErrorKind::InUse,
-                    "database did not drain before maintenance deadline",
-                ));
+                return Err(expired_error());
             }
         }
         self.0.set_lifecycle(&mut state, Lifecycle::Maintenance);
@@ -806,30 +746,24 @@ impl Admission {
             if state.lifecycle != Lifecycle::Maintenance {
                 return Err(ready(&state).unwrap_err());
             }
-            if state.drained() {
-                // The final release records when it completed the drain while
-                // the waiter is asleep. A drain that completed at or after the
-                // deadline must not be admitted just because the waiter only
-                // reacquires the mutex afterwards.
-                if let Some(end) = deadline
-                    && state.drained_at.is_some_and(|at| at >= end)
-                {
+            // The final release records when it completed the drain while
+            // the waiter is asleep. A drain that completed at or after the
+            // deadline must not be admitted just because the waiter only
+            // reacquires the mutex afterwards.
+            if let Some(end) = deadline {
+                let expired = if state.drained() {
+                    state.drained_at.is_some_and(|at| at >= end)
+                } else {
+                    Instant::now() >= end
+                };
+                if expired {
                     self.0.set_lifecycle(&mut state, Lifecycle::Open);
                     self.0.changed.notify_all();
-                    return Err(Error::new(
-                        ErrorKind::InUse,
-                        "database did not drain before maintenance deadline",
-                    ));
+                    return Err(expired_error());
                 }
-                break;
             }
-            if deadline.is_some_and(|end| Instant::now() >= end) {
-                self.0.set_lifecycle(&mut state, Lifecycle::Open);
-                self.0.changed.notify_all();
-                return Err(Error::new(
-                    ErrorKind::InUse,
-                    "database did not drain before maintenance deadline",
-                ));
+            if state.drained() {
+                break;
             }
             state = if let Some(end) = deadline {
                 self.0
@@ -874,7 +808,7 @@ impl Admission {
                     stats.oldest_write_age = Some(age);
                 }
             }
-            local.merge_into(&mut stats);
+            stats.merge_writer_stats(&local);
         }
         stats.active_writer = stats.active_writers != 0;
         stats

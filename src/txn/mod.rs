@@ -123,14 +123,7 @@ impl TxnView {
     pub(crate) fn fail(&mut self, error: Error) -> Error {
         self.failed = true;
         if error.requires_reopen() {
-            if let Some(native) = &self.native {
-                native.mark_faulted();
-            }
-            if let Some(permit) = &self.permit {
-                permit.admission().report_error(&error);
-            }
-            let abort = self.finish(false);
-            return error.after_rollback(abort);
+            return self.abandon(error);
         }
         error
     }
@@ -161,19 +154,7 @@ impl TxnView {
         let Some(native) = self.native.take() else {
             return Ok(());
         };
-        if self.mode == Mode::ReadOnly {
-            let result = if commit {
-                native.commit()
-            } else {
-                native.rollback()
-            };
-            if let (Err(error), Some(permit)) = (&result, &self.permit) {
-                permit.admission().report_error(error);
-            }
-            self.permit.take();
-            return result;
-        }
-        let commit_started = commit.then(Instant::now);
+        let commit_started = (commit && self.mode == Mode::ReadWrite).then(Instant::now);
         let result = if commit {
             native.commit()
         } else {
@@ -213,23 +194,24 @@ impl TxnView {
     }
 
     pub(crate) fn put(&mut self, table: PhysicalTable, key: &[u8], value: &[u8]) -> Result<()> {
-        self.check_write()?;
-        self.native()?.validate_edit(key, Some(value))?;
-        self.before_image(table, key)?;
-        if table == PhysicalTable::Catalog {
-            self.catalog_changed();
-        }
-        self.native()?.put(table, key, value)
+        self.edit(table, key, Some(value))
     }
 
     pub(crate) fn delete(&mut self, table: PhysicalTable, key: &[u8]) -> Result<()> {
+        self.edit(table, key, None)
+    }
+
+    fn edit(&mut self, table: PhysicalTable, key: &[u8], value: Option<&[u8]>) -> Result<()> {
         self.check_write()?;
-        self.native()?.validate_edit(key, None)?;
+        self.native()?.validate_edit(key, value)?;
         self.before_image(table, key)?;
         if table == PhysicalTable::Catalog {
             self.catalog_changed();
         }
-        self.native()?.delete(table, key)
+        match value {
+            Some(value) => self.native()?.put(table, key, value),
+            None => self.native()?.delete(table, key),
+        }
     }
 
     fn before_image(&mut self, table: PhysicalTable, key: &[u8]) -> Result<()> {
