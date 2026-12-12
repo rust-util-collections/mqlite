@@ -117,16 +117,11 @@ impl Database {
 
     /// Verify a cold backup on a work copy and publish it to a fresh path.
     pub fn restore(backup: &Path, target: &Path, options: DatabaseOptions) -> Result<Self> {
-        let backup_path = backup.canonicalize().map_err(crate::Error::io)?;
-        let target_parent = crate::storage::backup::parent(target)
-            .canonicalize()
-            .map_err(crate::Error::io)?;
-        if target_parent.starts_with(backup_path) {
-            return Err(crate::Error::new(
-                ErrorKind::InvalidArgument,
-                "restore target is inside the backup",
-            ));
-        }
+        crate::storage::backup::reject_nested_target(
+            backup,
+            target,
+            "restore target is inside the backup",
+        )?;
         let mut verification_options = options.clone();
         verification_options.check_integrity_on_open = true;
         let directory = crate::storage::backup::restore_directory(backup, target)?;

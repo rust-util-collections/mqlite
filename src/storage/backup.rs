@@ -170,25 +170,42 @@ pub(crate) fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-pub(crate) fn sync_dir(path: &Path) -> Result<()> {
-    #[cfg(unix)]
+fn sync_file(path: &Path) -> Result<()> {
     File::open(path)
         .and_then(|file| file.sync_all())
-        .map_err(Error::io)?;
+        .map_err(Error::io)
+}
+
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    sync_file(path)?;
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
 }
 
-fn check_new_path(path: &Path) -> Result<()> {
+pub(crate) fn ensure_new_path(path: &Path, exists_message: &str) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(_) => Err(Error::new(
-            ErrorKind::AlreadyExists,
-            "backup destination already exists",
-        )),
+        Ok(_) => Err(Error::new(ErrorKind::AlreadyExists, exists_message)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(Error::io(error)),
     }
+}
+
+pub(crate) fn reject_nested_target(source: &Path, target: &Path, message: &str) -> Result<()> {
+    let source_path = source.canonicalize().map_err(Error::io)?;
+    if parent(target)
+        .canonicalize()
+        .map_err(Error::io)?
+        .starts_with(&source_path)
+    {
+        return Err(Error::new(ErrorKind::InvalidArgument, message));
+    }
+    Ok(())
+}
+
+fn check_new_path(path: &Path) -> Result<()> {
+    ensure_new_path(path, "backup destination already exists")
 }
 
 /// Publish a verified, closed staging database without replacing a target.
@@ -204,16 +221,12 @@ pub(crate) fn publish_logical_target(source: &Path, target: &Path) -> Result<()>
                     "unexpected staging database entry",
                 ));
             }
-            File::open(entry.path())
-                .and_then(|file| file.sync_all())
-                .map_err(Error::io)?;
+            sync_file(&entry.path())?;
         }
         sync_dir(source)?;
         publish_directory(source, target)?;
     } else {
-        File::open(source)
-            .and_then(|file| file.sync_all())
-            .map_err(Error::io)?;
+        sync_file(source)?;
         // A link to the closed staging file is a no-replace publication. The
         // temporary directory will remove the original name afterward.
         fs::hard_link(source, target).map_err(Error::io)?;
@@ -389,17 +402,11 @@ mod directory {
         let mut publication = Publication::NotPublished;
         let result = (|| {
             check_new_path(target)?;
-            let source_parent = source.canonicalize().map_err(Error::io)?;
-            if parent(target)
-                .canonicalize()
-                .map_err(Error::io)?
-                .starts_with(&source_parent)
-            {
-                return Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    "backup destination is inside the source database",
-                ));
-            }
+            reject_nested_target(
+                source,
+                target,
+                "backup destination is inside the source database",
+            )?;
             let entries = directory_entries(source)?;
             let temp = tempfile::Builder::new()
                 .prefix(".mqlite-mmdb-backup-")
@@ -462,9 +469,7 @@ mod directory {
 
     pub(crate) fn publish_restored_directory(temp: tempfile::TempDir, target: &Path) -> Result<()> {
         for (_, path) in directory_entries(temp.path())? {
-            File::open(path)
-                .and_then(|file| file.sync_all())
-                .map_err(Error::io)?;
+            sync_file(&path)?;
         }
         sync_dir(temp.path())?;
         publish_directory(temp.path(), target)?;

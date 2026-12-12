@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     io::{BufReader, BufWriter, Read, Write},
     ops::Bound,
     path::Path,
@@ -146,27 +146,14 @@ impl Database {
     /// application writes before export and keep them stopped until the switch.
     pub fn export_logical(&self, target: &Path) -> Result<LogicalExportReport> {
         let native = self.storage_path();
-        if native.is_dir()
-            && backup::parent(target)
-                .canonicalize()
-                .map_err(Error::io)?
-                .starts_with(native.canonicalize().map_err(Error::io)?)
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidArgument,
+        if native.is_dir() {
+            backup::reject_nested_target(
+                native,
+                target,
                 "logical export target is inside the source database",
-            ));
+            )?;
         }
-        match fs::symlink_metadata(target) {
-            Ok(_) => {
-                return Err(Error::new(
-                    ErrorKind::AlreadyExists,
-                    "logical export target exists",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::io(error)),
-        }
+        backup::ensure_new_path(target, "logical export target exists")?;
         let mut temp =
             tempfile::NamedTempFile::new_in(backup::parent(target)).map_err(Error::io)?;
         let mut tx = self.begin(Mode::ReadOnly, WriteWait::NoWait, None, None)?;
@@ -238,16 +225,7 @@ impl Database {
     /// If the final reopen fails after publication, the verified target is
     /// retained. Retry open rather than overwriting it.
     pub fn import_logical(source: &Path, target: &Path, options: DatabaseOptions) -> Result<Self> {
-        match fs::symlink_metadata(target) {
-            Ok(_) => {
-                return Err(Error::new(
-                    ErrorKind::AlreadyExists,
-                    "logical import target exists",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::io(error)),
-        }
+        backup::ensure_new_path(target, "logical import target exists")?;
         let file = File::open(source).map_err(Error::io)?;
         let mut decoder = Decoder::new(BufReader::new(file));
         if decoder.array::<{ MAGIC.len() }>()? != MAGIC {
