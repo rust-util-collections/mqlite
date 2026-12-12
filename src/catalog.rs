@@ -22,7 +22,8 @@ use crate::{Error, ErrorKind, Result};
 const TABLE_NAME: u8 = 0;
 const TABLE_ID: u8 = 1;
 const INDEX_NAME: u8 = 2;
-const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_TABLE_COLUMNS: usize = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Column {
@@ -71,20 +72,31 @@ impl Table {
     }
 
     pub(crate) fn column(&self, name: &str) -> Result<usize> {
-        self.columns
-            .iter()
-            .position(|column| column.name == name)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::ColumnNotFound,
-                    format!("column {name:?} does not exist"),
-                )
-            })
+        find_column(&self.columns, name)
     }
 
     pub(crate) fn all_indexes(&self) -> impl Iterator<Item = &Index> {
         std::iter::once(&self.primary).chain(self.indexes.iter())
     }
+}
+
+pub(crate) fn find_column(columns: &[Column], name: &str) -> Result<usize> {
+    columns
+        .iter()
+        .position(|column| column.name == name)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::ColumnNotFound,
+                format!("column {name:?} does not exist"),
+            )
+        })
+}
+
+fn index_entry_value(table_id: u64, index_id: u64) -> [u8; 16] {
+    let mut value = [0u8; 16];
+    value[..8].copy_from_slice(&table_id.to_be_bytes());
+    value[8..].copy_from_slice(&index_id.to_be_bytes());
+    value
 }
 
 fn encode_name(kind: u8, name: &str) -> Vec<u8> {
@@ -130,7 +142,7 @@ fn validate_table(table: &Table) -> Result<()> {
         || table.name.is_empty()
         || table.name.contains('\0')
         || count == 0
-        || count > 1024
+        || count > MAX_TABLE_COLUMNS
         || table.types.len() != count
         || table
             .columns
@@ -549,12 +561,34 @@ impl<'txn> CatalogView<'txn> {
     pub(crate) fn relation_exists(&self, name: &str) -> Result<bool> {
         Ok(self.table_optional(name)?.is_some() || self.index_exists(name)?)
     }
+
+    pub(crate) fn ensure_new_relation(
+        &self,
+        kind: &str,
+        name: &str,
+        if_not_exists: bool,
+    ) -> Result<bool> {
+        if self.relation_exists(name)? {
+            if if_not_exists {
+                return Ok(false);
+            }
+            return Err(Error::new(
+                ErrorKind::DuplicateObject,
+                format!("{kind} {name:?} already exists"),
+            ));
+        }
+        Ok(true)
+    }
+}
+
+fn next_object_id(txn: &TxnView) -> Result<u64> {
+    txn.with_value(PhysicalTable::Meta, NEXT_OBJECT_ID, |value| {
+        decode_id(value.ok_or_else(|| Error::corrupt("missing object allocator"))?)
+    })
 }
 
 pub(crate) fn allocate_id(txn: &mut TxnView) -> Result<u64> {
-    let id = txn.with_value(PhysicalTable::Meta, NEXT_OBJECT_ID, |value| {
-        decode_id(value.ok_or_else(|| Error::corrupt("missing object allocator"))?)
-    })?;
+    let id = next_object_id(txn)?;
     let next = id
         .checked_add(1)
         .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "object IDs exhausted"))?;
@@ -586,12 +620,7 @@ pub(crate) fn store_table(txn: &mut TxnView, table: &Table) -> Result<()> {
 }
 
 pub(crate) fn create_table(txn: &mut TxnView, table: &Table) -> Result<()> {
-    if CatalogView::new(txn).relation_exists(&table.name)? {
-        return Err(Error::new(
-            ErrorKind::DuplicateObject,
-            format!("table {:?} already exists", table.name),
-        ));
-    }
+    CatalogView::new(txn).ensure_new_relation("table", &table.name, false)?;
     for index in table.all_indexes() {
         if index.name == table.name {
             return Err(Error::new(
@@ -612,14 +641,8 @@ pub(crate) fn create_table(txn: &mut TxnView, table: &Table) -> Result<()> {
 
 pub(crate) fn add_index_name(txn: &mut TxnView, table_id: u64, index: &Index) -> Result<()> {
     let key = encode_name(INDEX_NAME, &index.name);
-    if CatalogView::new(txn).relation_exists(&index.name)? {
-        return Err(Error::new(
-            ErrorKind::DuplicateObject,
-            format!("index {:?} already exists", index.name),
-        ));
-    }
-    let mut value = table_id.to_be_bytes().to_vec();
-    value.extend_from_slice(&index.id.to_be_bytes());
+    CatalogView::new(txn).ensure_new_relation("index", &index.name, false)?;
+    let value = index_entry_value(table_id, index.id);
     txn.put(PhysicalTable::Catalog, &key, &value)
 }
 
@@ -705,14 +728,13 @@ pub(crate) fn verified_tables(txn: &TxnView) -> Result<Vec<Arc<Table>>> {
             if !object_ids.insert(index.id) || !relation_names.insert(index.name.as_str()) {
                 return Err(Error::corrupt("duplicate index object"));
             }
-            let mut id = table.id.to_be_bytes().to_vec();
-            id.extend_from_slice(&index.id.to_be_bytes());
-            expected.insert(encode_name(INDEX_NAME, &index.name), Some(id));
+            expected.insert(
+                encode_name(INDEX_NAME, &index.name),
+                Some(index_entry_value(table.id, index.id).to_vec()),
+            );
         }
     }
-    let allocator = txn.with_value(PhysicalTable::Meta, NEXT_OBJECT_ID, |value| {
-        decode_id(value.ok_or_else(|| Error::corrupt("missing object allocator"))?)
-    })?;
+    let allocator = next_object_id(txn)?;
     if object_ids.iter().any(|id| *id >= allocator) {
         return Err(Error::corrupt("object allocator is behind the catalog"));
     }

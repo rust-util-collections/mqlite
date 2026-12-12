@@ -19,7 +19,6 @@ use crate::txn::TxnView;
 use crate::{Database, DatabaseOptions, Error, ErrorKind, Mode, Result, WriteWait};
 
 const MAGIC: &[u8] = b"mqlite-logical-v1";
-const DESCRIPTOR_LIMIT: usize = 1024 * 1024;
 const ROW: u8 = 1;
 const END: u8 = 0;
 
@@ -283,7 +282,7 @@ impl Database {
         let mut last_id = 0;
         let mut metadata_bytes = 0usize;
         for _ in 0..table_count {
-            let bytes = decoder.blob(budget.min(DESCRIPTOR_LIMIT))?;
+            let bytes = decoder.blob(budget.min(catalog::MAX_DESCRIPTOR_BYTES))?;
             metadata_bytes = metadata_bytes
                 .saturating_add(bytes.len())
                 .saturating_add(64);

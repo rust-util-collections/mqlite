@@ -4,7 +4,7 @@ use sqlparser::ast;
 
 use super::expressions::{Binder, Scope, assignment, sql_type};
 use super::{BoundStatement, reject_duplicate_columns};
-use crate::catalog::{CatalogView, Column, ForeignKey, Index, Table};
+use crate::catalog::{self, CatalogView, Column, ForeignKey, Index, Table};
 use crate::expr::Expr;
 use crate::types::SqlType;
 use crate::{Error, ErrorKind, Result, sql};
@@ -27,16 +27,10 @@ pub(super) fn create_table(
         return Err(Error::not_implemented("CREATE TABLE modifiers"));
     }
     let name = sql::object_name(&create.name)?;
-    if catalog.relation_exists(&name)? {
-        if create.if_not_exists {
-            return Ok(BoundStatement::Noop);
-        }
-        return Err(Error::new(
-            ErrorKind::DuplicateObject,
-            format!("table {name:?} already exists"),
-        ));
+    if !catalog.ensure_new_relation("table", &name, create.if_not_exists)? {
+        return Ok(BoundStatement::Noop);
     }
-    if create.columns.is_empty() || create.columns.len() > 1024 {
+    if create.columns.is_empty() || create.columns.len() > catalog::MAX_TABLE_COLUMNS {
         return Err(Error::new(
             ErrorKind::InvalidArgument,
             "a table must have 1 to 1024 columns",
@@ -208,7 +202,7 @@ pub(super) fn create_table(
                 let list = fk
                     .columns
                     .iter()
-                    .map(|name| column(&columns, &sql::identifier_checked(name)?))
+                    .map(|name| catalog::find_column(&columns, &sql::identifier_checked(name)?))
                     .collect::<Result<Vec<_>>>()?;
                 reject_duplicate_columns(&list)?;
                 let explicit = fk.name.as_ref().map(sql::identifier_checked).transpose()?;
@@ -388,18 +382,6 @@ fn checked_expr(check: &ast::CheckConstraint) -> Result<&ast::Expr> {
     }
 }
 
-fn column(columns: &[Column], name: &str) -> Result<usize> {
-    columns
-        .iter()
-        .position(|col| col.name == name)
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::ColumnNotFound,
-                format!("column {name:?} does not exist"),
-            )
-        })
-}
-
 fn index_columns(indexes: &[ast::IndexColumn], columns: &[Column]) -> Result<Vec<usize>> {
     let mut result = Vec::new();
     for index in indexes {
@@ -418,7 +400,10 @@ fn index_columns(indexes: &[ast::IndexColumn], columns: &[Column]) -> Result<Vec
         let ast::Expr::Identifier(name) = &index.column.expr else {
             return Err(Error::not_implemented("expression indexes"));
         };
-        result.push(column(columns, &sql::identifier_checked(name)?)?);
+        result.push(catalog::find_column(
+            columns,
+            &sql::identifier_checked(name)?,
+        )?);
     }
     reject_duplicate_columns(&result)?;
     Ok(result)
@@ -519,14 +504,8 @@ pub(super) fn create_index(
     let name = match &create.name {
         Some(name) => {
             let name = sql::object_name(name)?;
-            if catalog.relation_exists(&name)? {
-                if create.if_not_exists {
-                    return Ok(BoundStatement::Noop);
-                }
-                return Err(Error::new(
-                    ErrorKind::DuplicateObject,
-                    format!("index {name:?} already exists"),
-                ));
+            if !catalog.ensure_new_relation("index", &name, create.if_not_exists)? {
+                return Ok(BoundStatement::Noop);
             }
             name
         }
