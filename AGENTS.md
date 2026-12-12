@@ -8,12 +8,12 @@ Invoke skills from the checkout. The user's request determines which edits, comm
 
 | Invocation | Result |
 |---|---|
-| [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) | Reconcile repository documentation and skill instructions with their sources. Optional paths narrow the pass. |
-| [`$x-review staged`](.agents/skills/x-review/SKILL.md) | Inspect the index snapshot, update [`docs/audit.md`](docs/audit.md) without committing, and report confirmed findings in the response. |
-| [`$x-fix`](.agents/skills/x-fix/SKILL.md) | Verify open audit entries and commit repairs locally. An optional finding ID selects one entry. |
-| [`$x-commit src/session.rs tests/transactions.rs`](.agents/skills/x-commit/SKILL.md) | Validate and commit the intended changes under the selected paths. |
-| [`$x-overhaul all`](.agents/skills/x-overhaul/SKILL.md) | Reconcile documentation, review the repository, commit verified repairs and tag any patch release due locally. |
-| [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) | Merge duplicated and redundant code into its owner without changing behavior. A path or module narrows the pass. |
+| [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) | Reconcile repository documentation and skill instructions vertically by owning topic, committing each validated unit locally (versions unchanged). Optional paths narrow the pass. |
+| [`$x-review staged`](.agents/skills/x-review/SKILL.md) | Inspect the index snapshot vertically by objective category (security last), incrementally update [`docs/audit.md`](docs/audit.md) after each category without committing, and report confirmed findings. |
+| [`$x-fix`](.agents/skills/x-fix/SKILL.md) | Verify open audit entries vertically by category (security last) and commit each verified root-cause repair locally one by one. An optional finding ID selects one entry. |
+| [`$x-commit src/session.rs tests/transactions.rs`](.agents/skills/x-commit/SKILL.md) | Validate and commit intended changes under the selected paths incrementally, one root-cause unit at a time. |
+| [`$x-overhaul all`](.agents/skills/x-overhaul/SKILL.md) | Vertically reconcile docs, review, repair, and commit one category at a time (security last), then run the final gate and tag any patch release due locally. |
+| [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) | Merge duplicated and redundant code into its owner cluster by cluster without changing behavior, committing each validated cluster locally (versions unchanged). A path or module narrows the pass. |
 
 Review and overhaul default to the latest commit. The [workflow guide](docs/ai/workflows.md) defines Git scopes, ownership and validation.
 

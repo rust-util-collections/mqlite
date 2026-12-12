@@ -18,6 +18,27 @@ Use the rows touched by the selected change. Unit tests sit alongside their modu
 | [MMDB adapter](../../src/storage/mmdb_store.rs), [read caches](../../src/storage/mmdb_cache.rs), [limits and stats](../../src/storage/mod.rs) | Trace absent-key and range dependencies, conflicts within a commit group, durable publication before reply, and exhaustion of each memory budget. [Commit ordering](../reference/transactions.md#commit-ordering) |
 | [Database](../../src/database.rs), [backup](../../src/storage/backup.rs), [logical transfer](../../src/logical.rs) | Check exclusive creation, source availability, rename and parent-directory sync, receipts, both directions of index consistency and the restored allocator watermark. [File lifecycle](../reference/lifecycle.md) |
 
+## Vertical category order
+
+Execute reviews, repairs, and overhauls **vertically, one fine-grained objective
+category end-to-end at a time**, keeping all security-related categories last in
+ascending adversarial order:
+
+1. **Documentation, contracts & metadata** — guides, SQL/API specs, examples, and skill metadata.
+2. **API, SQL semantics & boundaries** — session/cursor APIs, parser, planner, expressions, executor, catalog/FK invariants, and placeholders.
+3. **Persistence, compatibility & crash recovery** — atomic row/index/FK updates, commit receipts, backup/rename/dir-sync lifecycle, logical transfer, allocator watermarks, and physical format compatibility.
+4. **Error handling & resource lifecycle** — typed errors, late cursor errors, savepoint/nested rollback cleanup, memory/cache budget exhaustion, and handle/temp-file cleanup.
+5. **Concurrency & ordering** — transaction admission, cancellation, pinned MVCC snapshots, absent-key/range dependencies, commit-group conflicts, and lock order.
+6. **Performance, test fidelity & build/CI** — quantified query/storage regressions, regression & PostgreSQL differential coverage, `#[allow(...)]`, and `make ci` parity.
+7. **Security I — Memory & aliasing safety (`unsafe`)** — any `unsafe` blocks, FFI/raw pointers, `Send`/`Sync`, provenance, and `// SAFETY:` invariants.
+8. **Security II — Data storage, decoding & untrusted-record safety** — malformed SQL inputs, corrupted/truncated rows, codec frames, or backup/transfer payloads, integer/length/offset overflow & narrowing checks, and bounded decoding.
+9. **Security III — Isolation, privilege & adversarial boundary safety (last)** — path traversal, symlink/FIFO/device substitution on DB/backup paths, exclusive-creation/lock/permission boundaries, secret/env hygiene, and any external-tooling boundary surfaces.
+
+In standalone `$x-review`, update [`docs/audit.md`](../audit.md) incrementally
+upon finishing each category (without committing). In `$x-fix` and
+`$x-overhaul`, repair, validate, and commit **one root cause immediately at a
+time** within each category before advancing to the next finding or category.
+
 ## Audit dispositions
 
 - Give each new confirmed root cause a stable ID such as `MQ-0001`. Check existing IDs, including resolved IDs in Git history, before allocating the next one.

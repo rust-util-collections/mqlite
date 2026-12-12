@@ -37,6 +37,7 @@ git ls-files --others --exclude-standard
 - In a partially staged file, select the staged unit first unless the request identifies other hunks. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths.
 - Check the candidate against the intended unit before committing it.
 - Group a repair with its regression, contract documentation and audit disposition.
+- Commit each validated root-cause fix, documentation topic, or deduplication cluster **immediately as work progresses**—never accumulate edits across multiple issues or categories in the working tree to classify at the end. For `staged` or `worktree` overhauls, settle and commit coherent owned units one by one first before running the vertical category passes.
 - An explicit `$x-overhaul` invocation authorizes the [local patch version and tag](#patch-version-and-tag). Other version or tag changes, pushing, publishing and rewriting history require separate instructions.
 
 ### Isolate an already-staged change
