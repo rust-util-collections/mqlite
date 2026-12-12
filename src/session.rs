@@ -221,21 +221,13 @@ impl Connection {
                 .table_names()
                 .map_err(|error| txn.fail(error));
         }
-        let mut txn = self.database.begin(
-            Mode::ReadOnly,
-            self.write_wait,
-            self.cancellation.as_ref(),
-            Some(&self._registration),
-        )?;
+        let txn = self.begin_autocommit(Mode::ReadOnly)?;
         match CatalogView::new(&txn).table_names() {
             Ok(names) => {
                 txn.commit()?;
                 Ok(names)
             }
-            Err(error) => {
-                let error = txn.fail(error);
-                Err(error.after_rollback(txn.rollback()))
-            }
+            Err(error) => Err(txn.abort(error)),
         }
     }
 
@@ -258,6 +250,16 @@ impl Connection {
         })
     }
 
+    fn begin_autocommit(&self, mode: Mode) -> Result<TxnView> {
+        begin_txn(
+            &self.database,
+            mode,
+            self.write_wait,
+            self.cancellation.as_ref(),
+            &self._registration,
+        )
+    }
+
     fn begin(&mut self, mode: Mode) -> Result<()> {
         if self.active.is_some() {
             return Err(Error::new(
@@ -265,12 +267,7 @@ impl Connection {
                 "a transaction is already active",
             ));
         }
-        self.active = Some(self.database.begin(
-            mode,
-            self.write_wait,
-            self.cancellation.as_ref(),
-            Some(&self._registration),
-        )?);
+        self.active = Some(self.begin_autocommit(mode)?);
         self.last_completion = Some(Completion::Begin);
         Ok(())
     }
@@ -329,18 +326,10 @@ impl Connection {
                     self.last_stats = stats;
                     Ok(affected)
                 } else {
-                    let mut txn = self.database.begin(
-                        mode,
-                        self.write_wait,
-                        self.cancellation.as_ref(),
-                        Some(&self._registration),
-                    )?;
+                    let mut txn = self.begin_autocommit(mode)?;
                     let (affected, stats) = match execute_in(&statement, args, mode, &mut txn) {
                         Ok(result) => result,
-                        Err(error) => {
-                            let error = txn.fail(error);
-                            return Err(error.after_rollback(txn.rollback()));
-                        }
+                        Err(error) => return Err(txn.abort(error)),
                     };
                     txn.commit()?;
                     self.last_stats = stats;
@@ -356,16 +345,12 @@ impl Connection {
         }
     }
 
-    pub fn query<'q>(&mut self, input: impl Into<Input<'q>>, args: Params<'_>) -> Result<Rows<'_>> {
-        self.query_internal(input.into(), args, false)
-    }
-
-    fn query_internal<'q>(
+    fn resolve_query<'q>(
         &mut self,
         input: Input<'q>,
         args: Params<'_>,
         read_only: bool,
-    ) -> Result<Rows<'_>> {
+    ) -> Result<(Resolved<'q>, Mode)> {
         self.last_completion = None;
         self.last_stats = StatementStats::default();
         let statement = self.resolve(input, args)?;
@@ -385,6 +370,11 @@ impl Connection {
                 )));
             }
         };
+        Ok((statement, mode))
+    }
+
+    pub fn query<'q>(&mut self, input: impl Into<Input<'q>>, args: Params<'_>) -> Result<Rows<'_>> {
+        let (statement, mode) = self.resolve_query(input.into(), args, false)?;
         let Self {
             active,
             database,
@@ -407,18 +397,16 @@ impl Connection {
                 })
             }
             None => {
-                let mut txn = database.begin(
+                let mut txn = begin_txn(
+                    database,
                     mode,
                     *write_wait,
                     cancellation.as_ref(),
-                    Some(_registration),
+                    _registration,
                 )?;
                 let cursor = match query_in(&statement, args, mode, &mut txn) {
                     Ok(cursor) => cursor,
-                    Err(error) => {
-                        let error = txn.fail(error);
-                        return Err(error.after_rollback(txn.rollback()));
-                    }
+                    Err(error) => return Err(txn.abort(error)),
                 };
                 let owner = match mode {
                     Mode::ReadOnly => CursorOwner::Snapshot(txn),
@@ -441,22 +429,7 @@ impl Connection {
         input: impl Into<Input<'q>>,
         args: Params<'_>,
     ) -> Result<Option<OwnedRow>> {
-        let input = input.into();
-        self.last_completion = None;
-        self.last_stats = StatementStats::default();
-        let statement = self.resolve(input, args)?;
-        let mode = match statement.parsed().class() {
-            StatementClass::Data {
-                mode,
-                returns_rows: true,
-            } if *mode == Mode::ReadOnly => *mode,
-            _ => {
-                return Err(self.statement_error(Error::new(
-                    ErrorKind::InvalidArgument,
-                    "query_optional requires a read-only query",
-                )));
-            }
-        };
+        let (statement, mode) = self.resolve_query(input.into(), args, true)?;
         let Self {
             active,
             database,
@@ -468,10 +441,7 @@ impl Connection {
         } = self;
         match active {
             Some(txn) => {
-                if let Err(error) = validate_mode(txn, mode) {
-                    return Err(txn.fail(error));
-                }
-                let plan = match statement.plan_handle(txn, args) {
+                let plan = match plan_in(&statement, args, mode, txn) {
                     Ok(plan) => plan,
                     Err(error) => return Err(txn.fail(error)),
                 };
@@ -496,18 +466,16 @@ impl Connection {
                 rows.take_optional()
             }
             None => {
-                let mut txn = database.begin(
+                let mut txn = begin_txn(
+                    database,
                     mode,
                     *write_wait,
                     cancellation.as_ref(),
-                    Some(_registration),
+                    _registration,
                 )?;
-                let plan = match statement.plan_handle(&mut txn, args) {
+                let plan = match plan_in(&statement, args, mode, &mut txn) {
                     Ok(plan) => plan,
-                    Err(error) => {
-                        let error = txn.fail(error);
-                        return Err(error.after_rollback(txn.rollback()));
-                    }
+                    Err(error) => return Err(txn.abort(error)),
                 };
                 if let Some(outcome) = exec::try_query_optional(plan.as_ref(), args, &txn) {
                     return match outcome {
@@ -516,18 +484,12 @@ impl Connection {
                             *last_stats = stats;
                             Ok(row)
                         }
-                        Err(error) => {
-                            let error = txn.fail(error);
-                            Err(error.after_rollback(txn.rollback()))
-                        }
+                        Err(error) => Err(txn.abort(error)),
                     };
                 }
                 let cursor = match exec::query(plan, args, &mut txn) {
                     Ok(cursor) => cursor,
-                    Err(error) => {
-                        let error = txn.fail(error);
-                        return Err(error.after_rollback(txn.rollback()));
-                    }
+                    Err(error) => return Err(txn.abort(error)),
                 };
                 let mut rows = Rows {
                     cursor,
@@ -696,6 +658,16 @@ fn physical_plan(
     plan::plan(plan::bind(parsed, args, &catalog)?)
 }
 
+fn begin_txn(
+    database: &Database,
+    mode: Mode,
+    write_wait: WriteWait,
+    cancellation: Option<&CancellationToken>,
+    registration: &ConnectionPermit,
+) -> Result<TxnView> {
+    database.begin(mode, write_wait, cancellation, Some(registration))
+}
+
 fn validate_mode(txn: &TxnView, mode: Mode) -> Result<()> {
     txn.check_active()?;
     if mode == Mode::ReadWrite {
@@ -704,14 +676,23 @@ fn validate_mode(txn: &TxnView, mode: Mode) -> Result<()> {
     Ok(())
 }
 
+fn plan_in<'a>(
+    statement: &'a Resolved<'_>,
+    args: Params<'_>,
+    mode: Mode,
+    view: &mut TxnView,
+) -> Result<PlanHandle<'a>> {
+    validate_mode(view, mode)?;
+    statement.plan_handle(view, args)
+}
+
 fn execute_in(
     statement: &Resolved<'_>,
     args: Params<'_>,
     mode: Mode,
     view: &mut TxnView,
 ) -> Result<(u64, StatementStats)> {
-    validate_mode(view, mode)?;
-    let plan = statement.plan_handle(view, args)?;
+    let plan = plan_in(statement, args, mode, view)?;
     exec::execute(plan.as_ref(), args, view)
 }
 
@@ -721,8 +702,7 @@ fn query_in(
     mode: Mode,
     view: &mut TxnView,
 ) -> Result<Cursor> {
-    validate_mode(view, mode)?;
-    let plan = statement.plan_handle(view, args)?;
+    let plan = plan_in(statement, args, mode, view)?;
     exec::query(plan, args, view)
 }
 
@@ -742,16 +722,21 @@ enum CursorOwner<'executor> {
     Detached,
 }
 
+impl CursorOwner<'_> {
+    fn view(&self) -> Option<&TxnView> {
+        match self {
+            Self::Snapshot(view) => Some(view),
+            Self::Transaction(view) => Some(view),
+            Self::Detached => None,
+        }
+    }
+}
+
 impl Rows<'_> {
     /// Lend the current row until the cursor advances or is dropped.
     pub fn next_row(&mut self) -> Result<Option<RowRef<'_>>> {
         let Self { cursor, owner, .. } = self;
-        let view = match owner {
-            CursorOwner::Snapshot(view) => Some(&*view),
-            CursorOwner::Transaction(view) => Some(&**view),
-            CursorOwner::Detached => None,
-        };
-        match cursor.next(view) {
+        match cursor.next(owner.view()) {
             Ok(Some(row)) => Ok(Some(row)),
             Ok(None) => {
                 release_owner(owner)?;
@@ -763,12 +748,7 @@ impl Rows<'_> {
 
     fn take_optional(&mut self) -> Result<Option<OwnedRow>> {
         let Self { cursor, owner, .. } = self;
-        let view = match owner {
-            CursorOwner::Snapshot(view) => Some(&*view),
-            CursorOwner::Transaction(view) => Some(&**view),
-            CursorOwner::Detached => None,
-        };
-        match cursor.take_optional(view) {
+        match cursor.take_optional(owner.view()) {
             Ok(row) => {
                 release_owner(owner)?;
                 Ok(row)
@@ -801,12 +781,10 @@ fn fail_owner(owner: &mut CursorOwner<'_>, error: Error) -> Error {
     match owner {
         CursorOwner::Transaction(txn) => txn.fail(error),
         CursorOwner::Snapshot(_) => {
-            let CursorOwner::Snapshot(mut txn) = std::mem::replace(owner, CursorOwner::Detached)
-            else {
+            let CursorOwner::Snapshot(txn) = std::mem::replace(owner, CursorOwner::Detached) else {
                 unreachable!()
             };
-            let error = txn.fail(error);
-            error.after_rollback(txn.rollback())
+            txn.abort(error)
         }
         CursorOwner::Detached => error,
     }

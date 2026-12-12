@@ -128,6 +128,11 @@ impl TxnView {
         error
     }
 
+    pub(crate) fn abort(mut self, error: Error) -> Error {
+        let error = self.fail(error);
+        error.after_rollback(self.rollback())
+    }
+
     pub(crate) fn commit(mut self) -> Result<()> {
         if self.failed {
             self.finish(false)?;

@@ -77,16 +77,13 @@ impl Database {
 
     /// Verify logical catalog, row, primary key, secondary index and constraint consistency.
     pub fn check_integrity(&self) -> Result<IntegrityReport> {
-        let mut tx = self.begin(Mode::ReadOnly, WriteWait::NoWait, None, None)?;
+        let tx = self.begin(Mode::ReadOnly, WriteWait::NoWait, None, None)?;
         match crate::exec::verify(&tx) {
             Ok(report) => {
                 tx.commit()?;
                 Ok(report)
             }
-            Err(error) => {
-                let error = tx.fail(error);
-                Err(error.after_rollback(tx.rollback()))
-            }
+            Err(error) => Err(tx.abort(error)),
         }
     }
 
@@ -138,20 +135,21 @@ impl Database {
         Self::open(target, options)
     }
 
-    /// Drain native checkpoint work after active connections have been released.
-    pub fn checkpoint(&self) -> Result<()> {
+    fn with_maintenance<T>(&self, op: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let permit = self.0.admission.maintenance(WriteWait::NoWait)?;
-        let result = self.0.store.checkpoint();
+        let result = op(&self.0.store);
         permit.resume(result.is_ok());
         result
     }
 
+    /// Drain native checkpoint work after active connections have been released.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.with_maintenance(Store::checkpoint)
+    }
+
     /// Compact the native directory after the last connection has been released.
     pub fn compact(&self) -> Result<bool> {
-        let permit = self.0.admission.maintenance(WriteWait::NoWait)?;
-        let result = self.0.store.compact();
-        permit.resume(result.is_ok());
-        result
+        self.with_maintenance(Store::compact)
     }
 
     pub(crate) fn register(&self) -> Result<ConnectionPermit> {
