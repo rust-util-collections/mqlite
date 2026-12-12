@@ -19,7 +19,7 @@ git ls-files --others --exclude-standard
 | Scope | Evidence |
 |---|---|
 | Omitted, `HEAD`, or a commit ID | Review that commit against its first parent. Use the empty tree as the base for a root commit. |
-| Positive integer `N` | Review the last N commits on the first-parent chain as one change. If the oldest selected commit is the root, compare with the empty tree. |
+| Positive integer `N` | Review the last N commits on the first-parent chain as one change (`1 <= N <= count` from `git rev-list --first-parent --count HEAD`). When `N` equals that count, compare with the empty tree only if the oldest selected commit is genuinely parentless. |
 | `A..B` | Resolve A and B as commits. Use `git diff A B` for endpoint changes and `git log A..B` for context. |
 | `staged` | Use `git diff --cached`. Read selected files, callers and tests from index blobs via `git show :path` or export the full index to a fresh directory. Run staged checks in that snapshot when the worktree differs. |
 | `worktree` | Use `git diff HEAD` and read intended untracked files listed by `git ls-files --others --exclude-standard`. |
@@ -27,7 +27,7 @@ git ls-files --others --exclude-standard
 
 - For an integer token use count semantics. To select an all-digit commit ID, append `^{commit}` to the ID.
 - Verify that each revision resolves to a commit with `git rev-parse --verify --end-of-options` and a quoted commit expression.
-- Report invalid scopes or counts outside the available history.
+- Stop before any review or overhaul work when a requested scope cannot be honored—including unknown options, unresolvable revisions, counts outside the available first-parent history, or a shallow boundary commit that still records a parent—and report the rejection instead of clamping, substituting or widening the scope.
 - For `all`, track coverage by subsystem, including archived reports, fixtures and tooling.
 
 ## Preserve the selected changes

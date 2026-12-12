@@ -34,10 +34,10 @@ ascending adversarial order:
 8. **Security II — Data storage, decoding & untrusted-record safety** — malformed SQL inputs, corrupted/truncated rows, codec frames, or backup/transfer payloads, integer/length/offset overflow & narrowing checks, and bounded decoding.
 9. **Security III — Isolation, privilege & adversarial boundary safety (last)** — path traversal, symlink/FIFO/device substitution on DB/backup paths, exclusive-creation/lock/permission boundaries, secret/env hygiene, and any external-tooling boundary surfaces.
 
-In standalone `$x-review`, update [`docs/audit.md`](../audit.md) incrementally
-upon finishing each category (without committing). In `$x-fix` and
-`$x-overhaul`, repair, validate, and commit **one root cause immediately at a
-time** within each category before advancing to the next finding or category.
+In standalone `$x-review`, update [`docs/audit.md`](../audit.md) upon finishing
+each category without committing. In `$x-fix` and `$x-overhaul`, repair,
+validate, and commit **one root cause immediately at a time** within each
+category before advancing to the next finding or category.
 
 ## Audit dispositions
 
@@ -51,6 +51,6 @@ time** within each category before advancing to the next finding or category.
 
 Registry handling follows these rules:
 
-- A standalone review updates [`docs/audit.md`](../audit.md) without committing—appending confirmed findings to **Open** in severity order and reconciling entries covered by the selected scope—and summarizes added, revised or removed entries in its response. Response-only reporting applies only when a repository has no registry.
+- A standalone review updates [`docs/audit.md`](../audit.md) incrementally after each category without committing—appending confirmed findings to **Open** in severity order, reconciling entries covered by the selected scope, and keeping `*None.*` in empty `Open`, `Won't Fix` and `Rejected` sections—then summarizes added, revised or removed entries in its response. Response-only reporting applies only when a repository has no registry.
 - Preserve registry hunks owned by other work. When those edits cannot be separated, report the finding and the proposed entry instead of changing the file.
 - A commit that fixes or accepts an entry includes that entry's disposition.
