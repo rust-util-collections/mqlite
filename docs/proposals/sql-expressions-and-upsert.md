@@ -1,6 +1,6 @@
 # Targeted upsert, table discovery and SQL expressions
 
-Implemented in the working source after mqlite 0.1.1. This proposal records the decisions motivated by roami-server and TTstack. PostgreSQL 18 supplies the reference SQL behavior. The [SQL manual](../sql.md) describes the implemented forms.
+Implemented after mqlite 0.1.1 and released in 0.1.2. This proposal records the decisions motivated by roami-server and TTstack. PostgreSQL 18 supplies the reference SQL behavior. The [SQL manual](../sql.md) describes the implemented forms.
 
 ## Implementation scope
 

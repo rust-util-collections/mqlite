@@ -1,6 +1,6 @@
 # mqlite SQL manual
 
-This manual describes the SQL in the current checkout. Targeted conflict updates, integer extrema, scalar fallbacks and membership lists were added after the 0.1.1 release. The examples build a project and task list in a fresh database. Run each statement separately on the same connection.
+This manual describes the SQL in the current checkout. Targeted conflict updates, integer extrema, scalar fallbacks and membership lists were added in 0.1.2. The examples build a project and task list in a fresh database. Run each statement separately on the same connection.
 
 - [Types and expressions](#types-and-expressions)
 - [Tables and indexes](#tables-and-indexes)
@@ -50,7 +50,7 @@ Use these naming rules:
 
 - Use unqualified names for tables and indexes.
 - Unquoted identifiers fold ASCII letters to lowercase.
-- Double quotes preserve the spelling of an identifier, as in `"TaskID"`.
+- Double quotes preserve the spelling of an identifier, as in `"TaskID"`. Identifiers must be non-empty and cannot contain a NUL byte.
 - In queries, use `table.column` for an unaliased table and `alias.column` for an aliased one.
 
 | Expression | Behavior |
@@ -71,15 +71,15 @@ Use these naming rules:
 
 Use `x IN (v1, v2, ...)` or `x NOT IN (v1, v2, ...)` in those same contexts:
 
-- Supply at least one scalar literal or parameter, optionally parenthesized or explicitly cast.
-- A match gives true for `IN`; with no match, a NULL comparison gives unknown. Otherwise the result is false.
+- Supply at least one scalar literal (including signed integer and typed string literals) or parameter, optionally parenthesized or explicitly cast.
+- The left expression is evaluated once and every list item is evaluated per row. A match gives true for `IN`; with no match, a NULL comparison gives unknown. Otherwise the result is false.
 - `NOT IN` negates true and false and preserves unknown. For example, `2 IN (NULL, 2)` is true and `2 NOT IN (3, NULL)` is unknown.
 
 Casts follow these rules:
 
 - Write a cast as `CAST(expression AS type)` or `expression::type`. A typed string literal such as `INTEGER '42'` also converts the enclosed text. A cast of NULL yields NULL.
 - You can convert between integer widths if the value fits, and between `TEXT` and each of the other types. Integer text casts accept optional `0x`, `0o` or `0b` prefixes and single `_` digit separators.
-- Boolean text accepts case-insensitive unambiguous prefixes of `true`, `false`, `yes`, `no`, `on`, `off`, as well as `1` and `0`.
+- Boolean text accepts case-insensitive unambiguous prefixes of `true`, `false`, `yes`, `no`, `on`, `off`, as well as `1` and `0`. Integer and Boolean text casts trim leading and trailing ASCII whitespace, including vertical tabs.
 - A cast between `BOOLEAN` and `INTEGER` maps false to 0 and true to 1. Casting any nonzero `INTEGER` to `BOOLEAN` yields true.
 - For binary input use text beginning with `\x` followed by pairs of hex digits, or plain text without backslashes for its UTF-8 bytes. Converting `BYTEA` to `TEXT` produces lowercase hex with a `\x` prefix.
 
@@ -108,9 +108,9 @@ column_definition = column_name type [column_option ...]
 | Definition | How it applies |
 |---|---|
 | `NULL`, `NOT NULL` | Column options controlling whether a column accepts NULL. |
-| `DEFAULT expression` | An omitted insert column receives its default, or NULL if it has none. The expression can use literals, casts and arithmetic and must be assignable to the column. It is evaluated independently of other columns and parameters. Supplying NULL explicitly supplies that value. |
+| `DEFAULT expression` | An omitted insert column receives its default, or NULL if it has none. The expression can use literals, casts and operators (excluding columns, parameters, aggregates, `COALESCE` and `IN`) and must be assignable to the column. Supplying NULL explicitly supplies that value. |
 | `PRIMARY KEY`, `UNIQUE` | Apply to a column, or use `PRIMARY KEY (a, b)` or `UNIQUE (a, b)` at table level. For ordinary unique keys, rows can repeat a key containing NULL. Use `CONSTRAINT name PRIMARY KEY ...` or `CONSTRAINT name UNIQUE ...` to name the key. |
-| `CHECK (predicate)` | A column or table constraint evaluated against the row. False rejects the row. True and unknown pass. Explicit `CONSTRAINT name` names on a table must be distinct. |
+| `CHECK (predicate)` | A column or table constraint evaluated against the row (excluding parameters, aggregates, `COALESCE` and `IN`). False rejects the row. True and unknown pass. Explicit `CONSTRAINT name` names on a table must be distinct. |
 | `REFERENCES parent [(columns)]` | Column-level foreign key. The table form is `FOREIGN KEY (columns) REFERENCES parent [(columns)]`. Create the parent first. Reference its entire primary key with matching column types. Omitting the parent column list selects its primary key in declared order. |
 
 - Foreign keys use `MATCH SIMPLE`. A NULL in any child-key column skips the parent lookup; otherwise a matching parent row must exist.
@@ -163,7 +163,7 @@ conflict_action = DO NOTHING | DO UPDATE SET column = expression [, column = exp
 ```
 
 - With a column list, supply one value per listed column. With no list, supply one per table column in declaration order.
-- Each values expression can use literals and parameters.
+- Each values expression can use any supported scalar expression without column references or aggregates (including literals, parameters, casts, operators, `COALESCE` and `IN`); explicit `VALUES ROW(...)` syntax is not supported.
 - A conflict target must name the columns of a primary key or a unique key.
 - `DO NOTHING` skips an input that conflicts on the target and contributes zero to the affected count. A conflict solely on a different unique key raises a unique violation.
 
