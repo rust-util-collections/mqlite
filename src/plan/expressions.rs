@@ -374,11 +374,8 @@ impl<'a> Binder<'a> {
             }
             _ => return Err(Error::not_implemented("literal kind")),
         };
-        if matches!(&value, Value::Text(text) if text.contains('\0')) {
-            return Err(Error::new(
-                ErrorKind::InvalidParameter,
-                "TEXT cannot contain a NUL byte",
-            ));
+        if let Value::Text(text) = &value {
+            crate::types::check_text_nul(text)?;
         }
         Ok(Expr::literal(value))
     }

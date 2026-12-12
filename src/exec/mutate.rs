@@ -17,7 +17,6 @@ use crate::storage::{
     },
 };
 use crate::txn::TxnView;
-use crate::types::SqlType;
 use crate::{Error, ErrorKind, Params, Result, Value};
 
 pub(super) struct Mutation {
@@ -764,11 +763,6 @@ fn prevent_orphans(
     Ok(())
 }
 
-#[inline]
-fn is_fixed_type(ty: SqlType) -> bool {
-    matches!(ty, SqlType::Boolean | SqlType::Integer | SqlType::BigInt)
-}
-
 fn can_raw_patch_point(
     table: &Table,
     statement: &Modify,
@@ -779,7 +773,7 @@ fn can_raw_patch_point(
         return false;
     }
     for &(col, _) in assignments {
-        if !is_fixed_type(table.types[col]) {
+        if !table.types[col].is_fixed() {
             return false;
         }
     }

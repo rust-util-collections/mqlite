@@ -483,7 +483,7 @@ pub(crate) fn encode_row_with_layout(
             Value::Null => {
                 let bit = slot.null_bit as usize;
                 out[bit / 8] |= 1 << (bit % 8);
-                if matches!(slot.ty, SqlType::Text | SqlType::Bytea) {
+                if !slot.ty.is_fixed() {
                     let dir_off = layout.var_dir_offset + (slot.offset_or_var as usize) * 4;
                     out[dir_off..dir_off + 4].copy_from_slice(&cur_var_end.to_le_bytes());
                 }

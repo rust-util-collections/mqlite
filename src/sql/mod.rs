@@ -50,14 +50,10 @@ impl ParsedStatement {
                 ),
             ));
         }
-        if params
-            .iter()
-            .any(|param| matches!(param, crate::ValueRef::Text(text) if text.contains('\0')))
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidParameter,
-                "TEXT cannot contain a NUL byte",
-            ));
+        for param in params {
+            if let crate::ValueRef::Text(text) = param {
+                crate::types::check_text_nul(text)?;
+            }
         }
         Ok(())
     }

@@ -16,12 +16,7 @@ use crate::{Error, ErrorKind, Params, Result, Value, ValueRef};
 
 fn clone_params_bounded(params: Params<'_>, cap: usize) -> Result<Vec<Value>> {
     let total = params.iter().try_fold(0usize, |acc, param| {
-        let payload = match *param {
-            ValueRef::Text(text) => text.len(),
-            ValueRef::Bytea(bytes) => bytes.len(),
-            _ => 0,
-        };
-        acc.checked_add(size_of::<Value>().saturating_add(payload))
+        acc.checked_add(param.owned_size())
             .ok_or_else(|| Error::new(ErrorKind::ResourceLimit, "row memory size overflow"))
     })?;
     budget(total, cap)?;
@@ -1216,16 +1211,6 @@ fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
     compare_order_slices(&a.order, &b.order, terms)
 }
 
-#[inline]
-fn param_owned_size(param: ValueRef<'_>) -> usize {
-    let extra = match param {
-        ValueRef::Text(s) => s.len(),
-        ValueRef::Bytea(b) => b.len(),
-        _ => 0,
-    };
-    size_of::<Value>().saturating_add(extra)
-}
-
 struct RankedRow<'a> {
     row: OutputRow,
     terms: &'a [Order],
@@ -1307,9 +1292,7 @@ fn top_n(
             let elem_size = match &expr.kind {
                 crate::expr::ExprKind::Literal(v) => v.owned_size(),
                 crate::expr::ExprKind::Column(c) if *c < values.len() => values[*c].owned_size(),
-                crate::expr::ExprKind::Parameter(p) if *p < params.len() => {
-                    param_owned_size(params[*p])
-                }
+                crate::expr::ExprKind::Parameter(p) if *p < params.len() => params[*p].owned_size(),
                 _ => {
                     let v = expr.eval(values, params, &[])?;
                     let sz = v.owned_size();
@@ -1790,12 +1773,10 @@ pub(super) fn short_range(
     if width == 0
         || limit > 256
         || max_bytes > txn.statement_limit() / 2
-        || select.projection.iter().any(|expr| {
-            matches!(
-                expr.ty,
-                Some(crate::types::SqlType::Text | crate::types::SqlType::Bytea)
-            )
-        })
+        || select
+            .projection
+            .iter()
+            .any(|expr| expr.ty.is_some_and(|ty| !ty.is_fixed()))
     {
         return Ok(None);
     }
@@ -1825,12 +1806,7 @@ pub(super) fn short_range(
                     .columns
                     .iter()
                     .chain(&table.primary.columns)
-                    .all(|&c| {
-                        !matches!(
-                            table.types[c],
-                            crate::types::SqlType::Text | crate::types::SqlType::Bytea
-                        )
-                    })
+                    .all(|&c| table.types[c].is_fixed())
             }
             _ => false,
         };

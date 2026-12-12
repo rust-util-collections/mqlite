@@ -16,6 +16,22 @@ impl SqlType {
     pub(crate) fn numeric(self) -> bool {
         matches!(self, Self::Integer | Self::BigInt)
     }
+
+    #[inline]
+    pub(crate) fn is_fixed(self) -> bool {
+        matches!(self, Self::Boolean | Self::Integer | Self::BigInt)
+    }
+}
+
+pub(crate) fn check_text_nul(text: &str) -> Result<()> {
+    if text.contains('\0') {
+        Err(Error::new(
+            ErrorKind::InvalidParameter,
+            "TEXT cannot contain a NUL byte",
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// A value that borrows variable-length data from a caller or the current row.
@@ -74,13 +90,19 @@ impl<'a> ValueRef<'a> {
                 ));
             }
         };
-        if matches!(value,Self::Text(text) if text.contains('\0')) {
-            return Err(Error::new(
-                ErrorKind::InvalidParameter,
-                "TEXT cannot contain a NUL byte",
-            ));
+        if let Self::Text(text) = value {
+            check_text_nul(text)?;
         }
         Ok(value)
+    }
+
+    #[inline]
+    pub(crate) fn owned_size(self) -> usize {
+        std::mem::size_of::<Value>().saturating_add(match self {
+            Self::Text(text) => text.len(),
+            Self::Bytea(bytes) => bytes.len(),
+            _ => 0,
+        })
     }
 
     #[inline]
