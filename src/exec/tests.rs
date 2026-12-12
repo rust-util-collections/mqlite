@@ -85,24 +85,31 @@ fn decode_budget_releases_deeper_tables_before_decoding_oversize_candidate() -> 
         Value::Text("w".repeat(1200)),
     ];
     let encoded_wide = encode_row_with_layout(&wide, &table.layout, usize::MAX)?;
-    let mut live_hash = 616usize;
+    let decode_with_release =
+        |encoded: &[u8], cap: usize, initial_live_hash: usize, row: &mut Vec<Value>| {
+            let mut live_hash = initial_live_hash;
+            let initial = cap - live_hash;
+            row.clear();
+            let mut release = || {
+                live_hash = 0;
+                cap
+            };
+            let mut decode_budget = scan::DecodeBudget::expandable(initial, &mut release);
+            let result = scan::decode_checked_row(
+                encoded,
+                &table,
+                &ColumnMask::all(),
+                false,
+                0,
+                &mut decode_budget,
+                row,
+            );
+            (result, live_hash)
+        };
     let cap = 1500usize;
-    let initial = cap - live_hash;
     let mut row = Vec::new();
-    let mut release = || {
-        live_hash = 0;
-        cap
-    };
-    let mut decode_budget = scan::DecodeBudget::expandable(initial, &mut release);
-    scan::decode_checked_row(
-        &encoded_wide,
-        &table,
-        &ColumnMask::all(),
-        false,
-        0,
-        &mut decode_budget,
-        &mut row,
-    )?;
+    let (res, live_hash) = decode_with_release(&encoded_wide, cap, 616, &mut row);
+    res?;
     assert_eq!(live_hash, 0);
     assert!(row_size(&row)? + live_hash <= cap);
 
@@ -117,23 +124,8 @@ fn decode_budget_releases_deeper_tables_before_decoding_oversize_candidate() -> 
     let encoded_medium = encode_row_with_layout(&medium, &table.layout, usize::MAX)?;
     assert!(encoded_medium.len() <= 884);
     assert!(row_size(&medium)? > 884);
-    let mut live_hash = 616usize;
-    let initial = cap - live_hash;
-    row.clear();
-    let mut release_med = || {
-        live_hash = 0;
-        cap
-    };
-    let mut decode_budget = scan::DecodeBudget::expandable(initial, &mut release_med);
-    scan::decode_checked_row(
-        &encoded_medium,
-        &table,
-        &ColumnMask::all(),
-        false,
-        0,
-        &mut decode_budget,
-        &mut row,
-    )?;
+    let (res, live_hash) = decode_with_release(&encoded_medium, cap, 616, &mut row);
+    res?;
     assert_eq!(live_hash, 0);
     assert!(row_size(&row)? + live_hash <= cap);
 
@@ -141,24 +133,8 @@ fn decode_budget_releases_deeper_tables_before_decoding_oversize_candidate() -> 
     //    must reject BEFORE populating `row` (even though encoded bytes <= cap).
     let tight_cap = row_size(&medium)? - 1;
     assert!(encoded_medium.len() <= tight_cap);
-    let mut live_hash = 200usize;
-    let initial = tight_cap - live_hash;
-    row.clear();
-    let mut release_tight = || {
-        live_hash = 0;
-        tight_cap
-    };
-    let mut decode_budget = scan::DecodeBudget::expandable(initial, &mut release_tight);
-    let err = scan::decode_checked_row(
-        &encoded_medium,
-        &table,
-        &ColumnMask::all(),
-        false,
-        0,
-        &mut decode_budget,
-        &mut row,
-    )
-    .unwrap_err();
+    let (res, live_hash) = decode_with_release(&encoded_medium, tight_cap, 200, &mut row);
+    let err = res.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ResourceLimit);
     assert_eq!(live_hash, 0);
     assert!(
@@ -183,31 +159,18 @@ fn create_index_checks_source_entry_before_decoding() -> Result<()> {
     )?;
     drop(c);
     db.close()?;
-    let native = mmdb::DB::open(
-        mmdb::DbOptions::default()
-            .with_create_if_missing(false)
-            .with_adopt_manifest_geometry(true),
-        &path,
-    )
-    .unwrap();
-    let mut iter = native
-        .iter_with_prefix(&[PhysicalTable::Rows as u8], &mmdb::ReadOptions::default())
-        .unwrap();
-    iter.seek_to_first();
-    let key = iter.key().unwrap().to_vec();
-    let mut value = iter.value().unwrap().to_vec();
-    let pos = value.windows(10).position(|w| w == b"xxxxxxxxxx").unwrap();
-    value[pos] = 0;
-    drop(iter);
-    let mut batch = mmdb::WriteBatch::new();
-    batch.put(&key, &value);
-    native
-        .write_with_options(
-            &mmdb::WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
-            batch,
-        )
-        .unwrap();
-    native.close().unwrap();
+    crate::storage::tests::mutate_existing_native(&path, |native, batch| {
+        let mut iter = native
+            .iter_with_prefix(&[PhysicalTable::Rows as u8], &mmdb::ReadOptions::default())
+            .unwrap();
+        iter.seek_to_first();
+        let key = iter.key().unwrap().to_vec();
+        let mut value = iter.value().unwrap().to_vec();
+        let pos = value.windows(10).position(|w| w == b"xxxxxxxxxx").unwrap();
+        value[pos] = 0;
+        drop(iter);
+        batch.put(&key, &value);
+    });
     for cap in [500, 4096] {
         let options = DatabaseOptions {
             statement_memory_limit: cap,

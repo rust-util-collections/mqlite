@@ -75,4 +75,4 @@ pub struct StorageStats {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
