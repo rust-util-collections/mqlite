@@ -79,20 +79,25 @@ pub(crate) fn object_name(name: &ast::ObjectName) -> Result<String> {
     }
 }
 
-/// Returns the normalized identifier, rejecting a NUL byte because it cannot be
-/// represented in returned `TEXT` and would invalidate a stored descriptor.
-/// Only parsed identifier positions reach this check; string literals retain
-/// their `InvalidParameter` classification in the binder.
-pub(crate) fn identifier_checked(ident: &ast::Ident) -> Result<String> {
-    let value = identifier(ident);
+fn reject_identifier_nul(value: &str) -> Result<()> {
     if value.contains('\0') {
         Err(Error::new(
             ErrorKind::Syntax,
             "NUL byte in quoted identifier",
         ))
     } else {
-        Ok(value)
+        Ok(())
     }
+}
+
+/// Returns the normalized identifier, rejecting a NUL byte because it cannot be
+/// represented in returned `TEXT` and would invalidate a stored descriptor.
+/// Only parsed identifier positions reach this check; string literals retain
+/// their `InvalidParameter` classification in the binder.
+pub(crate) fn identifier_checked(ident: &ast::Ident) -> Result<String> {
+    let value = identifier(ident);
+    reject_identifier_nul(&value)?;
+    Ok(value)
 }
 
 pub(crate) fn parameter_index(name: &str) -> Result<usize> {
@@ -129,12 +134,9 @@ fn check_statement_identifiers(statement: &Statement) -> Result<()> {
                 for column in columns {
                     if let ast::Expr::Value(value) = &column.column.expr
                         && let ast::Value::SingleQuotedString(name) = &value.value
-                        && name.contains('\0')
+                        && let Err(error) = reject_identifier_nul(name)
                     {
-                        return ControlFlow::Break(Error::new(
-                            ErrorKind::Syntax,
-                            "NUL byte in quoted identifier",
-                        ));
+                        return ControlFlow::Break(error);
                     }
                 }
                 ControlFlow::Continue(())
@@ -226,12 +228,10 @@ pub(crate) fn parse(sql: &str) -> Result<ParsedStatement> {
     })
 }
 
-fn classify(statement: &Statement) -> Result<StatementClass> {
-    use Statement::*;
-    let data = |mode, returns_rows| Ok(StatementClass::Data { mode, returns_rows });
-    let control = match statement {
-        Query(_)
-        | Explain {
+pub(crate) fn plain_explain(statement: &Statement) -> Option<&Statement> {
+    match statement {
+        Statement::Explain {
+            statement,
             describe_alias: ast::DescribeAlias::Explain,
             analyze: false,
             verbose: false,
@@ -240,7 +240,19 @@ fn classify(statement: &Statement) -> Result<StatementClass> {
             format: None,
             options: None,
             ..
-        } => return data(Mode::ReadOnly, true),
+        } => Some(statement),
+        _ => None,
+    }
+}
+
+fn classify(statement: &Statement) -> Result<StatementClass> {
+    use Statement::*;
+    let data = |mode, returns_rows| Ok(StatementClass::Data { mode, returns_rows });
+    if plain_explain(statement).is_some() {
+        return data(Mode::ReadOnly, true);
+    }
+    let control = match statement {
+        Query(_) => return data(Mode::ReadOnly, true),
         CreateTable(_) | CreateIndex(_) | Drop { .. } => return data(Mode::ReadWrite, false),
         Insert(insert) => return data(Mode::ReadWrite, insert.returning.is_some()),
         Update(update) => return data(Mode::ReadWrite, update.returning.is_some()),
@@ -354,24 +366,18 @@ fn scan_identifier(sql: &str, start: usize) -> usize {
 }
 
 /// Consume decimal digits with PostgreSQL's digit-separating underscores.
-fn scan_digits(bytes: &[u8], mut i: usize) -> usize {
-    let mut saw_digit = false;
-    while let Some(&byte) = bytes.get(i) {
-        if byte.is_ascii_digit() {
-            saw_digit = true;
-            i += 1;
-        } else if byte == b'_' && saw_digit && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    i
+fn scan_digits(bytes: &[u8], i: usize) -> usize {
+    scan_radix_digits(bytes, i, 10, false)
 }
 
-/// Consume digits of a non-decimal literal such as `0x1E` or `0b1010`.
-fn scan_radix_digits(bytes: &[u8], mut i: usize, radix: u32) -> usize {
-    if bytes.get(i) == Some(&b'_') {
+/// Consume digits of a numeric literal in `radix` with digit-separating underscores.
+fn scan_radix_digits(
+    bytes: &[u8],
+    mut i: usize,
+    radix: u32,
+    allow_leading_underscore: bool,
+) -> usize {
+    if allow_leading_underscore && bytes.get(i) == Some(&b'_') {
         i += 1;
     }
     let mut saw_digit = false;
@@ -420,7 +426,7 @@ fn scan_number(sql: &str, start: usize) -> usize {
                 _ => None,
             };
             if let Some(radix) = radix {
-                i = scan_radix_digits(bytes, i + 1, radix);
+                i = scan_radix_digits(bytes, i + 1, radix, true);
                 return i;
             }
         }
@@ -447,6 +453,14 @@ fn scan_number(sql: &str, start: usize) -> usize {
     i
 }
 
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    i += 2;
+    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
 /// Replace escape strings with `E''` placeholders while preserving the byte
 /// length and line breaks of the original SQL.
 ///
@@ -464,10 +478,7 @@ fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
         match bytes[i] {
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 let start = i;
-                i += 2;
-                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
-                    i += 1;
-                }
+                i = skip_line_comment(bytes, i);
                 sanitized.push_str(&sql[start..i]);
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
@@ -487,12 +498,12 @@ fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
                 }
                 sanitized.push_str(&sql[start..i]);
             }
-            b'"' => {
+            quote @ (b'"' | b'\'') => {
                 let start = i;
                 i += 1;
                 while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        if bytes.get(i + 1) == Some(&b'"') {
+                    if bytes[i] == quote {
+                        if bytes.get(i + 1) == Some(&quote) {
                             i += 2;
                         } else {
                             i += 1;
@@ -525,23 +536,6 @@ fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
                 } else {
                     // `$tag` is a placeholder; a lone `$` is its own token.
                     i = tag_end;
-                }
-                sanitized.push_str(&sql[start..i]);
-            }
-            b'\'' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\'' {
-                        if bytes.get(i + 1) == Some(&b'\'') {
-                            i += 2;
-                        } else {
-                            i += 1;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
                 }
                 sanitized.push_str(&sql[start..i]);
             }
@@ -584,6 +578,26 @@ fn extract_escape_strings(sql: &str) -> Result<(String, VecDeque<String>)> {
         }
     }
     Ok((sanitized, literals))
+}
+
+fn push_non_nul_byte(raw: &mut Vec<u8>, byte: u8) -> Result<()> {
+    if byte == 0 {
+        return Err(Error::new(
+            ErrorKind::CharacterNotInRepertoire,
+            "invalid byte sequence for encoding \"UTF8\": 0x00",
+        ));
+    }
+    raw.push(byte);
+    Ok(())
+}
+
+fn push_source_char(sql: &str, i: &mut usize, raw: &mut Vec<u8>) -> Result<()> {
+    let ch = sql[*i..].chars().next().unwrap();
+    let end = *i + ch.len_utf8();
+    crate::types::check_text_nul(&sql[*i..end])?;
+    raw.extend_from_slice(&sql.as_bytes()[*i..end]);
+    *i = end;
+    Ok(())
 }
 
 fn decode_escape_string(sql: &str, start: usize) -> Result<(String, usize)> {
@@ -648,13 +662,8 @@ fn decode_escape_string(sql: &str, start: usize) -> Result<(String, usize)> {
                             }
                             if digits == 0 {
                                 raw.push(b'x');
-                            } else if val == 0 {
-                                return Err(Error::new(
-                                    ErrorKind::CharacterNotInRepertoire,
-                                    "invalid byte sequence for encoding \"UTF8\": 0x00",
-                                ));
                             } else {
-                                raw.push(val);
+                                push_non_nul_byte(&mut raw, val)?;
                             }
                         }
                         b'0'..=b'7' => {
@@ -666,14 +675,7 @@ fn decode_escape_string(sql: &str, start: usize) -> Result<(String, usize)> {
                                 digits += 1;
                                 i += 1;
                             }
-                            let byte = (val & 0xff) as u8;
-                            if byte == 0 {
-                                return Err(Error::new(
-                                    ErrorKind::CharacterNotInRepertoire,
-                                    "invalid byte sequence for encoding \"UTF8\": 0x00",
-                                ));
-                            }
-                            raw.push(byte);
+                            push_non_nul_byte(&mut raw, (val & 0xff) as u8)?;
                         }
                         b'u' | b'U' => {
                             let count = if bytes[i] == b'u' { 4 } else { 8 };
@@ -703,30 +705,10 @@ fn decode_escape_string(sql: &str, start: usize) -> Result<(String, usize)> {
                             let mut buf = [0u8; 4];
                             raw.extend_from_slice(scalar.encode_utf8(&mut buf).as_bytes());
                         }
-                        _ => {
-                            let ch = sql[i..].chars().next().unwrap();
-                            if ch == '\0' {
-                                return Err(Error::new(
-                                    ErrorKind::InvalidParameter,
-                                    "TEXT cannot contain a NUL byte",
-                                ));
-                            }
-                            raw.extend_from_slice(&bytes[i..i + ch.len_utf8()]);
-                            i += ch.len_utf8();
-                        }
+                        _ => push_source_char(sql, &mut i, &mut raw)?,
                     }
                 }
-                _ => {
-                    let ch = sql[i..].chars().next().unwrap();
-                    if ch == '\0' {
-                        return Err(Error::new(
-                            ErrorKind::InvalidParameter,
-                            "TEXT cannot contain a NUL byte",
-                        ));
-                    }
-                    raw.extend_from_slice(&bytes[i..i + ch.len_utf8()]);
-                    i += ch.len_utf8();
-                }
+                _ => push_source_char(sql, &mut i, &mut raw)?,
             }
         }
         if !closed {
@@ -800,10 +782,7 @@ fn quote_continuation(bytes: &[u8], mut j: usize) -> Option<usize> {
                 j += 1;
             }
             b'-' if bytes.get(j + 1) == Some(&b'-') => {
-                j += 2;
-                while j < bytes.len() && !matches!(bytes[j], b'\n' | b'\r') {
-                    j += 1;
-                }
+                j = skip_line_comment(bytes, j);
             }
             b'\'' if saw_newline => return Some(j + 1),
             _ => return None,

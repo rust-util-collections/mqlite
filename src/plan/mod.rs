@@ -138,6 +138,11 @@ fn bind_ast(
     params: Params<'_>,
     catalog: &CatalogView<'_>,
 ) -> Result<BoundStatement> {
+    if let Some(inner) = sql::plain_explain(statement) {
+        return Ok(BoundStatement::Explain(Box::new(bind_ast(
+            inner, params, catalog,
+        )?)));
+    }
     match statement {
         Statement::CreateTable(create) => ddl::create_table(create, catalog),
         Statement::CreateIndex(create) => ddl::create_index(create, catalog),
@@ -155,19 +160,6 @@ fn bind_ast(
         Statement::Update(update) => bind_update(update, params, catalog),
         Statement::Delete(delete) => bind_delete(delete, params, catalog),
         Statement::Query(query) => Ok(BoundStatement::Select(bind_select(query, params, catalog)?)),
-        Statement::Explain {
-            statement,
-            describe_alias: ast::DescribeAlias::Explain,
-            analyze: false,
-            verbose: false,
-            query_plan: false,
-            estimate: false,
-            format: None,
-            options: None,
-            ..
-        } => Ok(BoundStatement::Explain(Box::new(bind_ast(
-            statement, params, catalog,
-        )?))),
         _ => Err(Error::not_implemented("statement binding")),
     }
 }
