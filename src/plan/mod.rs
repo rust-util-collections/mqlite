@@ -43,6 +43,12 @@ pub(crate) struct Select {
     pub(crate) offset: Option<Expr>,
 }
 
+impl Select {
+    pub(crate) fn is_grouped(&self) -> bool {
+        !self.group.is_empty() || !self.aggregates.is_empty() || self.having.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Reference {
     pub(crate) child: Arc<Table>,
@@ -187,9 +193,7 @@ pub(crate) fn plan(bound: BoundStatement) -> Result<PhysicalPlan> {
             }
         }
         BoundStatement::Select(statement) => {
-            let grouped = !statement.group.is_empty()
-                || !statement.aggregates.is_empty()
-                || statement.having.is_some();
+            let grouped = statement.is_grouped();
             let single = statement.sources.len() == 1;
             let mut access = Vec::new();
             let mut covered_inputs: Vec<&Expr> = if grouped {
@@ -518,9 +522,7 @@ impl PhysicalPlan {
                         "ResidualFilter".into()
                     });
                 }
-                let grouped = !statement.aggregates.is_empty()
-                    || !statement.group.is_empty()
-                    || statement.having.is_some();
+                let grouped = statement.is_grouped();
                 if grouped {
                     parts.push(if *stream_aggregate {
                         "StreamAggregate".into()
@@ -652,10 +654,13 @@ fn bind_select(
     let mut scope = Scope::default();
     let mut aliases = std::collections::HashSet::new();
     let mut offset = 0;
-    for from in &select.from {
-        // A JOIN binds more tightly than a comma between FROM items.
-        let first_visible = offset;
-        let (table, alias) = relation(&from.relation, catalog)?;
+    fn register_relation(
+        factor: &ast::TableFactor,
+        catalog: &CatalogView<'_>,
+        aliases: &mut std::collections::HashSet<String>,
+        scope: &mut Scope,
+    ) -> Result<Arc<Table>> {
+        let (table, alias) = relation(factor, catalog)?;
         if !aliases.insert(alias.clone()) {
             return Err(Error::new(
                 ErrorKind::DuplicateObject,
@@ -663,24 +668,24 @@ fn bind_select(
             ));
         }
         scope.add(&alias, &table.columns);
+        Ok(table)
+    }
+    for from in &select.from {
+        // A JOIN binds more tightly than a comma between FROM items.
+        let first_visible = offset;
+        let table = register_relation(&from.relation, catalog, &mut aliases, &mut scope)?;
+        let width = table.columns.len();
         sources.push(Source {
             offset,
             on: None,
-            table: table.clone(),
+            table,
         });
-        offset += table.columns.len();
+        offset += width;
         for join in &from.joins {
             if join.global {
                 return Err(Error::not_implemented("GLOBAL JOIN"));
             }
-            let (table, alias) = relation(&join.relation, catalog)?;
-            if !aliases.insert(alias.clone()) {
-                return Err(Error::new(
-                    ErrorKind::DuplicateObject,
-                    "duplicate table alias",
-                ));
-            }
-            scope.add(&alias, &table.columns);
+            let table = register_relation(&join.relation, catalog, &mut aliases, &mut scope)?;
             let on = match &join.join_operator {
                 ast::JoinOperator::Join(ast::JoinConstraint::On(expr))
                 | ast::JoinOperator::Inner(ast::JoinConstraint::On(expr)) => {
@@ -689,12 +694,9 @@ fn bind_select(
                 ast::JoinOperator::CrossJoin(ast::JoinConstraint::None) => None,
                 _ => return Err(Error::not_implemented("join type or constraint")),
             };
-            sources.push(Source {
-                offset,
-                on,
-                table: table.clone(),
-            });
-            offset += table.columns.len();
+            let width = table.columns.len();
+            sources.push(Source { offset, on, table });
+            offset += width;
         }
     }
     let mut binder = Binder::new(&scope, params);
@@ -810,16 +812,7 @@ fn group_expression(
         match binder.group_key(ast) {
             Ok(expression) => expression,
             Err(error) if error.kind() == ErrorKind::ColumnNotFound => {
-                let name = sql::identifier_checked(identifier)?;
-                let mut matches = projection.iter().filter(|item| item.name == name);
-                let found = matches.next().ok_or(error)?;
-                if matches.any(|other| other.expr != found.expr) {
-                    return Err(Error::new(
-                        ErrorKind::AmbiguousColumn,
-                        "GROUP BY projection is ambiguous",
-                    ));
-                }
-                found.expr.clone()
+                projected_alias(projection, identifier, "GROUP BY")?.ok_or(error)?
             }
             Err(error) => return Err(error),
         }
@@ -889,24 +882,35 @@ fn projected_position(projection: &[Projection], position: i32, clause: &str) ->
         })
 }
 
+fn projected_alias(
+    projection: &[Projection],
+    ident: &ast::Ident,
+    clause: &str,
+) -> Result<Option<Expr>> {
+    let name = sql::identifier_checked(ident)?;
+    let mut matches = projection.iter().filter(|item| item.name == name);
+    let Some(found) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|other| other.expr != found.expr) {
+        return Err(Error::new(
+            ErrorKind::AmbiguousColumn,
+            format!("{clause} projection is ambiguous"),
+        ));
+    }
+    Ok(Some(found.expr.clone()))
+}
+
 fn order_expression(
     binder: &mut Binder<'_>,
     ast: &ast::Expr,
     projection: &[Projection],
 ) -> Result<Expr> {
     let ast = unparenthesized(ast);
-    if let ast::Expr::Identifier(ident) = ast {
-        let name = sql::identifier_checked(ident)?;
-        let mut matches = projection.iter().filter(|p| p.name == name);
-        if let Some(found) = matches.next() {
-            if matches.any(|p| p.expr != found.expr) {
-                return Err(Error::new(
-                    ErrorKind::AmbiguousColumn,
-                    "ORDER BY projection is ambiguous",
-                ));
-            }
-            return Ok(found.expr.clone());
-        }
+    if let ast::Expr::Identifier(ident) = ast
+        && let Some(expr) = projected_alias(projection, ident, "ORDER BY")?
+    {
+        return Ok(expr);
     }
     if let Some(position) = projection_position(ast, "ORDER BY")? {
         return projected_position(projection, position, "ORDER BY");

@@ -70,11 +70,7 @@ pub(super) fn create_table(
     let mut explicit_not_null = vec![false; columns.len()];
     for (i, definition) in create.columns.iter().enumerate() {
         for option in &definition.options {
-            let constraint_name = option
-                .name
-                .as_ref()
-                .map(sql::identifier_checked)
-                .transpose()?;
+            let constraint_name = constraint_ident(None, option.name.as_ref())?;
             match &option.option {
                 ast::ColumnOption::Null => {
                     if explicit_not_null[i] {
@@ -115,10 +111,7 @@ pub(super) fn create_table(
                 }
                 ast::ColumnOption::PrimaryKey(pk) => {
                     check_primary(pk)?;
-                    let explicit = match constraint_name {
-                        Some(name) => Some(name),
-                        None => pk.name.as_ref().map(sql::identifier_checked).transpose()?,
-                    };
+                    let explicit = constraint_ident(constraint_name, pk.name.as_ref())?;
                     set_primary(
                         &mut primary,
                         KeySpec {
@@ -130,10 +123,7 @@ pub(super) fn create_table(
                 }
                 ast::ColumnOption::Unique(uk) => {
                     check_unique(uk)?;
-                    let explicit = match constraint_name {
-                        Some(name) => Some(name),
-                        None => uk.name.as_ref().map(sql::identifier_checked).transpose()?,
-                    };
+                    let explicit = constraint_ident(constraint_name, uk.name.as_ref())?;
                     record_constraint(explicit.as_ref())?;
                     unique.push(KeySpec {
                         name: explicit,
@@ -142,22 +132,12 @@ pub(super) fn create_table(
                 }
                 ast::ColumnOption::Check(check) => {
                     let expr = checked_expr(check)?;
-                    let explicit = match constraint_name {
-                        Some(name) => Some(name),
-                        None => check
-                            .name
-                            .as_ref()
-                            .map(sql::identifier_checked)
-                            .transpose()?,
-                    };
+                    let explicit = constraint_ident(constraint_name, check.name.as_ref())?;
                     record_constraint(explicit.as_ref())?;
                     checks.push(expr);
                 }
                 ast::ColumnOption::ForeignKey(fk) => {
-                    let explicit = match constraint_name {
-                        Some(name) => Some(name),
-                        None => fk.name.as_ref().map(sql::identifier_checked).transpose()?,
-                    };
+                    let explicit = constraint_ident(constraint_name, fk.name.as_ref())?;
                     record_constraint(explicit.as_ref())?;
                     foreign.push((vec![i], fk));
                 }
@@ -169,7 +149,7 @@ pub(super) fn create_table(
         match constraint {
             ast::TableConstraint::PrimaryKey(pk) => {
                 check_primary(pk)?;
-                let explicit = pk.name.as_ref().map(sql::identifier_checked).transpose()?;
+                let explicit = constraint_ident(None, pk.name.as_ref())?;
                 set_primary(
                     &mut primary,
                     KeySpec {
@@ -181,7 +161,7 @@ pub(super) fn create_table(
             }
             ast::TableConstraint::Unique(uk) => {
                 check_unique(uk)?;
-                let explicit = uk.name.as_ref().map(sql::identifier_checked).transpose()?;
+                let explicit = constraint_ident(None, uk.name.as_ref())?;
                 record_constraint(explicit.as_ref())?;
                 unique.push(KeySpec {
                     name: explicit,
@@ -190,11 +170,7 @@ pub(super) fn create_table(
             }
             ast::TableConstraint::Check(check) => {
                 let expr = checked_expr(check)?;
-                let explicit = check
-                    .name
-                    .as_ref()
-                    .map(sql::identifier_checked)
-                    .transpose()?;
+                let explicit = constraint_ident(None, check.name.as_ref())?;
                 record_constraint(explicit.as_ref())?;
                 checks.push(expr);
             }
@@ -205,7 +181,7 @@ pub(super) fn create_table(
                     .map(|name| catalog::find_column(&columns, &sql::identifier_checked(name)?))
                     .collect::<Result<Vec<_>>>()?;
                 reject_duplicate_columns(&list)?;
-                let explicit = fk.name.as_ref().map(sql::identifier_checked).transpose()?;
+                let explicit = constraint_ident(None, fk.name.as_ref())?;
                 record_constraint(explicit.as_ref())?;
                 foreign.push((list, fk));
             }
@@ -255,18 +231,14 @@ pub(super) fn create_table(
     for spec in unique {
         let index_name = match spec.name {
             Some(explicit) => explicit,
-            None => {
-                let base = format!(
-                    "{}_{}_key",
-                    name,
-                    spec.columns
-                        .iter()
-                        .map(|i| columns[*i].name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("_")
-                );
-                fresh_index_name(base, &mut reserved, catalog)?
-            }
+            None => generated_index_name(
+                &name,
+                &columns,
+                &spec.columns,
+                "key",
+                &mut reserved,
+                catalog,
+            )?,
         };
         indexes.push(Index {
             id: 0,
@@ -286,16 +258,14 @@ pub(super) fn create_table(
             .chain(&indexes)
             .any(|idx| idx.columns.starts_with(&fk.child_columns))
         {
-            let base = format!(
-                "{}_{}_fkey_idx",
-                name,
-                fk.child_columns
-                    .iter()
-                    .map(|i| columns[*i].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("_")
-            );
-            let index_name = fresh_index_name(base, &mut reserved, catalog)?;
+            let index_name = generated_index_name(
+                &name,
+                &columns,
+                &fk.child_columns,
+                "fkey_idx",
+                &mut reserved,
+                catalog,
+            )?;
             indexes.push(Index {
                 id: 0,
                 name: index_name,
@@ -516,17 +486,15 @@ pub(super) fn create_index(
                     "CREATE INDEX IF NOT EXISTS requires an index name",
                 ));
             }
-            let base = format!(
-                "{}_{}_idx",
-                table.name,
-                columns
-                    .iter()
-                    .map(|i| table.columns[*i].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("_")
-            );
             let mut reserved = std::collections::HashSet::new();
-            fresh_index_name(base, &mut reserved, catalog)?
+            generated_index_name(
+                &table.name,
+                &table.columns,
+                &columns,
+                "idx",
+                &mut reserved,
+                catalog,
+            )?
         }
     };
     Ok(BoundStatement::CreateIndex(
@@ -539,6 +507,29 @@ pub(super) fn create_index(
             primary: false,
         },
     ))
+}
+
+fn constraint_ident(outer: Option<String>, inner: Option<&ast::Ident>) -> Result<Option<String>> {
+    match outer {
+        Some(name) => Ok(Some(name)),
+        None => inner.map(sql::identifier_checked).transpose(),
+    }
+}
+
+fn generated_index_name(
+    table_name: &str,
+    columns: &[Column],
+    key_cols: &[usize],
+    suffix: &str,
+    reserved: &mut std::collections::HashSet<String>,
+    catalog: &CatalogView<'_>,
+) -> Result<String> {
+    let cols = key_cols
+        .iter()
+        .map(|&i| columns[i].name.as_str())
+        .collect::<Vec<_>>()
+        .join("_");
+    fresh_index_name(format!("{table_name}_{cols}_{suffix}"), reserved, catalog)
 }
 
 fn fresh_index_name(

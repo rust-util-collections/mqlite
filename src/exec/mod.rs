@@ -112,11 +112,7 @@ pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView)
                     current: Vec::new(),
                     stats: StatementStats::default(),
                 }
-            } else if *sort
-                || !statement.aggregates.is_empty()
-                || !statement.group.is_empty()
-                || statement.having.is_some()
-            {
+            } else if *sort || statement.is_grouped() {
                 let mut stats = StatementStats::default();
                 let rows = query::materialize(
                     query::QueryInput {
@@ -132,12 +128,7 @@ pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView)
                     (offset, limit),
                 )?;
                 Cursor::buffered(rows, stats)
-            } else if statement.sources.len() == 1
-                && matches!(
-                    access[0].path,
-                    crate::plan::AccessPath::PrimaryPoint | crate::plan::AccessPath::UniquePoint(_)
-                )
-            {
+            } else if statement.sources.len() == 1 && access[0].path.is_point() {
                 if txn.is_read_only()
                     && let Some(fields) = point_projection
                 {

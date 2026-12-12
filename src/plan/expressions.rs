@@ -86,10 +86,7 @@ impl<'a> Binder<'a> {
                 .iter()
                 .filter(|c| c.starts_relation && c.qualifier == qualifier);
             if relations.next().is_none() {
-                return Err(Error::new(
-                    ErrorKind::TableNotFound,
-                    format!("table {qualifier:?} is outside the expression scope"),
-                ));
+                return Err(out_of_scope_table(qualifier));
             }
             if relations.next().is_some() {
                 return Err(Error::new(
@@ -195,10 +192,7 @@ impl<'a> Binder<'a> {
         }
         if output.len() == old_len {
             return Err(match qualifier {
-                Some(qualifier) => Error::new(
-                    ErrorKind::TableNotFound,
-                    format!("table {qualifier:?} is outside the expression scope"),
-                ),
+                Some(qualifier) => out_of_scope_table(qualifier),
                 None => Error::new(ErrorKind::ColumnNotFound, "wildcard has no source columns"),
             });
         }
@@ -329,12 +323,10 @@ impl<'a> Binder<'a> {
 
     fn bind_is(&mut self, op: Is, negated: bool, child: &ast::Expr) -> Result<Expr> {
         let child = self.bind(child)?;
-        if op != Is::Null {
-            require_boolean(child.ty)?;
-        }
+        let ty = is_type(op, child.ty)?;
         Ok(Expr {
             kind: ExprKind::Is(op, negated, Box::new(child)),
-            ty: Some(SqlType::Boolean),
+            ty,
         })
     }
 
@@ -798,13 +790,7 @@ fn catalog_expression_type(expr: &Expr, columns: &[SqlType]) -> Result<Option<Sq
             catalog_expression_type(left, columns)?,
             catalog_expression_type(right, columns)?,
         )?,
-        ExprKind::Is(op, _, child) => {
-            let child = catalog_expression_type(child, columns)?;
-            if *op != Is::Null {
-                require_boolean(child)?;
-            }
-            Some(SqlType::Boolean)
-        }
+        ExprKind::Is(op, _, child) => is_type(*op, catalog_expression_type(child, columns)?)?,
         ExprKind::Cast(child, target) => {
             let from = catalog_expression_type(child, columns)?;
             validate_cast(from, *target)?;
@@ -818,4 +804,18 @@ fn catalog_expression_type(expr: &Expr, columns: &[SqlType]) -> Result<Option<Sq
         ));
     }
     Ok(ty)
+}
+
+fn out_of_scope_table(qualifier: &str) -> Error {
+    Error::new(
+        ErrorKind::TableNotFound,
+        format!("table {qualifier:?} is outside the expression scope"),
+    )
+}
+
+fn is_type(op: Is, child: Option<SqlType>) -> Result<Option<SqlType>> {
+    if op != Is::Null {
+        require_boolean(child)?;
+    }
+    Ok(Some(SqlType::Boolean))
 }

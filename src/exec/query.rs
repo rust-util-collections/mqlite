@@ -1473,8 +1473,7 @@ pub(super) fn materialize(
     let mut input = InputRows::default();
     let mut rows = Vec::new();
     let mut used = 0usize;
-    let grouped =
-        !select.group.is_empty() || !select.aggregates.is_empty() || select.having.is_some();
+    let grouped = select.is_grouped();
     if sort
         && !grouped
         && let Some(keep) = limit.and_then(|n| n.checked_add(offset))

@@ -16,6 +16,12 @@ pub(crate) enum AccessPath {
     IndexRange(Index),
 }
 
+impl AccessPath {
+    pub(crate) fn is_point(&self) -> bool {
+        matches!(self, Self::PrimaryPoint | Self::UniquePoint(_))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Equality {
     value: Expr,
@@ -342,10 +348,7 @@ impl Access {
         if group.is_empty() {
             return false;
         }
-        if matches!(
-            self.path,
-            AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
-        ) {
+        if self.path.is_point() {
             return true;
         }
         let fixed = self.equality.len();
@@ -396,23 +399,15 @@ impl Access {
         })
     }
 
-    pub(crate) fn point_key_with_budget(
+    fn encode_equality_prefix(
         &self,
+        id: u64,
+        eq_len: usize,
         table: &Table,
         outer: &[Value],
         params: Params<'_>,
-        mut reserve: impl FnMut(usize) -> Result<()>,
+        reserve: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<Option<KeyBytes>> {
-        let (id, eq_len) = match &self.path {
-            AccessPath::PrimaryPoint => (table.id, self.equality.len()),
-            AccessPath::UniquePoint(index) => (index.id, index.columns.len()),
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::InvalidState,
-                    "point key requested for range access",
-                ));
-            }
-        };
         reserve(size_of::<u64>())?;
         let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
         for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
@@ -438,6 +433,26 @@ impl Access {
         Ok(Some(prefix))
     }
 
+    pub(crate) fn point_key_with_budget(
+        &self,
+        table: &Table,
+        outer: &[Value],
+        params: Params<'_>,
+        mut reserve: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Option<KeyBytes>> {
+        let (id, eq_len) = match &self.path {
+            AccessPath::PrimaryPoint => (table.id, self.equality.len()),
+            AccessPath::UniquePoint(index) => (index.id, index.columns.len()),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "point key requested for range access",
+                ));
+            }
+        };
+        self.encode_equality_prefix(id, eq_len, table, outer, params, &mut reserve)
+    }
+
     pub(crate) fn range(
         &self,
         table: &Table,
@@ -457,10 +472,7 @@ impl Access {
         params: Params<'_>,
         mut reserve: impl FnMut(usize) -> Result<()>,
     ) -> Result<KeyRange> {
-        if matches!(
-            self.path,
-            AccessPath::PrimaryPoint | AccessPath::UniquePoint(_)
-        ) {
+        if self.path.is_point() {
             return Ok(self
                 .point_key_with_budget(table, outer, params, reserve)?
                 .map_or(KeyRange::Empty, KeyRange::Point));
@@ -470,38 +482,17 @@ impl Access {
             AccessPath::IndexRange(index) => (index.id, self.equality.len()),
             _ => unreachable!("point access handled above"),
         };
-        reserve(size_of::<u64>())?;
-        let mut prefix = KeyBytes::from_slice(&id.to_be_bytes());
-        for (column, eq) in self.columns.iter().zip(&self.equality[..eq_len]) {
-            let borrowed = eq.value.eval_borrow(outer, params, &[])?;
-            let temp = borrowed.owned_size();
-            reserve(prefix.len().saturating_add(temp))?;
-            let value = borrowed.as_ref();
-            let nullable = table.columns[*column].nullable;
-            if value == ValueRef::Null && (!eq.allow_null || !nullable) {
-                return Ok(KeyRange::Empty);
-            }
-            let converted = match value.assign(table.types[*column]) {
-                Ok(value) => value,
-                Err(error) if error.kind() == ErrorKind::NumericOverflow => {
-                    return Ok(KeyRange::Empty);
-                }
-                Err(error) => return Err(error),
-            };
-            let next_len = prefix
-                .len()
-                .saturating_add(encoded_col_key_len(converted, nullable));
-            reserve(next_len.saturating_add(temp))?;
-            push_col_key_ref(&mut prefix, converted, nullable);
-        }
+        let Some(prefix) =
+            self.encode_equality_prefix(id, eq_len, table, outer, params, &mut reserve)?
+        else {
+            return Ok(KeyRange::Empty);
+        };
         let Some(&next) = self
             .columns
             .get(eq_len)
             .filter(|_| !self.intervals.is_empty())
         else {
-            let upper_len = prefix_successor_len(&prefix);
-            reserve(prefix.len().saturating_add(upper_len))?;
-            let upper = prefix_successor(&prefix);
+            let upper = reserved_prefix_successor(&prefix, prefix.len(), &mut reserve)?;
             let lower = prefix;
             return Ok(if upper.as_ref().is_some_and(|upper| lower >= *upper) {
                 KeyRange::Empty
@@ -567,13 +558,12 @@ impl Access {
                     }
                 }
                 Binary::Gt => {
-                    let succ_len = prefix_successor_len(&bound);
-                    reserve(
-                        live_base
-                            .saturating_add(bound.len())
-                            .saturating_add(succ_len),
-                    )?;
-                    let Some(successor) = prefix_successor(&bound) else {
+                    let Some(successor) = reserved_prefix_successor(
+                        &bound,
+                        live_base.saturating_add(bound.len()),
+                        &mut reserve,
+                    )?
+                    else {
                         return Ok(KeyRange::Empty);
                     };
                     if successor > lower {
@@ -586,14 +576,11 @@ impl Access {
                     }
                 }
                 Binary::Le => {
-                    let succ_len = prefix_successor_len(&bound);
-                    reserve(
-                        live_base
-                            .saturating_add(bound.len())
-                            .saturating_add(succ_len),
-                    )?;
-                    if let Some(new) = prefix_successor(&bound)
-                        && upper.as_ref().is_none_or(|old| new < *old)
+                    if let Some(new) = reserved_prefix_successor(
+                        &bound,
+                        live_base.saturating_add(bound.len()),
+                        &mut reserve,
+                    )? && upper.as_ref().is_none_or(|old| new < *old)
                     {
                         upper = Some(new);
                     }
@@ -624,7 +611,7 @@ impl Access {
                 };
                 format!("{kind}({}.{})", table.name, index.name)
             }
-            AccessPath::RowRange if self.equality.is_empty() && self.intervals.is_empty() => {
+            AccessPath::RowRange if self.is_full_table_scan() => {
                 format!("TableScan({})", table.name)
             }
             AccessPath::RowRange => format!("PrimaryKeyRange({})", table.name),
@@ -640,13 +627,6 @@ impl Access {
         let effective_equalities = match &self.path {
             AccessPath::UniquePoint(index) => index.columns.len(),
             _ => self.equality.len(),
-        };
-        let column_names = |columns: &[usize]| {
-            columns
-                .iter()
-                .map(|&column| table.columns[column].name.as_str())
-                .collect::<Vec<_>>()
-                .join(",")
         };
         let equality = self
             .columns
@@ -664,7 +644,7 @@ impl Access {
             .join(", ");
         // A unique guard is addressed by the unique tuple, not by the
         // appended primary key columns of the corresponding query index.
-        let intervals = if matches!(self.path, AccessPath::RowRange | AccessPath::IndexRange(_)) {
+        let intervals = if !self.path.is_point() {
             self.columns
                 .get(effective_equalities)
                 .map(|&column| {
@@ -692,13 +672,10 @@ impl Access {
             String::new()
         };
         let available = match self.path {
-            AccessPath::UniquePoint(_) | AccessPath::IndexRange(_) => column_names(&self.columns),
-            _ => table
-                .columns
-                .iter()
-                .map(|column| column.name.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
+            AccessPath::UniquePoint(_) | AccessPath::IndexRange(_) => {
+                join_column_names(table, self.columns.iter().copied())
+            }
+            _ => join_column_names(table, 0..table.columns.len()),
         };
         let key_columns = match &self.path {
             AccessPath::UniquePoint(index) => &self.columns[..index.columns.len()],
@@ -706,7 +683,7 @@ impl Access {
         };
         format!(
             "{name}[keys=({}), equality_prefix={effective_equalities}, equality=({equality}), range=({intervals}), available=({available}), fetch={}, direction={}]",
-            column_names(key_columns),
+            join_column_names(table, key_columns.iter().copied()),
             if self.covered {
                 "index_only"
             } else {
@@ -715,6 +692,24 @@ impl Access {
             if self.reverse { "reverse" } else { "forward" },
         )
     }
+}
+
+fn reserved_prefix_successor(
+    bytes: &[u8],
+    live_with_bytes: usize,
+    reserve: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<Option<KeyBytes>> {
+    let succ_len = prefix_successor_len(bytes);
+    reserve(live_with_bytes.saturating_add(succ_len))?;
+    Ok(prefix_successor(bytes))
+}
+
+fn join_column_names(table: &Table, columns: impl IntoIterator<Item = usize>) -> String {
+    columns
+        .into_iter()
+        .map(|column| table.columns[column].name.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // Key bounds are bound literals or parameter/outer-column references; do not
