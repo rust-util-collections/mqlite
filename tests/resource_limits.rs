@@ -61,6 +61,39 @@ fn expect_execute_param_resource_limit(
     }
 }
 
+fn collect_rows(c: &mut mqlite::Connection, sql: &str) -> Result<Vec<Vec<Value>>> {
+    let mut rows = c.query(sql, &[])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next_row()? {
+        out.push(row.to_owned().values().to_vec());
+    }
+    Ok(out)
+}
+
+fn explain_plan(c: &mut mqlite::Connection, sql: &str, args: &[ValueRef<'_>]) -> Result<String> {
+    let explain = c
+        .query_optional(format!("EXPLAIN {sql}").as_str(), args)?
+        .unwrap();
+    match explain.get(0) {
+        Some(ValueRef::Text(text)) => Ok(text.to_owned()),
+        other => panic!("unexpected EXPLAIN value: {other:?}"),
+    }
+}
+
+fn assert_explain_contains(
+    c: &mut mqlite::Connection,
+    sql: &str,
+    args: &[ValueRef<'_>],
+    needle: &str,
+) -> Result<()> {
+    let text = explain_plan(c, sql, args)?;
+    assert!(
+        text.contains(needle),
+        "expected {needle} in EXPLAIN plan, got: {text}"
+    );
+    Ok(())
+}
+
 #[test]
 fn sort_group_and_mutation_target_limits_fail_without_partial_results_or_writes() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -339,15 +372,11 @@ fn hash_aggregation_retires_projected_group_charges() -> Result<()> {
     options.statement_memory_limit = 10 * 1024;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
-    let explain = format!("EXPLAIN {query}");
-    let plan = c.query_optional(explain.as_str(), &[])?.unwrap();
-    match plan.get(0) {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("Aggregate") && !text.contains("StreamAggregate"),
-            "expected a hash aggregate, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    let plan = explain_plan(&mut c, query, &[])?;
+    assert!(
+        plan.contains("Aggregate") && !plan.contains("StreamAggregate"),
+        "expected a hash aggregate, got: {plan}"
+    );
     // MQ-0150: both 3 KiB groups fit beside the buffered output once the
     // first group's key and state are retired as it is dropped. Charging every
     // group until the end of the projection loop rejects the second group even
@@ -389,15 +418,7 @@ fn hash_join_charges_the_retained_probe_key_through_projection() -> Result<()> {
     tight.statement_memory_limit = 26 * 1024;
     let db = Database::open(&path, tight)?;
     let mut c = db.connect()?;
-    let explain = format!("EXPLAIN {query}");
-    let plan = c.query_optional(explain.as_str(), &[])?.unwrap();
-    match plan.get(0) {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("HashJoin"),
-            "expected a hash join, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    assert_explain_contains(&mut c, query, &[], "HashJoin")?;
     // MQ-0151: the probe key is retained while the matched row is projected.
     // At 26 KiB the joined row, hash table, probe key and two copied 4 KiB
     // projection values exceed the budget, so the row must be rejected.
@@ -722,16 +743,11 @@ fn streaming_index_residual_clears_previous_base_row_before_next_probe() -> Resu
     options.statement_memory_limit = 12_000;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
-    let plan = c
-        .query_optional(
-            "EXPLAIN SELECT id, note FROM t WHERE k >= 'a' AND id % 2 = 1",
-            &[],
-        )?
-        .unwrap();
-    assert!(matches!(
-        plan.get(0),
-        Some(ValueRef::Text(text)) if text.contains("ResidualFilter[index_before_fetch_if_read_only]")
-    ));
+    assert_index_residual_plan(
+        &mut c,
+        "SELECT id, note FROM t WHERE k >= 'a' AND id % 2 = 1",
+        &[],
+    )?;
     let mut rows = c.query("SELECT id, note FROM t WHERE k >= 'a' AND id % 2 = 1", &[])?;
     let first = rows.next_row()?.unwrap().to_owned();
     assert_eq!(first.get(0), Some(ValueRef::Integer(1)));
@@ -797,21 +813,15 @@ fn streaming_group_sort_charges_the_live_boundary_row() -> Result<()> {
     tight.statement_memory_limit = 10 * 1024;
     let db = Database::open(&path, tight)?;
     let mut c = db.connect()?;
-    let explain = format!("EXPLAIN {query}");
-    let plan = c.query_optional(explain.as_str(), &[])?.unwrap();
-    match plan.get(0) {
-        Some(ValueRef::Text(text)) => {
-            assert!(
-                text.contains("StreamAggregate"),
-                "expected streaming aggregation, got: {text}"
-            );
-            assert!(
-                text.contains("Sort"),
-                "expected a post-aggregate sort, got: {text}"
-            );
-        }
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    let plan = explain_plan(&mut c, query, &[])?;
+    assert!(
+        plan.contains("StreamAggregate"),
+        "expected streaming aggregation, got: {plan}"
+    );
+    assert!(
+        plan.contains("Sort"),
+        "expected a post-aggregate sort, got: {plan}"
+    );
     // MQ-0147: emitting the first group projects both copies of its 3 KiB key
     // while the decoded boundary row (holding the second row's 6 KiB value),
     // the next group state and any join hashes stay live. Charging the next
@@ -915,13 +925,7 @@ fn streaming_group_releases_rows_across_calls_and_at_eof() -> Result<()> {
     let plan = {
         let db = Database::open(&path, options.clone())?;
         let mut c = db.connect()?;
-        let plan = c
-            .query_optional("EXPLAIN SELECT k, COUNT(v) FROM t GROUP BY k", &[])?
-            .unwrap();
-        let plan = match plan.get(0) {
-            Some(ValueRef::Text(text)) => text.to_owned(),
-            other => panic!("unexpected EXPLAIN value: {other:?}"),
-        };
+        let plan = explain_plan(&mut c, "SELECT k, COUNT(v) FROM t GROUP BY k", &[])?;
         drop(c);
         db.close()?;
         plan
@@ -1124,16 +1128,11 @@ fn query_optional_charges_retained_stream_aggregate_projection() -> Result<()> {
     options.statement_memory_limit = 576;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
-    let explain = c
-        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
-        .unwrap();
-    match explain.get(0) {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("StreamAggregate") && !text.contains("Sort"),
-            "expected an ordered streaming aggregate, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    let plan = explain_plan(&mut c, sql.as_str(), &[])?;
+    assert!(
+        plan.contains("StreamAggregate") && !plan.contains("Sort"),
+        "expected an ordered streaming aggregate, got: {plan}"
+    );
     {
         let mut rows = c.query(sql.as_str(), &[])?;
         let row = rows.next_row()?.unwrap();
@@ -1279,20 +1278,13 @@ fn aggregate_charges_pending_groups_before_residual() -> Result<()> {
         (ordered.as_str(), "Sort"),
         (hashed.as_str(), "Aggregate"),
     ] {
-        let explain = c
-            .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
-            .unwrap();
-        match explain.get(0) {
-            Some(ValueRef::Text(text)) => {
-                assert!(text.contains(expected), "expected {expected}, got: {text}");
-                if expected == "Aggregate" {
-                    assert!(
-                        !text.contains("StreamAggregate"),
-                        "expected a hash aggregate, got: {text}"
-                    );
-                }
-            }
-            other => panic!("unexpected EXPLAIN value: {other:?}"),
+        let plan = explain_plan(&mut c, sql, &[])?;
+        assert!(plan.contains(expected), "expected {expected}, got: {plan}");
+        if expected == "Aggregate" {
+            assert!(
+                !plan.contains("StreamAggregate"),
+                "expected a hash aggregate, got: {plan}"
+            );
         }
         expect_resource_limit(&mut c, sql, "pending group before residual")?;
     }
@@ -1353,17 +1345,12 @@ fn assert_index_residual_plan(
     sql: &str,
     args: &[ValueRef<'_>],
 ) -> Result<()> {
-    let explain = c
-        .query_optional(format!("EXPLAIN {sql}").as_str(), args)?
-        .unwrap();
-    match explain.get(0) {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("ResidualFilter[index_before_fetch_if_read_only]"),
-            "expected an index-side residual, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
-    Ok(())
+    assert_explain_contains(
+        c,
+        sql,
+        args,
+        "ResidualFilter[index_before_fetch_if_read_only]",
+    )
 }
 
 #[test]
@@ -1556,16 +1543,11 @@ fn sort_charges_retained_output_before_residual() -> Result<()> {
     options.statement_memory_limit = 600;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
-    let explain = c
-        .query_optional(format!("EXPLAIN {sort_sql}").as_str(), &[])?
-        .unwrap();
-    match explain.get(0) {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("Sort") && !text.contains("bounded_if_finite_limit"),
-            "expected a full sort, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    let plan = explain_plan(&mut c, sort_sql, &[])?;
+    assert!(
+        plan.contains("Sort") && !plan.contains("bounded_if_finite_limit"),
+        "expected a full sort, got: {plan}"
+    );
     expect_resource_limit(&mut c, sort_sql, "full sort retained output")?;
     assert_eq!(
         c.query_optional(sort_sql, &[]).unwrap_err().kind(),
@@ -1582,16 +1564,7 @@ fn sort_charges_retained_output_before_residual() -> Result<()> {
     top_options.statement_memory_limit = 720;
     let db = Database::open(&path, top_options)?;
     let mut c = db.connect()?;
-    let explain = c
-        .query_optional(format!("EXPLAIN {top_sql}").as_str(), &[])?
-        .unwrap();
-    match explain.get(0) {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("bounded_if_finite_limit"),
-            "expected a bounded top-N sort, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    assert_explain_contains(&mut c, top_sql, &[], "bounded_if_finite_limit")?;
     expect_resource_limit(&mut c, top_sql, "top-N retained output")?;
     assert_eq!(db.stats().active_readers, 0);
     drop(c);
@@ -2039,17 +2012,7 @@ fn hash_join_falls_back_before_overbudget_build_decode() -> Result<()> {
     below_nl.statement_memory_limit = 1076;
     let db = Database::open(&path, below_nl)?;
     let mut c = db.connect()?;
-    match c
-        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
-        .unwrap()
-        .get(0)
-    {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("HashJoin"),
-            "expected a hash join, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    assert_explain_contains(&mut c, sql, &[], "HashJoin")?;
     {
         let mut rows = c.query(sql, &[])?;
         assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
@@ -2139,14 +2102,7 @@ fn hash_join_falls_back_when_its_entry_exceeds_the_remaining_budget() -> Result<
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
     for (sql, marker) in [(hashed, "HashJoin"), (nested, "NestedLoop")] {
-        let explain = format!("EXPLAIN {sql}");
-        match c.query_optional(explain.as_str(), &[])?.unwrap().get(0) {
-            Some(ValueRef::Text(text)) => assert!(
-                text.contains(marker),
-                "expected a {marker} plan, got: {text}"
-            ),
-            other => panic!("unexpected EXPLAIN value: {other:?}"),
-        }
+        assert_explain_contains(&mut c, sql, &[], marker)?;
         let mut rows = c.query(sql, &[])?;
         assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
         assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(2)));
@@ -2204,14 +2160,7 @@ fn hash_join_releases_a_completed_table_for_a_wider_outer_row() -> Result<()> {
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
     for (sql, marker) in [(hashed, "HashJoin"), (nested, "NestedLoop")] {
-        let explain = format!("EXPLAIN {sql}");
-        match c.query_optional(explain.as_str(), &[])?.unwrap().get(0) {
-            Some(ValueRef::Text(text)) => assert!(
-                text.contains(marker),
-                "expected a {marker} plan, got: {text}"
-            ),
-            other => panic!("unexpected EXPLAIN value: {other:?}"),
-        }
+        assert_explain_contains(&mut c, sql, &[], marker)?;
         let mut rows = c.query(sql, &[])?;
         for expected in [1, 2, 2] {
             assert_eq!(
@@ -2286,14 +2235,7 @@ fn hash_join_falls_back_before_skipping_an_overbudget_null_key_candidate() -> Re
     let mut c = db.connect()?;
     let mut scans = Vec::new();
     for (sql, marker) in [(hashed, "HashJoin"), (nested, "NestedLoop")] {
-        let explain = format!("EXPLAIN {sql}");
-        match c.query_optional(explain.as_str(), &[])?.unwrap().get(0) {
-            Some(ValueRef::Text(text)) => assert!(
-                text.contains(marker),
-                "expected a {marker} plan, got: {text}"
-            ),
-            other => panic!("unexpected EXPLAIN value: {other:?}"),
-        }
+        assert_explain_contains(&mut c, sql, &[], marker)?;
         let mut rows = c.query(sql, &[])?;
         assert_eq!(rows.next_row()?.unwrap().get(0), Some(ValueRef::Integer(1)));
         assert!(rows.next_row()?.is_none());
@@ -2341,17 +2283,7 @@ fn hash_join_releases_skipped_null_key_candidate_before_next_pull() -> Result<()
     tight.statement_memory_limit = 759;
     let db = Database::open(&path, tight)?;
     let mut c = db.connect()?;
-    match c
-        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
-        .unwrap()
-        .get(0)
-    {
-        Some(ValueRef::Text(text)) => assert!(
-            text.contains("HashJoin"),
-            "expected a hash join, got: {text}"
-        ),
-        other => panic!("unexpected EXPLAIN value: {other:?}"),
-    }
+    assert_explain_contains(&mut c, sql, &[], "HashJoin")?;
     expect_resource_limit(&mut c, sql, "skipped hash candidate overflow")?;
     assert_eq!(db.stats().active_readers, 0);
     drop(c);
@@ -2416,9 +2348,7 @@ fn encoded_lookup_keys_and_range_bounds_enforce_statement_memory_limit() -> Resu
         format!("UPDATE t SET g = 'x' WHERE k = '{big}'"),
         format!("DELETE FROM t WHERE k > '{big}'"),
     ] {
-        let err = c.execute(sql.as_str(), &[]).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ResourceLimit, "{sql}");
-        assert_eq!(err.sqlstate(), Some("54000"), "{sql}");
+        expect_execute_param_resource_limit(&mut c, sql.as_str(), &[], sql.as_str())?;
     }
 
     // Fitting-key controls succeed on the empty table.
@@ -2989,14 +2919,12 @@ fn conflict_probes_charge_live_lookup_keys_before_deciding() -> Result<()> {
     tight.statement_memory_limit = 10_000;
     let db = Database::open(&path, tight)?;
     let mut c = db.connect()?;
-    let error = c
-        .execute(
-            "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
-            &[ValueRef::Bytea(&key)],
-        )
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::ResourceLimit);
-    assert_eq!(error.sqlstate(), Some("54000"));
+    expect_execute_param_resource_limit(
+        &mut c,
+        "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+        &[ValueRef::Bytea(&key)],
+        "secondary conflict probe at 10 KiB",
+    )?;
     assert_eq!(
         c.query_optional("SELECT v FROM u WHERE id = 1", &[])?
             .unwrap()
@@ -3009,53 +2937,31 @@ fn conflict_probes_charge_live_lookup_keys_before_deciding() -> Result<()> {
     // Once the secondary probe key is dropped, only the owner and its native
     // lookup form stay live; the old probe charge must not cause a false
     // rejection at 18,000 bytes.
-    let mut middle = mqlite::DatabaseOptions::default();
-    middle.statement_memory_limit = 18_000;
-    let db = Database::open(&path, middle)?;
-    let mut c = db.connect()?;
-    assert_eq!(
-        c.execute(
-            "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
-            &[ValueRef::Bytea(&key)]
-        )?,
-        1
-    );
-    assert_eq!(
-        c.query_optional("SELECT v FROM u WHERE id = 1", &[])?
-            .unwrap()
-            .get(0),
-        Some(ValueRef::Integer(99))
-    );
-    assert!(
-        c.query_optional("SELECT v FROM u WHERE id = 2", &[])?
-            .is_none()
-    );
-    drop(c);
-    db.close()?;
-
-    let mut roomy = mqlite::DatabaseOptions::default();
-    roomy.statement_memory_limit = 30_000;
-    let db = Database::open(&path, roomy)?;
-    let mut c = db.connect()?;
-    assert_eq!(
-        c.execute(
-            "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
-            &[ValueRef::Bytea(&key)]
-        )?,
-        1
-    );
-    assert_eq!(
-        c.query_optional("SELECT v FROM u WHERE id = 1", &[])?
-            .unwrap()
-            .get(0),
-        Some(ValueRef::Integer(99))
-    );
-    assert!(
-        c.query_optional("SELECT v FROM u WHERE id = 2", &[])?
-            .is_none()
-    );
-    drop(c);
-    db.close()?;
+    for cap in [18_000usize, 30_000] {
+        let mut options = mqlite::DatabaseOptions::default();
+        options.statement_memory_limit = cap;
+        let db = Database::open(&path, options)?;
+        let mut c = db.connect()?;
+        assert_eq!(
+            c.execute(
+                "INSERT INTO u VALUES (2, $1, 2) ON CONFLICT (k) DO UPDATE SET v = 99",
+                &[ValueRef::Bytea(&key)]
+            )?,
+            1
+        );
+        assert_eq!(
+            c.query_optional("SELECT v FROM u WHERE id = 1", &[])?
+                .unwrap()
+                .get(0),
+            Some(ValueRef::Integer(99))
+        );
+        assert!(
+            c.query_optional("SELECT v FROM u WHERE id = 2", &[])?
+                .is_none()
+        );
+        drop(c);
+        db.close()?;
+    }
     Ok(())
 }
 
@@ -3247,11 +3153,12 @@ fn create_index_charges_the_source_key_copy_and_decoded_row() -> Result<()> {
         options.statement_memory_limit = cap;
         let db = Database::open(&path, options)?;
         let mut c = db.connect()?;
-        let error = c
-            .execute("CREATE UNIQUE INDEX ci_s ON ci(s)", &[])
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ResourceLimit, "at {cap}");
-        assert_eq!(error.sqlstate(), Some("54000"), "at {cap}");
+        expect_execute_param_resource_limit(
+            &mut c,
+            "CREATE UNIQUE INDEX ci_s ON ci(s)",
+            &[],
+            &format!("CREATE UNIQUE INDEX at {cap}"),
+        )?;
         // The failed DDL left no catalog object; the statement is still executable.
         assert!(c.table_names()?.iter().any(|name| name == "ci"));
         drop(c);
@@ -3297,13 +3204,7 @@ fn hash_join_miss_charges_the_retained_probe_key() -> Result<()> {
     tight.statement_memory_limit = 4_800;
     let db = Database::open(&path, tight)?;
     let mut c = db.connect()?;
-    if let Some(ValueRef::Text(plan)) = c
-        .query_optional("EXPLAIN SELECT o.v FROM o JOIN i ON o.v = i.k", &[])?
-        .unwrap()
-        .get(0)
-    {
-        assert!(plan.contains("HashJoin"), "expected HashJoin: {plan}");
-    }
+    assert_explain_contains(&mut c, sql, &[], "HashJoin")?;
     {
         let mut rows = c.query(sql, &[])?;
         assert!(rows.next_row()?.is_none());
@@ -3689,9 +3590,7 @@ fn index_builds_charge_generated_secondary_keys() -> Result<()> {
             options.statement_memory_limit = cap;
             let db = Database::open(&path, options)?;
             let mut c = db.connect()?;
-            let error = c.execute(build, &[]).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::ResourceLimit, "{name} at {cap}");
-            assert_eq!(error.sqlstate(), Some("54000"), "{name} at {cap}");
+            expect_execute_param_resource_limit(&mut c, build, &[], &format!("{name} at {cap}"))?;
             drop(c);
             db.close()?;
         }
@@ -3758,26 +3657,12 @@ fn hash_join_fallback_counts_the_retained_probe_key() -> Result<()> {
     options.statement_memory_limit = 10_500;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
-    let plan = c
-        .query_optional(format!("EXPLAIN {hash_sql}").as_str(), &[])?
-        .unwrap();
-    assert!(
-        matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")),
-        "expected a hash join plan"
-    );
-    fn collect(c: &mut mqlite::Connection, sql: &str) -> Result<Vec<Vec<Value>>> {
-        let mut rows = c.query(sql, &[])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next_row()? {
-            out.push(row.to_owned().values().to_vec());
-        }
-        Ok(out)
-    }
-    let hashed = collect(&mut c, hash_sql)?;
+    assert_explain_contains(&mut c, hash_sql, &[], "HashJoin")?;
+    let hashed = collect_rows(&mut c, hash_sql)?;
     assert_eq!(hashed.len(), 2);
     assert_eq!(hashed[0].first(), Some(&Value::Integer(1)));
     assert_eq!(hashed[1].first(), Some(&Value::Integer(2)));
-    assert_eq!(hashed, collect(&mut c, nested_sql)?);
+    assert_eq!(hashed, collect_rows(&mut c, nested_sql)?);
     drop(c);
     db.close()?;
 
@@ -3787,15 +3672,9 @@ fn hash_join_fallback_counts_the_retained_probe_key() -> Result<()> {
     boundary.statement_memory_limit = 10_000;
     let db = Database::open(&path, boundary)?;
     let mut c = db.connect()?;
-    let plan = c
-        .query_optional(format!("EXPLAIN {hash_sql}").as_str(), &[])?
-        .unwrap();
-    assert!(
-        matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")),
-        "expected a hash join plan"
-    );
+    assert_explain_contains(&mut c, hash_sql, &[], "HashJoin")?;
     let single = "SELECT l.id, l.pad FROM l JOIN r ON l.k = r.k WHERE l.id = 1 ORDER BY l.id";
-    let row = collect(&mut c, single)?;
+    let row = collect_rows(&mut c, single)?;
     assert_eq!(row.len(), 1);
     assert_eq!(row[0].first(), Some(&Value::Integer(1)));
     drop(c);
@@ -3805,7 +3684,10 @@ fn hash_join_fallback_counts_the_retained_probe_key() -> Result<()> {
     roomy.statement_memory_limit = 64 * 1024;
     let db = Database::open(&path, roomy)?;
     let mut c = db.connect()?;
-    assert_eq!(collect(&mut c, hash_sql)?, collect(&mut c, nested_sql)?);
+    assert_eq!(
+        collect_rows(&mut c, hash_sql)?,
+        collect_rows(&mut c, nested_sql)?
+    );
     drop(c);
     db.close()?;
     Ok(())
@@ -3848,24 +3730,13 @@ fn three_source_join_replays_both_rows_after_releasing_deeper_tables() -> Result
     let nested = "SELECT l.id FROM l JOIN r ON l.k <= r.k AND l.k >= r.k \
                   JOIN s ON l.k <= s.k AND l.k >= s.k \
                   WHERE l.pad IS NOT NULL ORDER BY l.id";
-    fn collect(c: &mut mqlite::Connection, sql: &str) -> Result<Vec<Vec<Value>>> {
-        let mut rows = c.query(sql, &[])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next_row()? {
-            out.push(row.to_owned().values().to_vec());
-        }
-        Ok(out)
-    }
     for (cap, scans, visits) in [(24_000usize, 4, 6), (40_000, 3, 5)] {
         let mut options = mqlite::DatabaseOptions::default();
         options.statement_memory_limit = cap;
         let db = Database::open(&path, options)?;
         let mut c = db.connect()?;
-        let plan = c
-            .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
-            .unwrap();
-        assert!(matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")));
-        let hashed = collect(&mut c, sql)?;
+        assert_explain_contains(&mut c, sql, &[], "HashJoin")?;
+        let hashed = collect_rows(&mut c, sql)?;
         assert_eq!(c.last_statement_stats().row_scans, scans, "at {cap}");
         // The unmatched extra row in r distinguishes replaying s from replaying r.
         assert_eq!(c.last_statement_stats().row_visits, visits, "at {cap}");
@@ -3874,7 +3745,7 @@ fn three_source_join_replays_both_rows_after_releasing_deeper_tables() -> Result
             vec![vec![Value::Integer(1)], vec![Value::Integer(2)]],
             "at {cap}"
         );
-        assert_eq!(hashed, collect(&mut c, nested)?, "at {cap}");
+        assert_eq!(hashed, collect_rows(&mut c, nested)?, "at {cap}");
         drop(c);
         db.close()?;
     }
@@ -3906,25 +3777,9 @@ fn full_sort_releases_join_input_before_result_collection() -> Result<()> {
     options.statement_memory_limit = 4_200;
     let db = Database::open(&path, options)?;
     let mut c = db.connect()?;
-    let plan = c
-        .query_optional(format!("EXPLAIN {sql}").as_str(), &[])?
-        .unwrap();
-    assert!(
-        matches!(plan.get(0), Some(ValueRef::Text(text)) if text.contains("HashJoin")),
-        "expected a hash join plan"
-    );
-    let collect = |c: &mut mqlite::Connection| -> Result<Vec<Value>> {
-        let mut rows = c.query(sql, &[])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next_row()? {
-            out.push(row.to_owned().values()[0].clone());
-        }
-        Ok(out)
-    };
-    assert_eq!(
-        collect(&mut c)?,
-        (1..=30).map(Value::Integer).collect::<Vec<_>>()
-    );
+    assert_explain_contains(&mut c, sql, &[], "HashJoin")?;
+    let expected: Vec<Vec<Value>> = (1..=30).map(|id| vec![Value::Integer(id)]).collect();
+    assert_eq!(collect_rows(&mut c, sql)?, expected);
     drop(c);
     db.close()?;
 
@@ -3932,10 +3787,7 @@ fn full_sort_releases_join_input_before_result_collection() -> Result<()> {
     roomy.statement_memory_limit = 64 * 1024;
     let db = Database::open(&path, roomy)?;
     let mut c = db.connect()?;
-    assert_eq!(
-        collect(&mut c)?,
-        (1..=30).map(Value::Integer).collect::<Vec<_>>()
-    );
+    assert_eq!(collect_rows(&mut c, sql)?, expected);
     drop(c);
     db.close()?;
     Ok(())
