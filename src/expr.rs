@@ -138,6 +138,21 @@ impl Expr {
         }
     }
 
+    pub(crate) fn has_aggregate(&self) -> bool {
+        match &self.kind {
+            ExprKind::Aggregate(_) => true,
+            ExprKind::Unary(_, child) | ExprKind::Cast(child, _) | ExprKind::Is(_, _, child) => {
+                child.has_aggregate()
+            }
+            ExprKind::Binary(_, left, right) => left.has_aggregate() || right.has_aggregate(),
+            ExprKind::Coalesce(args) => args.iter().any(Self::has_aggregate),
+            ExprKind::InList(left, items) => {
+                left.has_aggregate() || items.iter().any(Self::has_aggregate)
+            }
+            ExprKind::Literal(_) | ExprKind::Parameter(_) | ExprKind::Column(_) => false,
+        }
+    }
+
     #[inline]
     fn try_leaf_ref<'a>(
         &'a self,
@@ -296,18 +311,7 @@ impl Expr {
         aggregates: &[Value],
     ) -> Result<IntOperand> {
         if let Some(res) = self.try_leaf_ref(row, params, aggregates) {
-            return Ok(match res? {
-                ValueRef::Null => IntOperand::Null,
-                ValueRef::Integer(v) => IntOperand::Int {
-                    val: i64::from(v),
-                    narrow: true,
-                },
-                ValueRef::BigInt(v) => IntOperand::Int {
-                    val: v,
-                    narrow: false,
-                },
-                _ => IntOperand::NonInt,
-            });
+            return Ok(IntOperand::from(res?));
         }
         match &self.kind {
             ExprKind::Unary(Unary::Plus, child) => {
@@ -380,18 +384,9 @@ impl Expr {
                 }
                 Ok(IntOperand::Int { val: value, narrow })
             }
-            _ => match self.eval(row, params, aggregates)? {
-                Value::Null => Ok(IntOperand::Null),
-                Value::Integer(v) => Ok(IntOperand::Int {
-                    val: i64::from(v),
-                    narrow: true,
-                }),
-                Value::BigInt(v) => Ok(IntOperand::Int {
-                    val: v,
-                    narrow: false,
-                }),
-                _ => Ok(IntOperand::NonInt),
-            },
+            _ => Ok(IntOperand::from(ValueRef::from(
+                &self.eval(row, params, aggregates)?,
+            ))),
         }
     }
 
@@ -415,20 +410,14 @@ impl Expr {
         params: Params<'_>,
         aggregates: &[Value],
     ) -> Result<Value> {
+        if let Some(res) = self.try_leaf_ref(row, params, aggregates) {
+            return res.map(Value::from);
+        }
         match &self.kind {
-            ExprKind::Literal(value) => Ok(value.clone()),
-            ExprKind::Parameter(index) => params
-                .get(*index)
-                .copied()
-                .map(Value::from)
-                .ok_or_else(|| Error::new(ErrorKind::InvalidParameter, "parameter is missing")),
-            ExprKind::Column(index) => row.get(*index).cloned().ok_or_else(|| {
-                Error::new(ErrorKind::Corrupt, "column position is outside the row")
-            }),
-            ExprKind::Aggregate(index) => aggregates
-                .get(*index)
-                .cloned()
-                .ok_or_else(|| Error::new(ErrorKind::InvalidState, "aggregate outside group")),
+            ExprKind::Literal(_)
+            | ExprKind::Parameter(_)
+            | ExprKind::Column(_)
+            | ExprKind::Aggregate(_) => unreachable!("leaf variants handled above"),
             ExprKind::Coalesce(args) => {
                 for arg in args {
                     let value = arg.eval(row, params, aggregates)?;
@@ -438,7 +427,20 @@ impl Expr {
                 }
                 Ok(Value::Null)
             }
-            ExprKind::Unary(Unary::Not, _) | ExprKind::Is(..) | ExprKind::InList(..) => Ok(self
+            ExprKind::Unary(Unary::Not, _)
+            | ExprKind::Is(..)
+            | ExprKind::InList(..)
+            | ExprKind::Binary(
+                Binary::And
+                | Binary::Or
+                | Binary::Eq
+                | Binary::Ne
+                | Binary::Lt
+                | Binary::Le
+                | Binary::Gt
+                | Binary::Ge,
+                ..,
+            ) => Ok(self
                 .eval_truth(row, params, aggregates)?
                 .map_or(Value::Null, Value::Boolean)),
             ExprKind::Unary(Unary::Plus | Unary::Minus, _)
@@ -453,18 +455,10 @@ impl Expr {
                     Err(Error::new(ErrorKind::TypeMismatch, "expected an integer"))
                 }
             },
-            ExprKind::Binary(op, ..)
-                if matches!(op, Binary::And | Binary::Or) || op.is_comparison() =>
-            {
-                Ok(self
-                    .eval_truth(row, params, aggregates)?
-                    .map_or(Value::Null, Value::Boolean))
-            }
             ExprKind::Binary(Binary::Concat, left, right) => concat(
                 left.eval(row, params, aggregates)?,
                 right.eval(row, params, aggregates)?,
             ),
-            ExprKind::Binary(..) => unreachable!(),
             ExprKind::Cast(child, ty) => cast(child.eval(row, params, aggregates)?, *ty),
         }
     }
@@ -498,6 +492,24 @@ enum IntOperand {
     Null,
     Int { val: i64, narrow: bool },
     NonInt,
+}
+
+impl From<ValueRef<'_>> for IntOperand {
+    #[inline]
+    fn from(value: ValueRef<'_>) -> Self {
+        match value {
+            ValueRef::Null => Self::Null,
+            ValueRef::Integer(v) => Self::Int {
+                val: i64::from(v),
+                narrow: true,
+            },
+            ValueRef::BigInt(v) => Self::Int {
+                val: v,
+                narrow: false,
+            },
+            _ => Self::NonInt,
+        }
+    }
 }
 
 pub(crate) fn compare(left: &Value, right: &Value) -> Ordering {
@@ -668,45 +680,14 @@ fn cast(value: Value, ty: SqlType) -> Result<Value> {
         }
         (Text(value), SqlType::Bytea) => {
             if let Some(hex) = value.strip_prefix("\\x") {
-                if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(invalid());
-                }
-                let bytes = hex
-                    .as_bytes()
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|part| {
-                        // ASCII hexadecimal is validated above.
-                        let digit = |c: u8| c.to_ascii_lowercase().checked_sub(b'0').unwrap();
-                        let hi = if part[0].is_ascii_digit() {
-                            digit(part[0])
-                        } else {
-                            part[0].to_ascii_lowercase() - b'a' + 10
-                        };
-                        let lo = if part[1].is_ascii_digit() {
-                            digit(part[1])
-                        } else {
-                            part[1].to_ascii_lowercase() - b'a' + 10
-                        };
-                        (hi << 4) | lo
-                    })
-                    .collect();
-                Ok(Bytea(bytes))
+                hex::decode(hex).map(Bytea).map_err(|_| invalid())
             } else if !value.contains('\\') {
                 Ok(Bytea(value.into_bytes()))
             } else {
                 Err(Error::not_implemented("escape-format BYTEA literals"))
             }
         }
-        (Bytea(value), SqlType::Text) => {
-            use std::fmt::Write;
-            let mut result = String::from("\\x");
-            for byte in value {
-                write!(result, "{byte:02x}").unwrap();
-            }
-            Ok(Text(result))
-        }
+        (Bytea(value), SqlType::Text) => Ok(Text(format!("\\x{}", hex::encode(value)))),
         (Boolean(value), SqlType::Text) => Ok(Text(value.to_string())),
         (Integer(value), SqlType::Text) => Ok(Text(value.to_string())),
         (BigInt(value), SqlType::Text) => Ok(Text(value.to_string())),

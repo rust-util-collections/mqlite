@@ -834,20 +834,7 @@ fn group_expression(
     } else {
         binder.group_key(ast)?
     };
-    fn has_aggregate(expr: &Expr) -> bool {
-        use crate::expr::ExprKind;
-        match &expr.kind {
-            ExprKind::Aggregate(_) => true,
-            ExprKind::Unary(_, child) | ExprKind::Cast(child, _) | ExprKind::Is(_, _, child) => {
-                has_aggregate(child)
-            }
-            ExprKind::Binary(_, left, right) => has_aggregate(left) || has_aggregate(right),
-            ExprKind::Coalesce(args) => args.iter().any(has_aggregate),
-            ExprKind::InList(left, items) => has_aggregate(left) || items.iter().any(has_aggregate),
-            _ => false,
-        }
-    }
-    if has_aggregate(&expression) {
+    if expression.has_aggregate() {
         return Err(Error::new(
             ErrorKind::Grouping,
             "aggregate cannot be a GROUP BY key",
