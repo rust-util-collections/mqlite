@@ -119,15 +119,14 @@ impl QueryStream {
                     self.offset -= 1;
                     continue;
                 }
-                let mut output_bytes = 0usize;
-                for expression in &statement.projection {
-                    let value = expression.eval(row, params, &[])?;
-                    output_bytes = output_bytes
-                        .checked_add(value.owned_size())
-                        .ok_or_else(Error::row_size_overflow)?;
-                    budget(base_live.saturating_add(output_bytes), cap)?;
-                    output.push(value);
-                }
+                eval_bounded_projection(
+                    &statement.projection,
+                    row,
+                    params,
+                    base_live,
+                    cap,
+                    output,
+                )?;
                 self.produced += 1;
                 return Ok(true);
             }
@@ -215,13 +214,14 @@ impl StreamAggCursor {
             loop {
                 if let Some(bkey) = self.boundary_key.take() {
                     let row = &self.input.row;
-                    let mut next_group = Group::new(statement);
-                    next_group.add(statement, row, params)?;
-                    let live = extra_live
-                        .saturating_add(group_cost(&bkey, &next_group)?)
-                        .saturating_add(row_size(row)?)
-                        .saturating_add(self.input.total_hash_bytes());
-                    budget(live, cap)?;
+                    let next_group = seed_group(
+                        statement,
+                        &bkey,
+                        row,
+                        params,
+                        extra_live.saturating_add(self.input.total_hash_bytes()),
+                        cap,
+                    )?;
                     self.pending_key = Some(bkey);
                     self.pending_group = Some(next_group);
                     // The boundary row has been folded into the new group, so
@@ -239,13 +239,13 @@ impl StreamAggCursor {
                     (Some(key), Some(group)) => group_cost(key, group)?,
                     _ => 0,
                 };
-                match self.input.next(
+                match self.input.next_with_hash_bytes(
                     query,
                     stats,
                     None,
                     extra_live.saturating_add(pending_bytes),
                 )? {
-                    Some(row) => {
+                    Some((row, hash_bytes)) => {
                         if let Some(pkey) = self.pending_key.as_ref()
                             && group_key_matches(&statement.group, pkey, row, params)?
                         {
@@ -257,19 +257,20 @@ impl StreamAggCursor {
                                     group,
                                 )?)
                                 .saturating_add(row_size(row)?)
-                                .saturating_add(self.input.total_hash_bytes());
+                                .saturating_add(hash_bytes);
                             budget(live, cap)?;
                             continue;
                         }
                         let key = eval_group_key(&statement.group, row, params)?;
                         if self.pending_group.is_none() {
-                            let mut next_group = Group::new(statement);
-                            next_group.add(statement, row, params)?;
-                            let live = extra_live
-                                .saturating_add(group_cost(&key, &next_group)?)
-                                .saturating_add(row_size(row)?)
-                                .saturating_add(self.input.total_hash_bytes());
-                            budget(live, cap)?;
+                            let next_group = seed_group(
+                                statement,
+                                &key,
+                                row,
+                                params,
+                                extra_live.saturating_add(hash_bytes),
+                                cap,
+                            )?;
                             self.pending_key = Some(key);
                             self.pending_group = Some(next_group);
                             continue;
@@ -283,7 +284,7 @@ impl StreamAggCursor {
                         let base_live = extra_live
                             .saturating_add(fgroup_bytes)
                             .saturating_add(boundary_bytes)
-                            .saturating_add(self.input.total_hash_bytes());
+                            .saturating_add(hash_bytes);
                         budget(base_live, cap)?;
                         self.boundary_key = Some(key);
                         if let Some(having) = &statement.having
@@ -291,24 +292,17 @@ impl StreamAggCursor {
                         {
                             continue;
                         }
-                        if self.offset > 0 {
-                            eval_discarded(
-                                &statement.projection,
-                                &fkey,
-                                params,
-                                &fgroup.totals,
-                                base_live,
-                                cap,
-                            )?;
-                            self.offset -= 1;
-                            continue;
+                        if emit_stream_group(
+                            (&mut self.offset, &mut self.produced),
+                            &statement.projection,
+                            &fkey,
+                            params,
+                            &fgroup.totals,
+                            (base_live, cap),
+                            output,
+                        )? {
+                            return Ok(true);
                         }
-                        for expression in &statement.projection {
-                            output.push(expression.eval(&fkey, params, &fgroup.totals)?);
-                        }
-                        budget(base_live.saturating_add(row_size(output)?), cap)?;
-                        self.produced += 1;
-                        return Ok(true);
                     }
                     None => {
                         self.exhausted = true;
@@ -330,29 +324,81 @@ impl StreamAggCursor {
                             .saturating_add(group_cost(&fkey, &fgroup)?)
                             .saturating_add(self.input.total_hash_bytes());
                         budget(base_live, cap)?;
-                        if self.offset > 0 {
-                            eval_discarded(
-                                &statement.projection,
-                                &fkey,
-                                params,
-                                &fgroup.totals,
-                                base_live,
-                                cap,
-                            )?;
-                            self.offset -= 1;
-                            return Ok(false);
-                        }
-                        for expression in &statement.projection {
-                            output.push(expression.eval(&fkey, params, &fgroup.totals)?);
-                        }
-                        budget(base_live.saturating_add(row_size(output)?), cap)?;
-                        self.produced += 1;
-                        return Ok(true);
+                        return emit_stream_group(
+                            (&mut self.offset, &mut self.produced),
+                            &statement.projection,
+                            &fkey,
+                            params,
+                            &fgroup.totals,
+                            (base_live, cap),
+                            output,
+                        );
                     }
                 }
             }
         })
     }
+}
+
+fn emit_stream_group(
+    state: (&mut usize, &mut usize),
+    projection: &[crate::expr::Expr],
+    fkey: &[Value],
+    params: Params<'_>,
+    totals: &[Value],
+    limits: (usize, usize),
+    output: &mut Vec<Value>,
+) -> Result<bool> {
+    let (offset, produced) = state;
+    let (base_live, cap) = limits;
+    if *offset > 0 {
+        eval_discarded(projection, fkey, params, totals, base_live, cap)?;
+        *offset -= 1;
+        return Ok(false);
+    }
+    for expression in projection {
+        output.push(expression.eval(fkey, params, totals)?);
+    }
+    budget(base_live.saturating_add(row_size(output)?), cap)?;
+    *produced += 1;
+    Ok(true)
+}
+
+fn seed_group(
+    statement: &Select,
+    key: &[Value],
+    row: &[Value],
+    params: Params<'_>,
+    base_live: usize,
+    cap: usize,
+) -> Result<Group> {
+    let mut group = Group::new(statement);
+    group.add(statement, row, params)?;
+    let live = base_live
+        .saturating_add(group_cost(key, &group)?)
+        .saturating_add(row_size(row)?);
+    budget(live, cap)?;
+    Ok(group)
+}
+
+fn eval_bounded_projection(
+    expressions: &[crate::expr::Expr],
+    row: &[Value],
+    params: Params<'_>,
+    base_live: usize,
+    cap: usize,
+    output: &mut Vec<Value>,
+) -> Result<()> {
+    let mut output_bytes = 0usize;
+    for expression in expressions {
+        let value = expression.eval(row, params, &[])?;
+        output_bytes = output_bytes
+            .checked_add(value.owned_size())
+            .ok_or_else(Error::row_size_overflow)?;
+        budget(base_live.saturating_add(output_bytes), cap)?;
+        output.push(value);
+    }
+    Ok(())
 }
 
 fn group_key_matches(
@@ -518,18 +564,14 @@ pub(super) fn single_point(
         Ok(Some(output))
     } else {
         let mut output = Vec::with_capacity(select.projection.len());
-        let mut output_bytes = 0usize;
-        for expr in &select.projection {
-            let value = expr.eval(&row, params, &[])?;
-            output_bytes = output_bytes
-                .checked_add(value.owned_size())
-                .ok_or_else(Error::row_size_overflow)?;
-            budget(
-                row_bytes.saturating_add(output_bytes),
-                txn.statement_limit(),
-            )?;
-            output.push(value);
-        }
+        eval_bounded_projection(
+            &select.projection,
+            &row,
+            params,
+            row_bytes,
+            txn.statement_limit(),
+            &mut output,
+        )?;
         Ok(Some(output))
     }
 }
@@ -641,6 +683,61 @@ struct InputRows {
     started: bool,
 }
 
+fn reset_hash_probe(
+    table: &mut Option<HashBuild>,
+    fallback: &mut bool,
+    probe_key: &mut Option<JoinKey>,
+    match_index: &mut usize,
+    probing: &mut bool,
+) {
+    *table = None;
+    *fallback = true;
+    *probe_key = None;
+    *match_index = 0;
+    *probing = false;
+}
+
+fn pull_join_scan(
+    slot: &mut Option<SourceScan>,
+    ctx: &SourceContext<'_>,
+    outer: &mut Vec<Value>,
+    scratch: &mut Vec<Value>,
+    deeper: &mut [JoinLevel],
+    budgets: (usize, usize, usize),
+    stats: &mut StatementStats,
+) -> Result<bool> {
+    let (deeper_hash, current_budget, expanded_budget) = budgets;
+    let mut release_deeper = || {
+        release_hash_tables(deeper);
+        expanded_budget
+    };
+    let mut decode_budget = if deeper_hash > 0 {
+        DecodeBudget::expandable(current_budget, &mut release_deeper)
+    } else {
+        DecodeBudget::fixed(current_budget)
+    };
+    let scan = if let Some(scan) = slot {
+        scan
+    } else {
+        slot.insert(SourceScan::new_with_budget(
+            ctx.txn,
+            ctx.table,
+            ctx.access,
+            outer,
+            ctx.params,
+            &mut decode_budget,
+            stats,
+        )?)
+    };
+    let has_row = scan.next_into_budget(ctx, &mut decode_budget, stats, scratch)?;
+    if has_row {
+        outer.append(scratch);
+    } else {
+        *slot = None;
+    }
+    Ok(has_row)
+}
+
 /// Drop completed hash tables held by deeper join sources so a candidate at an
 /// outer source can use their memory before decoding. Nothing below the outer
 /// source has produced output for the incoming candidate, so replacing those
@@ -659,11 +756,8 @@ fn release_hash_tables(levels: &mut [JoinLevel]) -> usize {
             && let Some(built) = table.take()
         {
             freed = freed.saturating_add(built.bytes);
-            *fallback = true;
             *fallback_scan = None;
-            *probe_key = None;
-            *match_index = 0;
-            *probing = false;
+            reset_hash_probe(table, fallback, probe_key, match_index, probing);
         }
     }
     freed
@@ -800,36 +894,15 @@ impl InputRows {
             let mut matched = false;
             match &mut head[depth] {
                 JoinLevel::Scan(slot) => {
-                    let mut release_deeper = || {
-                        release_hash_tables(deeper);
-                        expanded_budget
-                    };
-                    let mut decode_budget = if deeper_hash > 0 {
-                        DecodeBudget::expandable(current_budget, &mut release_deeper)
-                    } else {
-                        DecodeBudget::fixed(current_budget)
-                    };
-                    let scan = if let Some(scan) = slot {
-                        scan
-                    } else {
-                        slot.insert(SourceScan::new_with_budget(
-                            txn,
-                            &source.table,
-                            access,
-                            &self.row,
-                            params,
-                            &mut decode_budget,
-                            stats,
-                        )?)
-                    };
-                    let has_row =
-                        scan.next_into_budget(&ctx, &mut decode_budget, stats, &mut self.scratch)?;
-                    if has_row {
-                        self.row.append(&mut self.scratch);
-                        matched = true;
-                    } else {
-                        *slot = None;
-                    }
+                    matched = pull_join_scan(
+                        slot,
+                        &ctx,
+                        &mut self.row,
+                        &mut self.scratch,
+                        deeper,
+                        (deeper_hash, current_budget, expanded_budget),
+                        stats,
+                    )?;
                 }
                 JoinLevel::Hash {
                     table,
@@ -955,40 +1028,15 @@ impl InputRows {
                         }
                     }
                     if *fallback {
-                        let mut release_deeper = || {
-                            release_hash_tables(deeper);
-                            expanded_budget
-                        };
-                        let mut decode_budget = if deeper_hash > 0 {
-                            DecodeBudget::expandable(current_budget, &mut release_deeper)
-                        } else {
-                            DecodeBudget::fixed(current_budget)
-                        };
-                        let scan = if let Some(scan) = fallback_scan {
-                            scan
-                        } else {
-                            fallback_scan.insert(SourceScan::new_with_budget(
-                                txn,
-                                &source.table,
-                                access,
-                                &self.row,
-                                params,
-                                &mut decode_budget,
-                                stats,
-                            )?)
-                        };
-                        let has_row = scan.next_into_budget(
+                        matched = pull_join_scan(
+                            fallback_scan,
                             &ctx,
-                            &mut decode_budget,
-                            stats,
+                            &mut self.row,
                             &mut self.scratch,
+                            deeper,
+                            (deeper_hash, current_budget, expanded_budget),
+                            stats,
                         )?;
-                        if has_row {
-                            self.row.append(&mut self.scratch);
-                            matched = true;
-                        } else {
-                            *fallback_scan = None;
-                        }
                     } else {
                         if !*probing {
                             // Decide before cloning the probe key whether it can
@@ -1015,11 +1063,13 @@ impl InputRows {
                                     deeper_hash = deeper_hash.saturating_sub(freed);
                                 }
                                 if needed > cap {
-                                    *table = None;
-                                    *fallback = true;
-                                    *probing = false;
-                                    *probe_key = None;
-                                    *match_index = 0;
+                                    reset_hash_probe(
+                                        table,
+                                        fallback,
+                                        probe_key,
+                                        match_index,
+                                        probing,
+                                    );
                                     continue;
                                 }
                             }
@@ -1051,11 +1101,13 @@ impl InputRows {
                                     // Before any match has been emitted for this outer
                                     // row, release the hash table before cloning the
                                     // match and replay the probe as a nested-loop scan.
-                                    *table = None;
-                                    *fallback = true;
-                                    *probing = false;
-                                    *probe_key = None;
-                                    *match_index = 0;
+                                    reset_hash_probe(
+                                        table,
+                                        fallback,
+                                        probe_key,
+                                        match_index,
+                                        probing,
+                                    );
                                     continue;
                                 }
                                 budget(needed, cap)?;
@@ -1194,6 +1246,24 @@ fn compare_order_slices(a: &[Value], b: &[Value], terms: &[Order]) -> Ordering {
     Ordering::Equal
 }
 
+fn materialize_top_n_projection(
+    projection: &[crate::expr::Expr],
+    computed_buf: &mut smallvec::SmallVec<[(usize, Value); 4]>,
+    values: &[Value],
+    params: Params<'_>,
+) -> Result<Vec<Value>> {
+    let mut proj_vals = Vec::with_capacity(projection.len());
+    let mut comp_iter = computed_buf.drain(..).peekable();
+    for (idx, expr) in projection.iter().enumerate() {
+        if comp_iter.peek().is_some_and(|(ci, _)| *ci == idx) {
+            proj_vals.push(comp_iter.next().unwrap().1);
+        } else {
+            proj_vals.push(expr.eval(values, params, &[])?);
+        }
+    }
+    Ok(proj_vals)
+}
+
 fn compare_order(a: &OutputRow, b: &OutputRow, terms: &[Order]) -> Ordering {
     compare_order_slices(&a.order, &b.order, terms)
 }
@@ -1310,15 +1380,12 @@ fn top_n(
             {
                 continue;
             }
-            let mut proj_vals = Vec::with_capacity(select.projection.len());
-            let mut comp_iter = computed_buf.drain(..).peekable();
-            for (idx, expr) in select.projection.iter().enumerate() {
-                if comp_iter.peek().is_some_and(|(ci, _)| *ci == idx) {
-                    proj_vals.push(comp_iter.next().unwrap().1);
-                } else {
-                    proj_vals.push(expr.eval(values, params, &[])?);
-                }
-            }
+            let proj_vals = materialize_top_n_projection(
+                &select.projection,
+                &mut computed_buf,
+                values,
+                params,
+            )?;
             let stored = row_size(&proj_vals)?.saturating_add(row_size(&order_buf)?);
             let mut worst = heap.peek_mut().unwrap();
             retained -= worst.payload;
@@ -1344,15 +1411,12 @@ fn top_n(
                 }
                 heap.reserve_exact(capacity - heap.len());
             }
-            let mut proj_vals = Vec::with_capacity(select.projection.len());
-            let mut comp_iter = computed_buf.drain(..).peekable();
-            for (idx, expr) in select.projection.iter().enumerate() {
-                if comp_iter.peek().is_some_and(|(ci, _)| *ci == idx) {
-                    proj_vals.push(comp_iter.next().unwrap().1);
-                } else {
-                    proj_vals.push(expr.eval(values, params, &[])?);
-                }
-            }
+            let proj_vals = materialize_top_n_projection(
+                &select.projection,
+                &mut computed_buf,
+                values,
+                params,
+            )?;
             let candidate_order =
                 std::mem::replace(&mut order_buf, Vec::with_capacity(select.order.len()));
             let stored = row_size(&proj_vals)?.saturating_add(row_size(&candidate_order)?);

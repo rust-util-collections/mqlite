@@ -112,69 +112,46 @@ pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView)
                     current: Vec::new(),
                     stats: StatementStats::default(),
                 }
-            } else if *sort || statement.is_grouped() {
+            } else {
+                let query_input = query::QueryInput {
+                    select: statement,
+                    access,
+                    source_masks,
+                    hash_joins,
+                    txn,
+                    params,
+                };
                 let mut stats = StatementStats::default();
-                let rows = query::materialize(
-                    query::QueryInput {
-                        select: statement,
-                        access,
-                        source_masks,
-                        hash_joins,
-                        txn,
-                        params,
-                    },
-                    &mut stats,
-                    (*sort, *stream_aggregate),
-                    (offset, limit),
-                )?;
-                Cursor::buffered(rows, stats)
-            } else if statement.sources.len() == 1 && access[0].path.is_point() {
-                if txn.is_read_only()
-                    && let Some(fields) = point_projection
-                {
-                    return encoded_point(
-                        &statement.sources[0].table,
-                        &access[0],
-                        fields,
-                        txn,
-                        params,
+                if *sort || statement.is_grouped() {
+                    let rows = query::materialize(
+                        query_input,
+                        &mut stats,
+                        (*sort, *stream_aggregate),
                         (offset, limit),
-                    );
-                }
-                let mut stats = StatementStats::default();
-                let row = query::single_point(
-                    query::QueryInput {
-                        select: statement,
-                        access,
-                        source_masks,
-                        hash_joins,
-                        txn,
-                        params,
-                    },
-                    &mut stats,
-                    offset,
-                    limit,
-                )?;
-                Cursor {
-                    state: CursorState::Single(row),
-                    current: Vec::new(),
-                    stats,
-                }
-            } else if statement.sources.len() == 1 {
-                let mut stats = StatementStats::default();
-                if let Some(rows) = query::short_range(
-                    query::QueryInput {
-                        select: statement,
-                        access,
-                        source_masks,
-                        hash_joins,
-                        txn,
-                        params,
-                    },
-                    &mut stats,
-                    offset,
-                    limit,
-                )? {
+                    )?;
+                    Cursor::buffered(rows, stats)
+                } else if statement.sources.len() == 1 && access[0].path.is_point() {
+                    if txn.is_read_only()
+                        && let Some(fields) = point_projection
+                    {
+                        return encoded_point(
+                            &statement.sources[0].table,
+                            &access[0],
+                            fields,
+                            txn,
+                            params,
+                            (offset, limit),
+                        );
+                    }
+                    let row = query::single_point(query_input, &mut stats, offset, limit)?;
+                    Cursor {
+                        state: CursorState::Single(row),
+                        current: Vec::new(),
+                        stats,
+                    }
+                } else if statement.sources.len() == 1
+                    && let Some(rows) = query::short_range(query_input, &mut stats, offset, limit)?
+                {
                     Cursor {
                         state: CursorState::Flat {
                             values: rows,
@@ -196,18 +173,6 @@ pub(crate) fn query(plan: PlanHandle<'_>, params: Params<'_>, txn: &mut TxnView)
                         current: Vec::new(),
                         stats,
                     }
-                }
-            } else {
-                Cursor {
-                    state: CursorState::Stream(Box::new(QueryStream::new(
-                        plan.into_shared(),
-                        params,
-                        offset,
-                        limit,
-                        txn.statement_limit(),
-                    )?)),
-                    current: Vec::new(),
-                    stats: StatementStats::default(),
                 }
             }
         }
@@ -402,13 +367,13 @@ impl Cursor {
                 }
             }
             CursorState::Stream(stream) => stream.advance(
-                txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
+                require_stream_view(txn)?,
                 &mut self.stats,
                 &mut self.current,
                 0,
             ),
             CursorState::StreamAggregate(stream) => stream.advance(
-                txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?,
+                require_stream_view(txn)?,
                 &mut self.stats,
                 &mut self.current,
                 0,
@@ -514,36 +479,14 @@ impl Cursor {
                 }
             },
             CursorState::Stream(stream) => {
-                let view = txn
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
-                if !stream.advance(view, &mut self.stats, &mut self.current, 0)? {
-                    Ok(None)
-                } else {
-                    let first = std::mem::take(&mut self.current);
-                    // The retained first projection stays live while the second
-                    // candidate is decoded and tested for cardinality.
-                    let retained = row_size(&first)?;
-                    if stream.advance(view, &mut self.stats, &mut self.current, retained)? {
-                        Err(cardinality_error())
-                    } else {
-                        Ok(Some(OwnedRow::from_vec(first)))
-                    }
-                }
+                take_stream_optional(txn, &mut self.stats, &mut self.current, |v, s, c, r| {
+                    stream.advance(v, s, c, r)
+                })
             }
             CursorState::StreamAggregate(stream) => {
-                let view = txn
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))?;
-                if !stream.advance(view, &mut self.stats, &mut self.current, 0)? {
-                    Ok(None)
-                } else {
-                    let first = std::mem::take(&mut self.current);
-                    let retained = row_size(&first)?;
-                    if stream.advance(view, &mut self.stats, &mut self.current, retained)? {
-                        Err(cardinality_error())
-                    } else {
-                        Ok(Some(OwnedRow::from_vec(first)))
-                    }
-                }
+                take_stream_optional(txn, &mut self.stats, &mut self.current, |v, s, c, r| {
+                    stream.advance(v, s, c, r)
+                })
             }
             CursorState::Finished => Ok(None),
         })();
@@ -573,6 +516,35 @@ impl Cursor {
     pub(crate) fn finish(&mut self) {
         self.state = CursorState::Finished;
         self.current.clear();
+    }
+}
+
+fn require_stream_view(txn: Option<&TxnView>) -> Result<&TxnView> {
+    txn.ok_or_else(|| Error::new(ErrorKind::InvalidState, "stream has no snapshot"))
+}
+
+fn take_stream_optional(
+    txn: Option<&TxnView>,
+    stats: &mut StatementStats,
+    current: &mut Vec<Value>,
+    mut advance: impl FnMut(&TxnView, &mut StatementStats, &mut Vec<Value>, usize) -> Result<bool>,
+) -> Result<Option<OwnedRow>> {
+    let view = require_stream_view(txn)?;
+    if !advance(view, stats, current, 0)? {
+        Ok(None)
+    } else {
+        let first = std::mem::take(current);
+        // The retained first projection stays live while the second candidate
+        // is decoded and tested for cardinality.
+        let retained = row_size(&first)?;
+        if advance(view, stats, current, retained)? {
+            Err(Error::new(
+                ErrorKind::Cardinality,
+                "query returned more than one row",
+            ))
+        } else {
+            Ok(Some(OwnedRow::from_vec(first)))
+        }
     }
 }
 
