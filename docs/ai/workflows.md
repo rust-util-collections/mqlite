@@ -19,7 +19,7 @@ git ls-files --others --exclude-standard
 | Scope | Evidence |
 |---|---|
 | Omitted, `HEAD`, or a commit ID | Review that commit against its first parent. Use the empty tree as the base for a root commit. |
-| Positive integer `N` | Review the last N commits on the first-parent chain as one change (`1 <= N <= count` from `git rev-list --first-parent --count HEAD`). When `N` equals that count, compare with the empty tree only if the oldest selected commit is genuinely parentless. |
+| Positive integer `N` | Review the last N commits on the first-parent chain as one change (`1 <= N <= count` from `git rev-list --first-parent --count HEAD`). When `N` equals that count, compare with the empty tree only if the oldest selected commit is genuinely parentless; stop and report if it is a shallow boundary that still records a parent. |
 | `A..B` | Resolve A and B as commits. Use `git diff A B` for endpoint changes and `git log A..B` for context. |
 | `staged` | Use `git diff --cached`. Read selected files, callers and tests from index blobs via `git show :path` or export the full index to a fresh directory. Run staged checks in that snapshot when the worktree differs. |
 | `worktree` | Use `git diff HEAD` and read intended untracked files listed by `git ls-files --others --exclude-standard`. |
