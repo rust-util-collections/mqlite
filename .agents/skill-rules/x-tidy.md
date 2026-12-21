@@ -1,4 +1,4 @@
-# mqlite documentation ownership
+# mqlite tidy rules
 
 Start with the [documentation map](../../docs/README.md). Keep public contracts
 in the [design](../../docs/design.md), internal behavior in the

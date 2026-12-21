@@ -12,22 +12,19 @@ git diff --name-status
 git ls-files --others --exclude-standard
 ```
 
-- For `x-review` and `x-overhaul`, resolve a single scope before making changes. Their default is the latest commit.
+- For `x-review`, `x-review-audit` and `x-overhaul`, resolve a single scope before making changes. Their default is the uncommitted changes (`git diff HEAD`).
 - Keep a historical finding actionable only when its cause still exists at the revision being repaired.
 - Report a historical regression already fixed as such.
 
 | Scope | Evidence |
 |---|---|
-| Omitted, `HEAD`, or a commit ID | Review that commit against its first parent. Use the empty tree as the base for a root commit. |
-| Positive integer `N` | Review the last N commits on the first-parent chain as one change (`1 <= N <= count` from `git rev-list --first-parent --count HEAD`). When `N` equals that count, compare with the empty tree only if the oldest selected commit is genuinely parentless; stop and report if it is a shallow boundary that still records a parent. |
-| `A..B` | Resolve A and B as commits. Use `git diff A B` for endpoint changes and `git log A..B` for context. |
-| `staged` | Use `git diff --cached`. Read selected files, callers and tests from index blobs via `git show :path` or export the full index to a fresh directory. Run staged checks in that snapshot when the worktree differs. |
-| `worktree` | Use `git diff HEAD` and read intended untracked files listed by `git ls-files --others --exclude-standard`. |
+| Omitted | Use `git diff HEAD` and read intended untracked files listed by `git ls-files --others --exclude-standard`. |
+| Positive integer `N` | Use `git diff HEAD~N`: the last N first-parent commits plus the uncommitted changes, reviewed as one change. If the oldest commit is genuinely parentless, compare with the empty tree; stop and report if it is a shallow boundary that still records a parent. |
+| Commit sha | Use `git diff <sha>`: everything after that commit plus the uncommitted changes. The commit must be an ancestor of `HEAD`. |
 | `all` | Inventory tracked files with `git ls-files`. Review their current working-tree contents, account for pending deletions, and identify deviations from HEAD. Recheck findings against that selected tree. |
 
-- For an integer token use count semantics. To select an all-digit commit ID, append `^{commit}` to the ID.
-- Verify that each revision resolves to a commit with `git rev-parse --verify --end-of-options` and a quoted commit expression.
-- Stop before any review or overhaul work when a requested scope cannot be honored—including unknown options, unresolvable revisions, counts outside the available first-parent history, or a shallow boundary commit that still records a parent—and report the rejection instead of clamping, substituting or widening the scope.
+- Verify that `HEAD~N` or a supplied sha (a hex token, never a branch or tag name) resolves to a commit with `git rev-parse --verify --end-of-options` and a quoted commit expression.
+- Report invalid scopes, an empty default selection, or counts outside the available history; never substitute another scope.
 - For `all`, track coverage by subsystem, including archived reports, fixtures and tooling.
 
 ## Preserve the selected changes
@@ -37,8 +34,8 @@ git ls-files --others --exclude-standard
 - In a partially staged file, select the staged unit first unless the request identifies other hunks. A plain `git commit` includes everything staged. `git commit -- paths` takes the working-tree versions of those paths.
 - Check the candidate against the intended unit before committing it.
 - Group a repair with its regression, contract documentation and audit disposition.
-- Commit each validated root-cause fix, documentation topic, or deduplication cluster **immediately as work progresses**—never accumulate edits across multiple issues or categories in the working tree to classify at the end. For `staged` or `worktree` overhauls, settle and commit coherent owned units one by one first before running the vertical category passes.
-- An explicit `$x-overhaul` invocation authorizes the [local patch version and tag](#patch-version-and-tag). Other version or tag changes, pushing, publishing and rewriting history require separate instructions.
+- Commit each validated root-cause fix, documentation topic, or deduplication cluster **immediately as work progresses**—never accumulate edits across multiple issues or categories in the working tree to classify at the end.
+- An explicit `$x-bump-version` or `$x-overhaul` invocation authorizes the [local patch version and tag](#patch-version-and-tag) (run as Phase 5 of `$x-overhaul` when composed). Other version or tag changes, pushing, publishing and rewriting history require separate instructions.
 
 ### Isolate an already-staged change
 
@@ -78,7 +75,7 @@ Reuse passing checks for the same revision and configuration. Report the actual 
 
 ## Patch version and tag
 
-At overhaul preflight, record the committed `mqlite` package version and any existing changes in the root `Cargo.toml` and `Cargo.lock`. After the last repair, compare the final commit with the most recent first-parent commit that changed `[package].version` in the root manifest (including its introduction).
+At `$x-bump-version` or `$x-overhaul` preflight, record the committed `mqlite` package version and any existing changes in the root `Cargo.toml` and `Cargo.lock`. After the last repair or unit commit (Phase 5 of `$x-overhaul` when composed), compare the final commit with the most recent first-parent commit that changed `[package].version` in the root manifest (including its introduction).
 
 - A compatible change to production Rust code under `src/`, a library dependency (including target-specific dependencies), or a Cargo feature makes one patch release due.
 - Changes confined to documentation, tests, examples or tooling do not trigger a release.

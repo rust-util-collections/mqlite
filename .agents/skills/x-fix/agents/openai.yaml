@@ -1,6 +1,6 @@
 interface:
   display_name: "mqlite Fix"
-  short_description: "Vertically repair findings (security last) in atomic local commits"
-  default_prompt: "Use $x-fix to resolve selected findings or open audit entries vertically by category (security last), committing one validated root cause at a time in this repository."
+  short_description: "Repair findings and commit each validated root cause or unit atomically"
+  default_prompt: "Use $x-fix to repair selected findings vertically by category and commit each validated root cause or owned unit atomically in this repository."
 policy:
   allow_implicit_invocation: false

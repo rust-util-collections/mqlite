@@ -58,6 +58,6 @@ needs splitting).
 
 Registry handling follows these rules:
 
-- A standalone review updates [`docs/audit.md`](../audit.md) incrementally after each category without committing—appending confirmed findings to **Open** in severity order, reconciling entries covered by the selected scope, and keeping `*None.*` in empty `Open`, `Won't Fix` and `Rejected` sections—then summarizes added, revised or removed entries in its response. Response-only reporting applies only when a repository has no registry.
+- `$x-review-audit` is strictly read-only and reports findings and revised in-scope dispositions; `$x-review-record` persists them in [the audit registry](../audit.md) as one registry-only commit. Empty `Open`, `Won't Fix` and `Rejected` sections keep `*None.*`.
 - Preserve registry hunks owned by other work. When those edits cannot be separated, report the finding and the proposed entry instead of changing the file.
 - A commit that fixes or accepts an entry includes that entry's disposition.
