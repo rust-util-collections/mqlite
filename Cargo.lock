@@ -341,7 +341,7 @@ dependencies = [
 
 [[package]]
 name = "mqlite"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "arc-swap",
  "hex",
