@@ -34,14 +34,17 @@ ascending adversarial order:
 8. **Security II — Data storage, decoding & untrusted-record safety** — malformed SQL inputs, corrupted/truncated rows, codec frames, or backup/transfer payloads, integer/length/offset overflow & narrowing checks, and bounded decoding.
 9. **Security III — Isolation, privilege & adversarial boundary safety (last)** — path traversal, symlink/FIFO/device substitution on DB/backup paths, exclusive-creation/lock/permission boundaries, secret/env hygiene, and any external-tooling boundary surfaces.
 
-In standalone `$x-review`, update [`docs/audit.md`](../audit.md) upon finishing
-each category without committing. In `$x-fix` and `$x-overhaul`, repair,
-validate, and commit **one root cause immediately at a time** within each
-category before advancing to the next finding or category. **Strict vertical
-isolation:** keep at most one category `C` active at a time; never launch
-`run_workflow` scripts or parallel subagent matrices across categories (`1..9`
-or `2..9`), and never begin inspecting Security categories `7`–`9` until
-categories `1`–`6` have each completely settled on disk. Prefer direct
+In `$x-review-audit` (and the audit phase of `$x-review` and `$x-overhaul`),
+keep the checkout and [`docs/audit.md`](../audit.md) untouched and log confirmed
+findings and registry verdicts per category; `$x-review-record` persists the
+completed report in one registry-only commit. In `$x-fix` (and Phase 3 of
+`$x-overhaul`), repair, validate, and commit **one root cause immediately at a
+time** within each category before advancing to the next finding or category.
+**Strict vertical isolation:** keep at most one category `C` active at a time;
+never launch `run_workflow` scripts or parallel subagent matrices across
+categories (`1..9` or `2..9`), and never begin Security categories `7`–`9`
+until categories `1`–`6` have each completed (logged in the report for
+`$x-review-audit`, or committed on a clean tree for `$x-fix`). Prefer direct
 in-session inspection of active category `C` on the current `HEAD` (at most 1–2
 read-only file-slice helpers scoped exclusively to `C` when `all` genuinely
 needs splitting).
