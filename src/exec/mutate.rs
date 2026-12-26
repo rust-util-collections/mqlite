@@ -633,7 +633,14 @@ fn insert_rows(
                     return Err(unique_error(index));
                 }
             }
-            foreign_checks(txn, table, &row, None, &mut result.stats)?;
+            foreign_checks(
+                txn,
+                table,
+                &row,
+                None,
+                Some((extra_live, limit)),
+                &mut result.stats,
+            )?;
             apply_indexes(
                 txn,
                 table,
@@ -676,6 +683,7 @@ pub(super) fn foreign_checks(
     table: &Table,
     row: &[Value],
     old: Option<&[Value]>,
+    limits: Option<(usize, usize)>,
     stats: &mut StatementStats,
 ) -> Result<()> {
     for key in &table.foreign_keys {
@@ -687,6 +695,12 @@ pub(super) fn foreign_checks(
         let mut parent = KeyBytes::from_slice(&key.parent_table.to_be_bytes());
         for &column in &key.child_columns {
             push_col_key(&mut parent, &row[column], false);
+        }
+        if let Some((retained, limit)) = limits {
+            budget(
+                retained.saturating_add(super::live_key_cost(&parent)),
+                limit,
+            )?;
         }
         stats.row_gets += 1;
         if !txn.exists(PhysicalTable::Rows, &parent)? {
@@ -1102,7 +1116,7 @@ fn store_updated_row(
             return Err(unique_error(&table.primary));
         }
     }
-    foreign_checks(txn, table, new, Some(&old), stats)?;
+    foreign_checks(txn, table, new, Some(&old), Some((retained, limit)), stats)?;
     // Unchanged unique tuples remain owned by this row, even if its primary key moves.
     for index in table.indexes.iter().filter(|idx| idx.unique) {
         if has_null(new, &index.columns) || index.columns.iter().all(|i| old[*i] == new[*i]) {
@@ -1273,8 +1287,8 @@ fn update_changed_point_indexes_and_fks(
         for &column in &fk.child_columns {
             push_col_key(&mut parent, &row[column], false);
         }
-        stats.row_gets += 1;
         budget(live.saturating_add(super::live_key_cost(&parent)), limit)?;
+        stats.row_gets += 1;
         if !txn.exists(PhysicalTable::Rows, &parent)? {
             return Err(Error::new(
                 ErrorKind::ForeignKeyViolation,

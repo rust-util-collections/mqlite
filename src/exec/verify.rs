@@ -130,7 +130,7 @@ fn validate_constraints(
             Error::caused_by(ErrorKind::Corrupt, error)
         }
     })?;
-    mutate::foreign_checks(txn, table, row, None, stats).map_err(|error| {
+    mutate::foreign_checks(txn, table, row, None, None, stats).map_err(|error| {
         if error.kind() == crate::ErrorKind::ForeignKeyViolation {
             Error::caused_by(ErrorKind::Corrupt, error)
         } else {

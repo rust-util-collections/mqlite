@@ -4252,3 +4252,89 @@ fn cold_pinned_point_read_fits_without_an_extra_row_copy() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn foreign_key_probes_charge_live_parent_lookup_keys() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fk_probe_budget");
+    let parent_key = vec![0u8; 3_000];
+    let mut missing_key = parent_key.clone();
+    missing_key[0] = 1;
+    let db = Database::create_new(&path, Default::default())?;
+    let mut c = db.connect()?;
+    c.execute("CREATE TABLE p(id BYTEA PRIMARY KEY)", &[])?;
+    c.execute(
+        "CREATE TABLE c(p BYTEA REFERENCES p(id), id INTEGER, PRIMARY KEY (p, id))",
+        &[],
+    )?;
+    c.execute("INSERT INTO p VALUES ($1)", &[ValueRef::Bytea(&parent_key)])?;
+    c.execute(
+        "INSERT INTO p VALUES ($1)",
+        &[ValueRef::Bytea(&missing_key)],
+    )?;
+    c.execute(
+        "INSERT INTO c VALUES ($1, 1)",
+        &[ValueRef::Bytea(&parent_key)],
+    )?;
+    c.execute(
+        "DELETE FROM p WHERE id = $1",
+        &[ValueRef::Bytea(&missing_key)],
+    )?;
+    drop(c);
+    db.close()?;
+
+    // A 3,000-byte zero-filled BYTEA key encodes to ~6,010 bytes (~12,021 bytes
+    // for logical + native lookup keys). With extra_live (~9,120 bytes for the
+    // candidate row and child primary key), the FK parent lookup peak is ~21,141
+    // bytes; at 16,000 bytes both missing-parent and existing-parent probes must
+    // fail with ResourceLimit (54000) rather than ForeignKeyViolation (23503) or Ok(1).
+    let mut tight = mqlite::DatabaseOptions::default();
+    tight.statement_memory_limit = 16_000;
+    let db = Database::open(&path, tight)?;
+    let mut c = db.connect()?;
+    for (sql, param, context) in [
+        (
+            "INSERT INTO c VALUES ($1, 2)",
+            &missing_key,
+            "insert missing parent FK probe",
+        ),
+        (
+            "INSERT INTO c VALUES ($1, 2)",
+            &parent_key,
+            "insert existing parent FK probe",
+        ),
+        (
+            "UPDATE c SET p = $1 WHERE id = 1",
+            &missing_key,
+            "update missing parent FK probe",
+        ),
+    ] {
+        expect_execute_param_resource_limit(&mut c, sql, &[ValueRef::Bytea(param)], context)?;
+    }
+    // Administrative integrity verification remains unbudgeted.
+    assert_eq!(db.check_integrity()?.rows, 2);
+    drop(c);
+    db.close()?;
+
+    // With room, the missing parent reports 23503 and the existing parent succeeds.
+    let mut roomy = mqlite::DatabaseOptions::default();
+    roomy.statement_memory_limit = 40_000;
+    let db = Database::open(&path, roomy)?;
+    let mut c = db.connect()?;
+    let err = c
+        .execute(
+            "INSERT INTO c VALUES ($1, 2)",
+            &[ValueRef::Bytea(&missing_key)],
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ForeignKeyViolation);
+    assert_eq!(err.sqlstate(), Some("23503"));
+    assert_eq!(
+        c.execute(
+            "INSERT INTO c VALUES ($1, 2)",
+            &[ValueRef::Bytea(&parent_key)]
+        )?,
+        1
+    );
+    Ok(())
+}
